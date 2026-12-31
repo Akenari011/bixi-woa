@@ -16,6 +16,44 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
     Scope (\_SB)
     {
         /* =====================================================================
+         * ACPI 6.4 Platform-Wide _OSC: confirm Platform-Coordinated _LPI
+         * (clear Bit 8 OS-Initiated _LPI) so Windows 11 ARM64 PPM matches our
+         * SYSM/CLS0/CLS1 WFI _LPI states cleanly on SM8750.
+         * ===================================================================== */
+        Method (_OSC, 4, NotSerialized)
+        {
+            CreateDWordField (Arg3, 0, STS0)
+            CreateDWordField (Arg3, 4, CAP0)
+            If ((Arg0 == ToUUID ("0811b06e-4a27-44f9-8d60-3cbbc22e7b48")))
+            {
+                If ((Arg1 != 1))
+                {
+                    STS0 |= 0x08
+                }
+                Local0 = (CAP0 & 0xFFFFFEFF)
+                If ((Local0 != CAP0))
+                {
+                    STS0 |= 0x10
+                    CAP0 = Local0
+                }
+                Return (Arg3)
+            }
+            Else
+            {
+                STS0 |= 0x04
+                Return (Arg3)
+            }
+        }
+
+        Device (AGR0)
+        {
+            Name (_HID, "ACPI000C")
+            Name (_UID, 0)
+            Name (_PUR, Package (0x02) { 1, 0 })
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        /* =====================================================================
          * CPU Topology: 8-core Oryon V2 (6x Oryon-M Cluster 0 + 2x Oryon-L Cluster 1)
          * UIDs match Madt.aslc (0..7) and Pptt.aslc (0x200 / 0x100 / 0x101).
          * ===================================================================== */
@@ -121,66 +159,27 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
         /* =====================================================================
          * USB Type-C Controller (DWC3 @ 0x0A600000, SPI 133 -> GSI 165)
          * Hardware note: bixi wires ONLY eUSB2 High-Speed (no SuperSpeed QMP PHY).
-         * _STA guards against unclocked DWC3 MMIO via GCC USB30_PRIM registers.
+         * Kept under custom _HID BIXI0A60 (without inbox PNP0CA1) during Stage 2
+         * so Windows inbox urssynopsys does not probe Device-mode/unclocked DWC3.
          * ===================================================================== */
-        Device (URS0)
+        Device (USB0)
         {
             Name (_HID, "BIXI0A60")
-            Name (_CID, "PNP0CA1")
             Name (_UID, Zero)
             Name (_CCA, One)
             Name (_S0W, 3)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
 
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x0A600000, 0x0000D93C)
-                Memory32Fixed (ReadWrite, 0x0A6F8810, 0x00000004)
-            })
-
-            OperationRegion (UCLK, SystemMemory, 0x00139000, 0x90)
-            Field (UCLK, DWordAcc, NoLock, Preserve)
-            {
-                Offset (0x08),
-                , 16,
-                PWUP, 1,
-                Offset (0x18),
-                , 31,
-                CHLT, 1,
-                Offset (0x8C),
-                , 31,
-                AHLT, 1
-            }
-
-            Method (_STA, 0, NotSerialized)
-            {
-                If (PWUP && !CHLT && !AHLT)
-                {
-                    Return (0x0F)
-                }
-                Return (Zero)
-            }
-
-            Name (UIRQ, ResourceTemplate ()
-            {
+                Memory32Fixed (ReadWrite, 0x0A600000, 0x00100000)
+                Memory32Fixed (ReadWrite, 0x01FC6000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x088E2000, 0x00002000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
                 {
-                    165
+                    165, 162
                 }
             })
-
-            Device (USB0)
-            {
-                Name (_ADR, Zero)
-                Method (_CRS, 0, NotSerialized) { Return (UIRQ) }
-            }
-
-            Device (UFN0)
-            {
-                Name (_ADR, One)
-                Method (_CRS, 0, NotSerialized) { Return (UIRQ) }
-                Name (_UPC, Package () { 0xFF, 0x08, Zero, Zero })
-                Name (_PLD, Package () { Buffer (0x14) { 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x01 } })
-            }
         }
 
         /* =====================================================================

@@ -42,6 +42,7 @@
 
 [Protocols]
   gEfiBlockIoProtocolGuid
+  gEfiDevicePathProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiPciIoProtocolGuid

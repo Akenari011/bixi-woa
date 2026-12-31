@@ -97,7 +97,6 @@ echo "[3/5] Extracting minimal ARM64 bootmgfw.efi + BCD + fonts + en-us MUI..."
 
 "${CAB_BIN}" -q -d "${STAGE}/ext" \
   -F fil4d1e1a24679993351570b3a1a9b1fb1c \
-  -F fil723abe3b52b89adca343d1735b9b61a2 \
   "${STAGE}/${CAB_MUI}"
 
 verify_sha "${STAGE}/ext/fil64d56a4a9083ab078bf24e6c06c7696d" "${SHA_BOOTMGFW}"
@@ -118,7 +117,6 @@ cp -f "${STAGE}/ext/fila9173a41a7495d17b9282d42983dd3cd"  "${LOGFS}/EFI/Microsof
 cp -f "${STAGE}/ext/filcd49672825a00f7eb126b7c4b8cc6211"  "${LOGFS}/EFI/Microsoft/Boot/Fonts/segmono_boot.ttf"
 cp -f "${STAGE}/ext/fil0044398d0b4b964d55fd6452f25bf0a3"  "${LOGFS}/EFI/Microsoft/Boot/Fonts/wgl4_boot.ttf"
 cp -f "${STAGE}/ext/fil4d1e1a24679993351570b3a1a9b1fb1c"  "${LOGFS}/EFI/Microsoft/Boot/en-us/bootmgfw.efi.mui"
-cp -f "${STAGE}/ext/fil723abe3b52b89adca343d1735b9b61a2"  "${LOGFS}/EFI/Microsoft/Boot/en-us/bootmgr.efi.mui"
 
 sync
 

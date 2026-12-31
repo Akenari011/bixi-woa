@@ -36,7 +36,12 @@
        - `v0.2.1` 实测通过 `QcomUsbConfigProtocol->StartController(0, 0x08)` **一次成功切换至 XHCI Host（`StartController(0, HOST) -> Success`, `PciIo=1 | Usb2Hc=1`）**；
        - `v0.2.2` 实测发现 `UsbPwrCtrl.SetSrcMaxOutputCurrent` 返回 `Unsupported` 且 `VBUS SrcOK=0`，确认 `UsbPwrCtrlDxe` 对 OTG 落入 `AUTO` 空操作；
        - `v0.2.3` 经 `PciIo` 安全读取 XHCI BAR0 实测确认 **DWC3/XHCI 控制器已完美进入运行态**（`State=1`, `CapLen=0x30`, `HCS1=0x02000340`, `CMD=0x00000001`, `STS=0x00000000`, `PORTSC0=0x000002A0`）；但同时反汇编本机原厂 `PmicDxe.efi` 证实 `PmicSchgProtocol->EnableOtg` (`0x23908`) 被高通编为两行空桩 `mov x0, xzr; ret`，交叉印证小米 SM8750 在 UEFI 阶段（ADSP 未启动）Type-C 硬件锁死 `Sink-Only`，无源 U 盘需配合外接供电拓展坞；
-    5. **零拓展坞提前点亮微软官方 ARM64 `bootmgfw.efi`（`v0.2.4-stage2-winboot`）**：
-       - 优化 `BixiWoaLoader` 为智能两段式发现：优先扫描本地已挂载 FAT 卷（如 `/dev/logfs`），命中 `\EFI\Microsoft\Boot\bootmgfw.efi` 后直接跳过 USB-C Host 强切保持最纯净 UEFI 状态，仅在未找到时才回退至外接带供电拓展坞枚举；
-       - 新增启动前诊断：采集 `SecureBoot`、`SetupMode`、`EFI_MEMORY_ATTRIBUTE_PROTOCOL` (`f4560cf6-40ec-4b4a-a192-bf1d57d0b189`)、GOP 与配套 `BCD`/字体/MUI 体积并刷盘；
-       - 提供纯开源部署脚本 `tools/fetch_winboot_logfs.sh`：用户手机端直接从微软官方公开 CDN（Windows ADK `10.1.26100.9457` WinPE Add-on）拉取 3 个官方 `.cab`（~10.3 MB），SHA-256 严格校验后仅部署 3.52 MiB 精简启动集（ARM64 `bootmgfw.efi 10.0.28000.367` + `BCD` + `bootres.dll` + 3 套字体 + `en-us` MUI）至 `/dev/logfs`，不改分区、不刷机、零闭源搬运。
+    5. **Stage 2B-1 历史性突破 — 全球首张 MIX Flip 2 (`bixi`) Windows 11 ARM64 图形界面实机点亮（`v0.2.4-stage2-winboot`）**：
+       - **零电脑、零拓展坞、零 U 盘、零改分区、零刷机**，通过 `/dev/logfs`（4.9 MiB FAT，余 672 KiB）一次实机拉起微软官方签名 ARM64 `bootmgfw.efi (10.0.28000.367)`；
+       - 实测日志验证：`SecureBoot=0`、`SetupMode=1`、`EFI_MEMORY_ATTRIBUTE_PROTOCOL=ABSENT`、`Display GOP 1224×2912 (Fmt=1, FB=0xFC800000)`、`LoadImage OK @ 0xCB942000 (Size=0x341000)`；
+       - 真机实拍确认满屏纯正微软蓝图形界面清晰渲染（`Recovery / Your PC/Device needs to be repaired / Error code: 0xc000000f`，Segoe 矢量字体与 `en-us` MUI 全程无乱码、无花屏、无偏色），长按电源键 10 秒干净回归 HyperOS，三绿伪回锁完好无损。
+    6. **Stage 2B-2 零拓展坞零改分区拉起完整 Windows 11 24H2 (`Build 26100`) ARM64 WinPE（`v0.2.5-stage2-winpe`）**：
+       - 经全机只读分区排查锁定现成未挂载的 `rawdump` (`sda25`, 精确 `300.0 MiB`，不在 `fstab`/AVB 校验链内，且本机原厂 UEFI DXE 无 `Raw_Dmp!` 写代码）；
+       - 为确保绝对安全，**原封不动保留 `rawdump` 开头 `1 MiB` 原厂 `Raw_Dmp!` 头**，仅在偏移 `+1 MiB` (`299 MiB`) 处通过开源 `tools/mk_virtgpt.c` 构造标准 512B 扇区（128 KiB / 4K 全对齐）虚拟 GPT + `298.75 MiB` FAT32 卷 `BIXI_WINPE`；
+       - 手机端由纯开源脚本 `tools/setup_winpe_rawdump.sh` + 静态 `wimlib-imagex` 从微软官方 CDN 直接拉取 `Build 26100` ARM64 `winpe.wim` (312.65 MiB)，仅剔除 32 条永不加载的离线冗余（x86/arm64 `servicingstack` + CJK 启动字体 + 彩色 `seguiemj.ttf`），3.8 秒无损瘦身至 `282.56 MiB` (`wimverify` 通过)；
+       - 同步加固 `Dsdt.asl`（补齐 ACPI 6.4 平台级 `_OSC` 清除 OS-Initiated `_LPI`、新增 `ACPI000C`，并移除 `URS0` 的 `PNP0CA1` 避免 Windows inbox 驱动探测未上电 DWC3 触发蓝屏）；`BixiWoaLoader v0.2.5` 启动时挂接只读虚拟 `EFI_BLOCK_IO_PROTOCOL`（4K 对齐大块读零拷贝透传 UFS 4.0）交由原厂 `PartitionDxe` + `FatDxe` 原生挂载并优先直启含 `\sources\boot.wim` 的 WinPE 卷。

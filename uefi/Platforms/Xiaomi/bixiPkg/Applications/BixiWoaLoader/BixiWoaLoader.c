@@ -2,10 +2,15 @@
   bixi-woa Stage 2 Zero-Flash Windows ARM64 Chainloader (BixiWoaLoader.efi).
 
   Runs inside PABL-FB v3.1.0 without touching boot_a/boot_b, A/B slots, AVB lock
-  state, or GPT partitions. Dynamically installs clean SM8750/bixi Windows ACPI
-  tables, fast-paths local Windows Boot Manager volumes (e.g. logfs), supports
-  powered USB-C Host enumeration as fallback, diagnoses Windows boot readiness,
-  and chainloads bootmgfw.efi with full stock-table restoration on exit.
+  state, or physical UFS GPT partitions:
+    1. Backs up stock QCOM ACPI tables once.
+    2. Dynamically installs clean SM8750/bixi Windows ACPI 2.0 tables.
+    3. Probes unused rawdump (+1 MiB) for a virtual 512B-sector GPT/FAT32 WinPE
+       image ("BIXI_WINPE") without touching the stock Raw_Dmp! 1 MiB header,
+       and attaches a read-only virtual EFI_BLOCK_IO_PROTOCOL disk so stock
+       PartitionDxe + FatDxe mount it natively at full UFS 4.0 speed.
+    4. Prioritizes volumes containing both bootmgfw.efi and \sources\boot.wim,
+       with powered USB-C Host fallback and full stock-table restoration on exit.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -22,6 +27,7 @@
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/DevicePath.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/PciIo.h>
@@ -34,9 +40,12 @@
 
 #include "BixiAcpiBlobs.h"
 
-#define BIXI_LOADER_VER  "v0.2.4-stage2-winboot"
-#define LOG_BUF_CAP      (64 * 1024)
-#define ACPI_POOL_PAGES  4
+#define BIXI_LOADER_VER        "v0.2.5-stage2-winpe"
+#define LOG_BUF_CAP            (64 * 1024)
+#define ACPI_POOL_PAGES        4
+#define VIRT_DISK_SECTOR_SZ    512U
+#define VIRT_DISK_OFFSET_BYTES (1024ULL * 1024ULL)  // Preserve stock 1 MiB Raw_Dmp! header
+#define VIRT_BOUNCE_PAGES      16                   // 64 KiB 4K-aligned bounce buffer
 
 STATIC EFI_GUID  mBixiFdtTableGuid = {
   0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
@@ -52,6 +61,11 @@ STATIC EFI_GUID  mQcomInitUsbControllerGuid = {
 
 STATIC EFI_GUID  mQcomUsbConfigProtocolGuid = {
   0xe722b03f, 0xb250, 0x42ce, { 0x8e, 0xbd, 0x5b, 0xd5, 0x18, 0x12, 0xd0, 0x37 }
+};
+
+// Matches kDiskGuid in tools/mk_virtgpt.c: B1C12610-2505-4B1C-8A50-57494E504500
+STATIC EFI_GUID  mBixiVirtDiskGuid = {
+  0xb1c12610, 0x2505, 0x4b1c, { 0x8a, 0x50, 0x57, 0x49, 0x4e, 0x50, 0x45, 0x00 }
 };
 
 // Verified against bixi Pakala BOOT.MXF.2.5.1 UsbInitDxe + UsbConfigDxe ABI
@@ -80,6 +94,27 @@ typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_GET_MODES_FN) (
   OUT UINT32  *SupportedModes
   );
 
+#pragma pack(1)
+typedef struct {
+  EFI_ACPI_DESCRIPTION_HEADER  Header;
+  UINT64                       Entry[4];
+} BIXI_XSDT;
+
+typedef struct {
+  VENDOR_DEVICE_PATH        Vendor;
+  EFI_DEVICE_PATH_PROTOCOL  End;
+} BIXI_VIRT_DISK_DP;
+#pragma pack()
+
+typedef struct {
+  EFI_BLOCK_IO_PROTOCOL  BlkIo;
+  EFI_BLOCK_IO_MEDIA     Media;
+  EFI_BLOCK_IO_PROTOCOL  *ParentBlkIo;
+  UINT64                 BaseOffsetBytes;
+  UINT8                  *BounceBuf;
+  UINTN                  BounceSize;
+} BIXI_VIRT_DISK_CTX;
+
 STATIC CHAR8                 *mLogBuf          = NULL;
 STATIC UINTN                 mLogUsed          = 0;
 STATIC VOID                  *mOrigAcpi20      = NULL;
@@ -89,13 +124,25 @@ STATIC EFI_PHYSICAL_ADDRESS  mAcpiPoolPhys     = 0;
 STATIC BOOLEAN               mAcpiReplaced     = FALSE;
 STATIC VOID                  *mUsbConfigProto  = NULL;
 STATIC BOOLEAN               mSwitchedToHost   = FALSE;
+STATIC EFI_HANDLE            mVirtDiskHandle   = NULL;
+STATIC EFI_PHYSICAL_ADDRESS  mBouncePhys       = 0;
+STATIC BIXI_VIRT_DISK_CTX    mVirtDisk;
 
-#pragma pack(1)
-typedef struct {
-  EFI_ACPI_DESCRIPTION_HEADER  Header;
-  UINT64                       Entry[4];
-} BIXI_XSDT;
-#pragma pack()
+STATIC BIXI_VIRT_DISK_DP  mVirtDiskDp = {
+  {
+    {
+      HARDWARE_DEVICE_PATH,
+      HW_VENDOR_DP,
+      { (UINT8)(sizeof (VENDOR_DEVICE_PATH)), (UINT8)(sizeof (VENDOR_DEVICE_PATH) >> 8) }
+    },
+    { 0xb1c12610, 0x2505, 0x4b1c, { 0x8a, 0x50, 0x57, 0x49, 0x4e, 0x50, 0x45, 0x00 } }
+  },
+  {
+    END_DEVICE_PATH_TYPE,
+    END_ENTIRE_DEVICE_PATH_SUBTYPE,
+    { (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL)), 0 }
+  }
+};
 
 STATIC
 VOID
@@ -331,7 +378,6 @@ BackupStockAcpiOnce (
           SavedCount++;
         }
 
-        // Also dump DSDT referenced by stock FACP
         if ((Tbl->Signature == EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE) &&
             (Tbl->Length >= sizeof (EFI_ACPI_5_0_FIXED_ACPI_DESCRIPTION_TABLE)))
         {
@@ -379,11 +425,302 @@ WaitMsWithEvents (
 }
 
 STATIC
+EFI_STATUS
+EFIAPI
+VirtDiskReset (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN BOOLEAN                ExtendedVerification
+  )
+{
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+VirtDiskWriteBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN UINT32                 MediaId,
+  IN EFI_LBA                Lba,
+  IN UINTN                  BufferSize,
+  IN VOID                   *Buffer
+  )
+{
+  return EFI_WRITE_PROTECTED;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+VirtDiskFlushBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *This
+  )
+{
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+VirtDiskReadBlocks (
+  IN  EFI_BLOCK_IO_PROTOCOL  *This,
+  IN  UINT32                 MediaId,
+  IN  EFI_LBA                Lba,
+  IN  UINTN                  BufferSize,
+  OUT VOID                   *Buffer
+  )
+{
+  EFI_STATUS             Status;
+  EFI_BLOCK_IO_PROTOCOL  *Parent;
+  UINT32                 PBlkSz;
+  UINT32                 PAlign;
+  UINT64                 ByteOff;
+  UINTN                  Remain;
+  UINT8                  *OutPtr;
+
+  if ((This == NULL) || (Buffer == NULL) || (mVirtDisk.ParentBlkIo == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (MediaId != mVirtDisk.Media.MediaId) {
+    return EFI_MEDIA_CHANGED;
+  }
+  if (BufferSize == 0) {
+    return EFI_SUCCESS;
+  }
+  if ((BufferSize % VIRT_DISK_SECTOR_SZ) != 0) {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+  if ((Lba > mVirtDisk.Media.LastBlock) ||
+      ((BufferSize / VIRT_DISK_SECTOR_SZ) > (mVirtDisk.Media.LastBlock - Lba + 1ULL)))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Parent  = mVirtDisk.ParentBlkIo;
+  PBlkSz  = Parent->Media->BlockSize;
+  PAlign  = (Parent->Media->IoAlign > 1) ? Parent->Media->IoAlign : 1;
+  ByteOff = mVirtDisk.BaseOffsetBytes + (Lba * (UINT64)VIRT_DISK_SECTOR_SZ);
+
+  // Fast zero-copy passthrough for 4K-aligned bulk reads (boot.wim loads at full UFS 4.0 speed)
+  if (((ByteOff % PBlkSz) == 0) &&
+      ((BufferSize % PBlkSz) == 0) &&
+      ((((UINTN)Buffer) % PAlign) == 0))
+  {
+    return Parent->ReadBlocks (Parent, Parent->Media->MediaId, ByteOff / PBlkSz, BufferSize, Buffer);
+  }
+
+  // General unaligned path using 4K-aligned 64 KiB bounce buffer
+  OutPtr = (UINT8 *)Buffer;
+  Remain = BufferSize;
+  while (Remain > 0) {
+    UINT64  PLba     = ByteOff / PBlkSz;
+    UINTN   InBlkOff = (UINTN)(ByteOff % PBlkSz);
+    UINTN   ReadSz;
+    UINTN   CopySz;
+
+    if ((InBlkOff == 0) && (Remain >= PBlkSz)) {
+      UINTN  MaxBlks = mVirtDisk.BounceSize / PBlkSz;
+      UINTN  NeedBlks = Remain / PBlkSz;
+      UINTN  DoBlks  = (NeedBlks < MaxBlks) ? NeedBlks : MaxBlks;
+      ReadSz = DoBlks * PBlkSz;
+      CopySz = ReadSz;
+    } else {
+      ReadSz = PBlkSz;
+      CopySz = PBlkSz - InBlkOff;
+      if (CopySz > Remain) {
+        CopySz = Remain;
+      }
+    }
+
+    Status = Parent->ReadBlocks (Parent, Parent->Media->MediaId, PLba, ReadSz, mVirtDisk.BounceBuf);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    CopyMem (OutPtr, mVirtDisk.BounceBuf + InBlkOff, CopySz);
+    OutPtr  += CopySz;
+    ByteOff += CopySz;
+    Remain  -= CopySz;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+DetachRawdumpVirtualDisk (
+  VOID
+  )
+{
+  if (mVirtDiskHandle != NULL) {
+    gBS->DisconnectController (mVirtDiskHandle, NULL, NULL);
+    gBS->UninstallMultipleProtocolInterfaces (
+           mVirtDiskHandle,
+           &gEfiDevicePathProtocolGuid,
+           &mVirtDiskDp,
+           &gEfiBlockIoProtocolGuid,
+           &mVirtDisk.BlkIo,
+           NULL
+           );
+    mVirtDiskHandle = NULL;
+  }
+  if (mBouncePhys != 0) {
+    gBS->FreePages (mBouncePhys, VIRT_BOUNCE_PAGES);
+    mBouncePhys = 0;
+  }
+}
+
+STATIC
+VOID
+AttachRawdumpVirtualDisk (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  EFI_HANDLE  *Handles = NULL;
+  UINTN       Count    = 0;
+  UINTN       Idx;
+  UINT8       *ProbeBuf;
+
+  LogPrint ("\r\n=== [3A] Probing rawdump (+1 MiB) Virtual WinPE Disk ===\r\n");
+
+  Status = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, VIRT_BOUNCE_PAGES, &mBouncePhys);
+  if (EFI_ERROR (Status) || (mBouncePhys == 0)) {
+    LogPrint ("  Cannot allocate 64 KiB bounce buffer (%r)\r\n", Status);
+    return;
+  }
+  ProbeBuf = (UINT8 *)(UINTN)mBouncePhys;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Handles == NULL) || (Count == 0)) {
+    LogPrint ("  No BlockIo handles found (%r)\r\n", Status);
+    return;
+  }
+
+  for (Idx = 0; Idx < Count; Idx++) {
+    EFI_BLOCK_IO_PROTOCOL  *Blk = NULL;
+    UINT64                 PartBytes;
+    UINT64                 VirtBytes;
+
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) ||
+        (Blk == NULL) || (Blk->Media == NULL) ||
+        !Blk->Media->MediaPresent || !Blk->Media->LogicalPartition ||
+        (Blk->Media->BlockSize != 4096))
+    {
+      continue;
+    }
+
+    PartBytes = (Blk->Media->LastBlock + 1ULL) * (UINT64)Blk->Media->BlockSize;
+    // Match rawdump partition size (~300 MiB: accept 280..512 MiB for future devices too)
+    if ((PartBytes < (280ULL * 1024ULL * 1024ULL)) || (PartBytes > (512ULL * 1024ULL * 1024ULL))) {
+      continue;
+    }
+
+    // Read LBA 256 (offset +1 MiB) -> 4096 bytes covers virtual LBA 0 (MBR) + LBA 1 (GPT Header)
+    ZeroMem (ProbeBuf, 4096);
+    Status = Blk->ReadBlocks (Blk, Blk->Media->MediaId, VIRT_DISK_OFFSET_BYTES / 4096ULL, 4096, ProbeBuf);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+
+    // Verify "EFI PART" at virtual LBA 1 (offset 512) AND exact bixi virtual DiskGUID at +56
+    if ((CompareMem (ProbeBuf + 512, "EFI PART", 8) != 0) ||
+        (CompareMem (ProbeBuf + 512 + 56, &mBixiVirtDiskGuid, 16) != 0))
+    {
+      continue;
+    }
+
+    // Secondary check: verify Part1 FAT32 VBR at +1 MiB + 128 KiB (LBA 288)
+    ZeroMem (ProbeBuf, 4096);
+    Status = Blk->ReadBlocks (Blk, Blk->Media->MediaId, (VIRT_DISK_OFFSET_BYTES + 128ULL * 1024ULL) / 4096ULL, 4096, ProbeBuf);
+    if (EFI_ERROR (Status) || (ProbeBuf[510] != 0x55) || (ProbeBuf[511] != 0xAA) ||
+        (CompareMem (ProbeBuf + 82, "FAT32   ", 8) != 0))
+    {
+      LogPrint ("  Found virtual GPT header on handle #%u, but Part1 FAT32 signature invalid.\r\n", (UINT32)Idx);
+      continue;
+    }
+
+    VirtBytes = PartBytes - VIRT_DISK_OFFSET_BYTES;
+    ZeroMem (&mVirtDisk, sizeof (mVirtDisk));
+    mVirtDisk.ParentBlkIo              = Blk;
+    mVirtDisk.BaseOffsetBytes          = VIRT_DISK_OFFSET_BYTES;
+    mVirtDisk.BounceBuf                = ProbeBuf;
+    mVirtDisk.BounceSize               = VIRT_BOUNCE_PAGES * 4096U;
+
+    mVirtDisk.Media.MediaId            = 0xB1C12610U;
+    mVirtDisk.Media.RemovableMedia     = FALSE;
+    mVirtDisk.Media.MediaPresent       = TRUE;
+    mVirtDisk.Media.LogicalPartition   = FALSE;
+    mVirtDisk.Media.ReadOnly           = TRUE;
+    mVirtDisk.Media.WriteCaching       = FALSE;
+    mVirtDisk.Media.BlockSize          = VIRT_DISK_SECTOR_SZ;
+    mVirtDisk.Media.IoAlign            = 1;
+    mVirtDisk.Media.LastBlock          = (VirtBytes / VIRT_DISK_SECTOR_SZ) - 1ULL;
+
+    mVirtDisk.BlkIo.Revision           = EFI_BLOCK_IO_PROTOCOL_REVISION;
+    mVirtDisk.BlkIo.Media              = &mVirtDisk.Media;
+    mVirtDisk.BlkIo.Reset              = VirtDiskReset;
+    mVirtDisk.BlkIo.ReadBlocks         = VirtDiskReadBlocks;
+    mVirtDisk.BlkIo.WriteBlocks        = VirtDiskWriteBlocks;
+    mVirtDisk.BlkIo.FlushBlocks        = VirtDiskFlushBlocks;
+
+    Status = gBS->InstallMultipleProtocolInterfaces (
+                    &mVirtDiskHandle,
+                    &gEfiDevicePathProtocolGuid,
+                    &mVirtDiskDp,
+                    &gEfiBlockIoProtocolGuid,
+                    &mVirtDisk.BlkIo,
+                    NULL
+                    );
+    if (EFI_ERROR (Status)) {
+      LogPrint ("  ERROR: InstallMultipleProtocolInterfaces(VirtDisk) failed: %r\r\n", Status);
+      FreePool (Handles);
+      return;
+    }
+
+    LogPrint ("  [OK] Attached virtual WinPE disk (Handle=0x%lx, %lu MiB, 512B/sec, +1MiB safe offset)\r\n",
+              (UINT64)(UINTN)mVirtDiskHandle, VirtBytes / (1024ULL * 1024ULL));
+
+    // Trigger stock PartitionDxe + FatDxe to parse our Virtual GPT and mount Part1 FAT32
+    Status = gBS->ConnectController (mVirtDiskHandle, NULL, NULL, TRUE);
+    LogPrint ("  ConnectController(VirtDisk) -> %r\r\n", Status);
+
+    // Extra pass on all BlockIo handles in case PartitionDxe created child partition asynchronously
+    {
+      EFI_HANDLE  *BlkHandles = NULL;
+      UINTN       BlkCount    = 0;
+      if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BlkCount, &BlkHandles)) &&
+          (BlkHandles != NULL))
+      {
+        for (UINTN b = 0; b < BlkCount; b++) {
+          EFI_DEVICE_PATH_PROTOCOL  *Dp = DevicePathFromHandle (BlkHandles[b]);
+          if ((Dp != NULL) && (Dp->Type == HARDWARE_DEVICE_PATH) && (Dp->SubType == HW_VENDOR_DP)) {
+            VENDOR_DEVICE_PATH  *Vdp = (VENDOR_DEVICE_PATH *)Dp;
+            if (CompareGuid (&Vdp->Guid, &mBixiVirtDiskGuid)) {
+              gBS->ConnectController (BlkHandles[b], NULL, NULL, TRUE);
+            }
+          }
+        }
+        FreePool (BlkHandles);
+      }
+    }
+
+    FreePool (Handles);
+    return;
+  }
+
+  FreePool (Handles);
+  LogPrint ("  No BIXI_WINPE virtual disk staged at rawdump +1 MiB (skipping).\r\n");
+}
+
+STATIC
 VOID
 RestoreOriginalTables (
   VOID
   )
 {
+  DetachRawdumpVirtualDisk ();
+
   if (mSwitchedToHost && (mUsbConfigProto != NULL)) {
     QCOM_USB_CONFIG_START_FN  StartFn = NULL;
     CopyMem (&StartFn, (UINT8 *)mUsbConfigProto + QCOM_USB_CONFIG_OFF_START, sizeof (StartFn));
@@ -445,13 +782,13 @@ InstallBixiAcpiTables (
   ZeroMem ((VOID *)(UINTN)PoolPhys, ACPI_POOL_PAGES * 4096);
   Cursor = (UINT8 *)(UINTN)PoolPhys;
 
-  // 1. DSDT
+  // 1. DSDT (with platform _OSC + ACPI000C + isolated USB0 _HID)
   Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
   CopyMem (Dsdt, gBixiDsdtAml, sizeof (gBixiDsdtAml));
   FixAcpiHeaderChecksum (Dsdt);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiDsdtAml), 64);
 
-  // 2. FADT (link both 32-bit Dsdt and 64-bit XDsdt to our clean DSDT)
+  // 2. FADT
   Fadt = (EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE *)Cursor;
   CopyMem (Fadt, gBixiFadtAcpi, sizeof (gBixiFadtAcpi));
   Fadt->FirmwareCtrl  = 0;
@@ -509,7 +846,6 @@ InstallBixiAcpiTables (
   Rsdp->ExtendedChecksum = 0;
   Rsdp->ExtendedChecksum = CalculateCheckSum8 ((UINT8 *)Rsdp, Rsdp->Length);
 
-  // Verify every single table checksum before touching system table
   if ((CalculateSum8 ((UINT8 *)Dsdt, Dsdt->Length) != 0) ||
       (CalculateSum8 ((UINT8 *)Fadt, Fadt->Header.Length) != 0) ||
       (CalculateSum8 ((UINT8 *)Madt, Madt->Length) != 0) ||
@@ -531,7 +867,6 @@ InstallBixiAcpiTables (
     return Status;
   }
 
-  // Clear ACPI 1.0 and FDT entries so Windows exclusively consumes clean ACPI 2.0
   gBS->InstallConfigurationTable (&gEfiAcpi10TableGuid, NULL);
   gBS->InstallConfigurationTable (&mBixiFdtTableGuid, NULL);
   mAcpiReplaced = TRUE;
@@ -623,7 +958,7 @@ ReconnectUsbAndStorage (
   UINTN       Idx;
   EFI_GUID    *Guids[4];
 
-  LogPrint ("\r\n=== [3B] Powered USB-C Hub / Removable Storage Fallback ===\r\n");
+  LogPrint ("\r\n=== [3C] Powered USB-C Hub / Removable Storage Fallback ===\r\n");
   LogPrint ("  Note: bixi UEFI locks Type-C to Sink-Only; passive USB drives need a powered hub.\r\n");
 
   SwitchQcomUsbToHost (ImageHandle);
@@ -665,6 +1000,22 @@ ReconnectUsbAndStorage (
             (UINT32)CountProtocolHandles (&gEfiUsb2HcProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiUsbIoProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiBlockIoProtocolGuid));
+}
+
+STATIC
+BOOLEAN
+FileExistsOnRoot (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *Path
+  )
+{
+  EFI_FILE_PROTOCOL  *Test = NULL;
+
+  if (!EFI_ERROR (Root->Open (Root, &Test, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0)) && (Test != NULL)) {
+    Test->Close (Test);
+    return TRUE;
+  }
+  return FALSE;
 }
 
 STATIC
@@ -734,8 +1085,11 @@ FindWindowsBootManager (
     }
   }
 
-  // Two passes: removable USB drives first, then internal UFS volumes (including logfs)
-  for (UINTN Pass = 0; Pass < 2; Pass++) {
+  // Three priority passes:
+  //   Pass 0: Removable USB drives with bootmgfw.efi
+  //   Pass 1: Internal/Virtual volumes containing BOTH bootmgfw.efi AND \sources\boot.wim (WinPE)
+  //   Pass 2: Fallback internal volume with bootmgfw.efi only (e.g. logfs standalone test)
+  for (UINTN Pass = 0; Pass < 3; Pass++) {
     for (Idx = 0; Idx < Count; Idx++) {
       EFI_BLOCK_IO_PROTOCOL            *Blk   = NULL;
       EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs    = NULL;
@@ -747,7 +1101,10 @@ FindWindowsBootManager (
       {
         Remov = Blk->Media->RemovableMedia;
       }
-      if (((Pass == 0) && !Remov) || ((Pass == 1) && Remov)) {
+      if ((Pass == 0) && !Remov) {
+        continue;
+      }
+      if ((Pass > 0) && Remov) {
         continue;
       }
       if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || (Fs == NULL)) {
@@ -757,16 +1114,20 @@ FindWindowsBootManager (
         continue;
       }
 
+      if ((Pass == 1) && !FileExistsOnRoot (Root, L"\\sources\\boot.wim")) {
+        Root->Close (Root);
+        continue;
+      }
+
       for (UINTN c = 0; c < 2; c++) {
-        EFI_FILE_PROTOCOL  *Test = NULL;
-        if (!EFI_ERROR (Root->Open (Root, &Test, (CHAR16 *)Candidates[c], EFI_FILE_MODE_READ, 0)) && (Test != NULL)) {
-          Test->Close (Test);
+        if (FileExistsOnRoot (Root, Candidates[c])) {
+          BOOLEAN  HasWim = FileExistsOnRoot (Root, L"\\sources\\boot.wim");
           Root->Close (Root);
           *OutVolumeHandle = Handles[Idx];
           UnicodeSPrint (OutPathBuf, OutPathBufBytes, L"%s", Candidates[c]);
-          LogPrint ("  [FOUND] Windows Boot Manager on FS[%02u]%a (Remov=%u): %s\r\n",
+          LogPrint ("  [FOUND] Windows Boot Manager on FS[%02u]%a (Remov=%u, WinPE=%u): %s\r\n",
                     (UINT32)Idx, (Handles[Idx] == SelfDev) ? " [SELF]" : "",
-                    Remov ? 1 : 0, Candidates[c]);
+                    Remov ? 1 : 0, HasWim ? 1 : 0, Candidates[c]);
           FreePool (Handles);
           return TRUE;
         }
@@ -857,6 +1218,8 @@ DiagnoseWinBootEnv (
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\segoe_slboot.ttf");
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\wgl4_boot.ttf");
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\en-us\\bootmgfw.efi.mui");
+    LogFileSizeCheck (Root, L"\\boot\\boot.sdi");
+    LogFileSizeCheck (Root, L"\\sources\\boot.wim");
     Root->Close (Root);
   }
 }
@@ -885,10 +1248,10 @@ UefiMain (
   LogPrint (" bixi-woa Stage 2 Zero-Flash Loader %a (SM8750/O8)\r\n", BIXI_LOADER_VER);
   LogPrint ("=========================================================\r\n");
 
-  // 1. Backup stock QCOM ACPI tables once for driver reverse engineering
+  // 1. Backup stock QCOM ACPI tables once
   BackupStockAcpiOnce (ImageHandle);
 
-  // 2. Replace UEFI ACPI 2.0 tables with clean SM8750/bixi tables (no ITS, real DSDT)
+  // 2. Replace UEFI ACPI 2.0 tables with clean SM8750/bixi tables
   Status = InstallBixiAcpiTables ();
   if (EFI_ERROR (Status)) {
     SaveLogToOwnVolume (ImageHandle);
@@ -900,12 +1263,15 @@ UefiMain (
     return Status;
   }
 
-  // 3A. Fast-path: check already-mounted volumes first (e.g. logfs) without disturbing USB-C state
-  LogPrint ("\r\n=== [3A] Fast-Path Volume Scan (Local / Mounted FAT) ===\r\n");
+  // 3A. Attach virtual WinPE disk inside rawdump (+1 MiB) if staged
+  AttachRawdumpVirtualDisk ();
+
+  // 3B. Fast-path: check already-mounted volumes (including virtual WinPE disk & logfs)
+  LogPrint ("\r\n=== [3B] Fast-Path Volume Scan (Virtual WinPE / Local FAT) ===\r\n");
   if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
     LogPrint ("  [FAST-PATH] Skipping USB-C Host switch to keep stock UEFI state clean.\r\n");
   } else {
-    // 3B. Fallback: switch USB-C to Host for powered hub / external USB drives
+    // 3C. Fallback: switch USB-C to Host for powered hub / external USB drives
     for (;;) {
       ReconnectUsbAndStorage (ImageHandle);
       if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
