@@ -91,3 +91,8 @@
   # SM8750 / bixi Windows ACPI Tables
   #
   bixiPkg/AcpiTables.inf
+
+  #
+  # Stage 1 PC-Free Diagnostic & Hand-off Verifier (standalone BOOTAA64.EFI)
+  #
+  bixiPkg/Applications/BixiStage1Diag/BixiStage1Diag.inf

@@ -1,71 +1,89 @@
-# Stage 1 无电脑真机首测安全指引（零分区破坏）
+# Stage 1 无电脑真机首测安全指引（零刷机 · 零切槽 · 零改分区）
 
-> **适用环境**：Xiaomi MIX Flip 2 (`bixi`) 已部署 **Slot B HyperOS + PABL-FB v3.1.0 + `abl_os3.0.6.0_noavb.img`** 且双槽 `recovery_a/b` 均装有 TWRP。
+> **适用环境**：Xiaomi MIX Flip 2 (`bixi`) 已部署 **Slot B HyperOS + PABL-FB v3.1.0 + 伪回锁（`slot=_b`, `vb=green`, `lock=locked`）**，单系统满血 `userdata`。
 >
 > **铁律**：
-> 1. **全程禁止触碰 `boot_b`、`init_boot_b`、`abl_*`、`xbl_*` 及任何分区表（GPT）**；
-> 2. **严禁运行 `qbootctl`**；一切切槽与应急回退只通过 **`音量上 + 电源` 进 TWRP → `Reboot` → `Slot A / Slot B`** 完成；
-> 3. **严禁在 UEFI 界面接入大功率快充无人看管**（测试时拔掉充电器或仅短时供电）。
+> 1. **全程不动 `boot_a`、`boot_b`、`init_boot_b`、`abl_*`、`xbl_*`、`recovery_*` 及任何 GPT 分区表**；
+> 2. **全程不切槽，严禁运行 `qbootctl`**；
+> 3. **严禁在 UEFI 界面长时间接入高功率快充无人看管**。
 
 ---
 
-## 第一步：在 HyperOS (Slot B) 下备份现有 `boot_a`
+## 方案原理（0% 变砖风险）
 
-在手机端 Root Shell（如 Termux `su` / MT 管理器终端）中执行：
+`boot_b` 尾部常驻的 **PABL-FB v3.1.0** 原生支持开机按 **`音量上 + 音量下`** 进入图形菜单 → 选择 **`重启 > UEFI ESP`**，单次链式引导（One-shot chainload）外接 USB-C U 盘或内置 FAT 分区（`logfs`）中的 `\EFI\BOOT\BOOTAA64.EFI`。
+
+- 运行结束（按任意键或 15 秒自动返回）后直接回到 PABL-FB，下次开机默认正常进入 HyperOS；
+- 就算中途异常重启，也不影响活动槽位与伪回锁状态，无电脑亦 100% 可自恢复。
+
+---
+
+## 第一步：确认 `logfs` 分区（或外接 FAT32 U 盘）可用
+
+在手机 HyperOS Root 终端执行：
 
 ```sh
-# 1. 确认当前活动槽位必须是 _b
-getprop ro.boot.slot_suffix
-# 预期输出: _b（如果不是 _b 请立即停止！）
-
-# 2. 完整备份当前 boot_a（用于随时无损还原）
-dd if=/dev/block/by-name/boot_a of=/sdcard/bixi_boot_a_backup.img bs=1M
-sha256sum /sdcard/bixi_boot_a_backup.img
+mkdir -p /data/local/tmp/m_logfs
+mount -t vfat -o ro /dev/block/by-name/logfs /data/local/tmp/m_logfs
+df -h /data/local/tmp/m_logfs
+ls -la /data/local/tmp/m_logfs
+umount /data/local/tmp/m_logfs
 ```
 
+确认挂载成功且可用空间 ≥ 1 MiB 后继续下一步。
+
 ---
 
-## 第二步：校验并写入镜像到 `boot_a`
+## 第二步：将 `BOOTAA64.EFI` 放入 `logfs:\EFI\BOOT\`
 
-私有 Release 提供两个同源镜像：
-- **`Mu-bixi-release.img`（首推先测）**：标准图形版，点亮后显示 Project Silicium Logo，底部提示 **`[Volume Up] Boot Manager`**；
-- **`Mu-bixi-debug.img`（排错专用）**：开启 `FrameBufferSerialPortLib`，会把 SEC/PEI/DXE 每一行调试日志直接实时打印在内屏上（无电脑排错神器）。
-
-下载到 `/sdcard/Download/` 后执行：
+从 Release 下载 `BOOTAA64.EFI`（纯开源 `BixiStage1Diag.efi`，体积仅 ~30–60 KB）到 `/sdcard/Download/BOOTAA64.EFI`，核对 SHA-256 后执行：
 
 ```sh
-# 1. 核对 SHA-256（与 Release 页面完全一致再继续）
-sha256sum /sdcard/Download/Mu-bixi-release.img
+sha256sum /sdcard/Download/BOOTAA64.EFI
 
-# 2. 仅写入 boot_a（绝不碰 boot_b！）
-dd if=/sdcard/Download/Mu-bixi-release.img of=/dev/block/by-name/boot_a bs=4M conv=fsync
+mkdir -p /data/local/tmp/m_logfs
+mount -t vfat /dev/block/by-name/logfs /data/local/tmp/m_logfs
+mkdir -p /data/local/tmp/m_logfs/EFI/BOOT
+cp /sdcard/Download/BOOTAA64.EFI /data/local/tmp/m_logfs/EFI/BOOT/BOOTAA64.EFI
 sync
+ls -la /data/local/tmp/m_logfs/EFI/BOOT/
+umount /data/local/tmp/m_logfs
 ```
 
 ---
 
-## 第三步：通过 TWRP 切到 Slot A 点亮 UEFI
+## 第三步：开机进 PABL-FB 菜单单次点亮
 
-1. 关机或重启，出现重启黑屏瞬间按住 **`音量上 + 电源`** 进入 **TWRP**；
-2. 点击 **`Reboot`** → 切换到 **`Slot A`**；
-3. 点击 **`System`** 启动，松开按键观察内屏！
-
----
-
-## 第四步：首测验收项（拍图或记录即可）
-
-1. **是否点亮内屏 (`1224×2912`)** 并看到 Boot Logo 及底部 **`[Volume Up] Boot Manager`** 提示？
-2. 看到提示后立即按 **`音量上`**，能否进入 **Boot Manager Menu** 并用音量键/电源键移动选中菜单项（如 `Mass Storage`、`UEFI FrontPage` 等）？（如果不按音量上，当前未装 Windows 时预期出现 `NoBootOS` 图标，同样说明 UEFI 已成功跑完！）
-3. 如果 `RELEASE` 版出现黑屏或重启，换刷同 Release 里的 **`Mu-bixi-debug.img`** 到 `boot_a`，手机拍下内屏滚屏日志最后停住的画面发回即可精准定位到具体哪一个 DXE！
+1. 重启手机，黑屏瞬间**同时按住 `音量上 + 音量下`** 进入 **PABL-FB 菜单**；
+2. 音量键移动选中 **`重启 > UEFI ESP`**，按电源键确认；
+3. 观察内屏打印 **`bixi-woa Stage 1 PC-Free UEFI Diagnostic`** 完整诊断输出（可拍照留底）；
+4. 按任意音量/电源键（或等待 15 秒自动返回）回到 PABL-FB，再选 **Android** 回到 HyperOS。
 
 ---
 
-## 第五步：随时切回 HyperOS (Slot B) 与抓崩溃日志
+## 第四步：在 HyperOS 中回读落盘诊断报告
 
-- **正常退出或遇到黑屏/卡死**：长按电源键 ~10 秒强制重启 → 立即按住 **`音量上 + 电源`** 进 **TWRP** → `Reboot` → 切换回 **`Slot B`** → `System`，10 秒恢复完整 HyperOS。
-- **如果发生黑屏/未进菜单**，切回 Slot B 开机后第一时间抓取 `pstore` / `ramoops` 传回来即可精准定位卡在哪个 DXE：
-  ```sh
-  ls -la /sys/fs/pstore/
-  cat /sys/fs/pstore/console-ramoops* > /sdcard/bixi_uefi_pstore.txt 2>/dev/null || true
-  ```
-- **还原 `boot_a`**：随时在 Slot B Root 下执行 `dd if=/sdcard/bixi_boot_a_backup.img of=/dev/block/by-name/boot_a bs=4M conv=fsync && sync` 即可 100% 复原。
+`BOOTAA64.EFI` 会自动把全部硬件/ACPI/GOP/MemoryMap/UFS 探测结果写入 `logfs` 根目录的 `\bixi_stage1_report.txt`：
+
+```sh
+mkdir -p /data/local/tmp/m_logfs
+mount -t vfat -o ro /dev/block/by-name/logfs /data/local/tmp/m_logfs
+cat /data/local/tmp/m_logfs/bixi_stage1_report.txt
+umount /data/local/tmp/m_logfs
+```
+
+将该输出发回，即可确认 PABL-FB 协议栈、ACPI 状态与 UFS LUN 挂载实况，立即推进 Stage 2（注入 SM8750 Windows ACPI + 拉起 WinPE ARM64 图形桌面）！
+
+---
+
+## 附：清理测试文件
+
+测试完毕如需从 `logfs` 清除测试文件：
+
+```sh
+mkdir -p /data/local/tmp/m_logfs
+mount -t vfat /dev/block/by-name/logfs /data/local/tmp/m_logfs
+rm -rf /data/local/tmp/m_logfs/EFI /data/local/tmp/m_logfs/bixi_stage1_report.txt
+sync
+umount /data/local/tmp/m_logfs
+```
