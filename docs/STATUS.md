@@ -11,8 +11,8 @@
 | 阶段 | 目标 | 分区表风险 | 状态 |
 | --- | --- | --- | --- |
 | **Stage 0** | 独立建仓、硬件建档、`Mu-Silicium` `bixiPkg` + 初始 SM8750 ACPI 工程与首版 UEFI 编译通过 | **零（仅构建）** | ✅ 已完成 |
-| **Stage 1** | 免改分区点亮 `bixi` WOA UEFI：内屏 `1224×2912` 显示、音量/电源键导航、Boot Manager 菜单、UFS 挂载核验 | **零（不改 GPT）** | 🔧 待首轮真机测试 |
-| **Stage 2** | 免改分区拉起 `WinPE ARM64` 图形桌面：8 核 CPU + 12 GB 内存识别 + USB 键鼠 + `Synaptics S3910` 内屏触控 | **零（不改 GPT）** | ⏳ 计划中 |
+| **Stage 1** | 免刷机免切槽跑通 `bixi` UEFI 诊断（`PABL-FB` → `UEFI ESP`）：内屏 GOP、EL1、12 GB RAM、6× UFS LUN 与原厂 ACPI 探明 | **零（不改 GPT）** | ✅ **真机实测通过！** |
+| **Stage 2** | 零切槽动态注入 SM8750/`bixi` ACPI（去 ITS + 完整 DSDT），拉起 `WinPE ARM64` 图形桌面 + `Synaptics S3910` 内屏触控 | **零（不改 GPT）** | 🔧 下一阶段 |
 | **Stage 3** | 备份并安全分区安装完整 Win11 ARM64：UFS 全速 → Adreno 830 3D 加速 → WCN7860 Wi-Fi/BT → 电池/充电/温控保护 | ⚠️ 需全备份后操作 | ⏳ 计划中 |
 | **Stage 4** | 3× `cs35l43` 音频、休眠唤醒、外屏 (`1208×1392`) 与双屏合盖状态、指纹与进阶打磨 | 低 | ⏳ 计划中 |
 
@@ -22,10 +22,12 @@
 
 | 类别 | 组件 / 功能 | 硬件规格 | 当前状态 | 备注 |
 | --- | --- | --- | --- | --- |
-| **引导** | `Mu-Silicium` `bixiPkg` UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出待真机测 | 51 PE 全验证通过，提供 `RELEASE` + `DEBUG` 双版镜像 |
-| **引导** | 初始 SM8750 ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 | 🔧 已编入待真机测 | `iasl` `0 Errors / 0 Warnings`，GTDT 按真机 DTS 修正为 `LEVEL_LOW` |
-| **引导** | 暖重启保日志（`BixiResetSystemLib`） | PSCI `SYSTEM_RESET2` + `ramoops` | 🔧 已编入待真机测 | 配合 `DEBUG` 屏显日志实现无电脑排错闭环 |
-| **显示** | 内屏基础显示（SimpleFB / GOP） | `1224×2912` LTPO CMD DSC | 🔧 接入中 | 继承 ABL 点亮帧缓冲 `0xFC800000` |
+| **引导** | `PABL-FB` 零切槽单次链式引导 (`BOOTAA64.EFI`) | `UEFI 2.70` / `EL1` / `MIDR 0x514F0014` | ✅ 真机通过 | `logfs:\EFI\BOOT\BOOTAA64.EFI` 亮屏并回写 `\bixi_stage1_report.txt` |
+| **引导** | `Mu-Silicium` `bixiPkg` 独立 UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出 | 52 PE 全验证通过，供非 PABL-FB 解锁设备使用 |
+| **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 (去 20B ITS) | 🔧 待 Stage 2 注入 | 已实测 PABL-FB 原生 `APIC` 为 728B（含 ITS），Stage 2 将动态替换 |
+| **显示** | 内屏基础显示（SimpleFB / GOP） | `1224×2912` (`0xFC800000`, `13923 KiB`) | ✅ 真机通过 | PixelFormat=1 (BGRX), Stride=1224 |
+| **内存** | 12 GB LPDDR5X 全量探测 | `Usable 10510 MiB` + `Resv 764 MiB` | ✅ 真机通过 | `Max RAM End = 0x0B00000000` |
+| **存储** | UFS 4.0（UEFI 阶段 6× LUN 全挂载） | `LUN0 ~250 GB` + `LUN1..5`, 135 分区 | ✅ 真机通过 | 10 个 FAT 卷原生读写正常，无需 `UFSDxe` 唤醒补丁 |
 | **显示** | 内屏动态刷新率 / 亮度调节 | `xiaomi,bixi-prim-42-02-0a` | ⏳ 计划中 | Stage 3 配合显卡/显示扩展驱动实现 |
 | **显示** | 外屏与合盖切屏 | `1208×1392` + ADSP SSC 软霍尔 | ⏳ 计划中 | Stage 4 进阶项 |
 | **显示** | USB-C 有线 DP Alt Mode 视频输出 | 仅硬件接 eUSB2 HS | ❌ 硬件不支持 | 改用无线投屏 / 串流 / DisplayLink |

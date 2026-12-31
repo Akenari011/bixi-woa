@@ -16,6 +16,11 @@
 4. **内/外屏触控精确总线**：内屏 `Synaptics S3910` 位于 `SPI2 (0x00A88000, GSI 387, IRQ GPIO 162, RST GPIO 161)`；外屏 `Goodix GT9916` 位于 `SPI10 (0x00888000, GSI 616)` 且前期 `_STA=0` 隔离。
 5. **Post-ABL DXE 避坑**：沿用 `bixi` 实机验证结论，省略 `GLinkDxe` 与 `QRKSDxe`，保留 `QcomWDogDxe` 看门狗，并引入 `BixiResetSystemLib`（高通 OEM SMC + `PSCI SYSTEM_RESET2` 暖重启保 `ramoops` 内存，便于无电脑采集重启日志）。
 
-### 3. 下一步（Stage 1 真机点亮）
-- 完成首版 `Mu-bixi-release.img` 全量编译与镜像格式校验；
-- 推送至私有产物仓 `Akenari011/bixi-woa-builds`，由用户采用「**Slot B 锁死不动 + 先备份 `boot_a` + 仅刷 `boot_a` + TWRP 切 Slot A**」无电脑零分区破坏方案开展首轮真机点亮验证。
+### 3. Stage 1 真机首飞成功（零刷机 · 零切槽 · 零改分区）
+- 通过 `PABL-FB v3.1.0`（`svc power reboot pabl` → `重启 > UEFI ESP`）成功单次链式引导 `/dev/logfs/EFI/BOOT/BOOTAA64.EFI`（`BixiStage1Diag.efi`, 12,800 B），内屏亮屏输出诊断并自动持久化 `bixi_stage1_report.txt`（2,315 B）后干净返回 PABL-FB：
+  - **CPU & 固件**：`UEFI 2.70`、`EL1`、`MIDR_EL1 = 0x514F0014`（Oryon V2）、`CNTFRQ_EL0 = 19200000 Hz`；
+  - **内屏 GOP**：`1224 × 2912`、`Stride = 1224`、`PixelFormat = 1`、`FrameBuffer = 0xFC800000 (13923 KiB)`；
+  - **内存**：`Usable RAM = 10510 MiB`、`Reserved = 764 MiB`、`Max RAM End = 0x0B00000000`（完整 12 GB）；
+  - **存储**：**UFS 4.0 全部 6 颗 LUN（`LUN0 ~250164 MiB` + `LUN1..5`）、135 个 GPT 分区、10 个 FAT 卷全量原生挂载可读写**，证明 `bixi` 原厂 `UFSDxe` 无需链路唤醒二进制补丁；
+  - **ACPI 关键发现**：`EFI_ACPI_TABLE_PROTOCOL = PRESENT`，PABL-FB 原生 XSDT 含 10 张 QCOM 表（含 51 KB `CSRT`、`MCFG`、`DBG2`），但原厂 `APIC` 长 **728 字节**（比无 ITS 的 708 字节多出正好 20 字节的 `GIC_ITS` 子表，会触发 Gunyah 拦截导致 Windows HAL Phase-0 崩溃），且 `FACP` 指向 36 字节空壳 `DSDT`。
+- **下一步（Stage 2）**：编写 `BixiWoaLoader.efi` 在 PABL-FB 环境下动态替换 `APIC/FACP/GTDT/PPTT/DSDT` 并解绑 MDP SMMU，直接零切槽拉起 `WinPE ARM64` 图形桌面！
