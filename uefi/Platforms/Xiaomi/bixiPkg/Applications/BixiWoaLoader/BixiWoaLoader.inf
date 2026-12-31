@@ -1,0 +1,52 @@
+## @file
+#  bixi-woa Stage 2 Zero-Flash Windows ARM64 Chainloader (BixiWoaLoader.efi)
+#
+#  Invoked one-shot via PABL-FB v3.1.0 ("Reboot > UEFI ESP"):
+#    1. Backs up stock QCOM ACPI tables (including 51 KB CSRT / MCFG / DBG2) once.
+#    2. Atomically replaces UEFI ACPI 2.0 RSDP/XSDT with clean bixi SM8750 tables
+#       (DSDT + FADT + MADT without Gunyah-trapped ITS + GTDT LEVEL_LOW + PPTT).
+#    3. Signals Qualcomm USB host init & enumerates USB-C removable FAT32 drives.
+#    4. Chainloads \EFI\Microsoft\Boot\bootmgfw.efi (WinPE / Windows 11 ARM64).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BixiWoaLoader
+  FILE_GUID                      = B1C10020-2505-4F12-9B1C-5849414F4D49
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  BixiWoaLoader.c
+  BixiAcpiBlobs.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiLoadedImageProtocolGuid
+  gEfiPciIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiUsb2HcProtocolGuid
+  gEfiUsbIoProtocolGuid
+
+[Guids]
+  gEfiAcpi10TableGuid
+  gEfiAcpi20TableGuid

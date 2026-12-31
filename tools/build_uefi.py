@@ -107,18 +107,26 @@ def main() -> int:
     if built_fd.is_file():
         print(f"[OK] UEFI FD size : {built_fd.stat().st_size} bytes (SHA-256: {sha256_file(built_fd)})")
 
-    diag_efi = mu_root / f"Build/bixiPkg/{args.release}_CLANGPDB/AARCH64/BixiStage1Diag.efi"
-    if diag_efi.is_file():
-        bootaa64 = out_dir / "BOOTAA64.EFI"
-        shutil.copy2(diag_efi, bootaa64)
-        pe = bootaa64.read_bytes()
-        if pe[:2] != b"MZ":
-            raise RuntimeError("BOOTAA64.EFI missing MZ header")
-        pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
-        mach = struct.unpack_from("<H", pe, pe_off + 4)[0]
-        if pe[pe_off:pe_off+4] != b"PE\0\0" or mach != 0xAA64:
-            raise RuntimeError(f"BOOTAA64.EFI invalid PE/AArch64 header (machine=0x{mach:04x})")
-        print(f"[OK] Chainload EFI: {bootaa64} ({len(pe)} bytes, AArch64 PE/COFF, SHA-256: {sha256_file(bootaa64)})")
+    for src_name, out_name in [
+        ("BixiStage1Diag.efi", "BixiStage1Diag.efi"),
+        ("BixiWoaLoader.efi", "BixiWoaLoader.efi"),
+    ]:
+        efi_src = mu_root / f"Build/bixiPkg/{args.release}_CLANGPDB/AARCH64/{src_name}"
+        if efi_src.is_file():
+            efi_dst = out_dir / out_name
+            shutil.copy2(efi_src, efi_dst)
+            pe = efi_dst.read_bytes()
+            if pe[:2] != b"MZ":
+                raise RuntimeError(f"{out_name} missing MZ header")
+            pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+            mach = struct.unpack_from("<H", pe, pe_off + 4)[0]
+            if pe[pe_off:pe_off+4] != b"PE\0\0" or mach != 0xAA64:
+                raise RuntimeError(f"{out_name} invalid PE/AArch64 header (machine=0x{mach:04x})")
+            print(f"[OK] Chainload EFI: {efi_dst} ({len(pe)} bytes, AArch64 PE/COFF, SHA-256: {sha256_file(efi_dst)})")
+    # Default BOOTAA64.EFI points to latest Stage 2 loader if built
+    loader_dst = out_dir / "BixiWoaLoader.efi"
+    if loader_dst.is_file():
+        shutil.copy2(loader_dst, out_dir / "BOOTAA64.EFI")
     return 0
 
 

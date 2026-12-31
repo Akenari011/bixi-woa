@@ -96,3 +96,8 @@
   # Stage 1 PC-Free Diagnostic & Hand-off Verifier (standalone BOOTAA64.EFI)
   #
   bixiPkg/Applications/BixiStage1Diag/BixiStage1Diag.inf
+
+  #
+  # Stage 2 Zero-Flash Windows ARM64 Chainloader (dynamic ACPI + USB/bootmgfw.efi)
+  #
+  bixiPkg/Applications/BixiWoaLoader/BixiWoaLoader.inf

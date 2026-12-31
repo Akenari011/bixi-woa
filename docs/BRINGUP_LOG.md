@@ -23,4 +23,4 @@
   - **内存**：`Usable RAM = 10510 MiB`、`Reserved = 764 MiB`、`Max RAM End = 0x0B00000000`（完整 12 GB）；
   - **存储**：**UFS 4.0 全部 6 颗 LUN（`LUN0 ~250164 MiB` + `LUN1..5`）、135 个 GPT 分区、10 个 FAT 卷全量原生挂载可读写**，证明 `bixi` 原厂 `UFSDxe` 无需链路唤醒二进制补丁；
   - **ACPI 关键发现**：`EFI_ACPI_TABLE_PROTOCOL = PRESENT`，PABL-FB 原生 XSDT 含 10 张 QCOM 表（含 51 KB `CSRT`、`MCFG`、`DBG2`），但原厂 `APIC` 长 **728 字节**（比无 ITS 的 708 字节多出正好 20 字节的 `GIC_ITS` 子表，会触发 Gunyah 拦截导致 Windows HAL Phase-0 崩溃），且 `FACP` 指向 36 字节空壳 `DSDT`。
-- **下一步（Stage 2）**：编写 `BixiWoaLoader.efi` 在 PABL-FB 环境下动态替换 `APIC/FACP/GTDT/PPTT/DSDT` 并解绑 MDP SMMU，直接零切槽拉起 `WinPE ARM64` 图形桌面！
+- **Stage 2 引导器已落地（`v0.2.0-stage2-loader`）**：完成纯开源 `BixiWoaLoader.efi`（内置 5 张经 `iasl` 0E/0W 与二进制检验的 `bixi` Windows ACPI 表）：首次运行自动将原厂 10 张 QCOM 表（含 51 KB `CSRT`）备份至 `\bixi_stock_acpi\`，在 `< 4 GiB` `EfiACPIReclaimMemory` 原子替换干净 ACPI 2.0 表并清除 `ACPI 1.0`/`FDT`，触发高通 `InitUsbControllerGuid` + 递归绑定 `PciIo/Usb2Hc/UsbIo/BlockIo` 扫描外接 U 盘 `\EFI\Microsoft\Boot\bootmgfw.efi`，且任何未启动/取消/异常返回路径均完整还原原厂配置表，保证返回 PABL-FB / HyperOS 零副作用！

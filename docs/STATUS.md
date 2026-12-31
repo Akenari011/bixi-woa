@@ -1,6 +1,6 @@
 # Xiaomi MIX Flip 2 (`bixi`) Windows 11 ARM64 移植进度表
 
-> 最后更新：2026-12-31（Stage 0 初始化与首版 UEFI 工程立项）
+> 最后更新：2026-12-31（Stage 1 零切槽首飞通关；Stage 2 `BixiWoaLoader.efi` 已编译就绪待真机实测）
 >
 > 图例：✅ 已真机验证通过 · 🔧 开发/已编译待真机测试 · 🟡 部分可用/有限制 · ⏳ 计划中 · ❌ 硬件不支持
 
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | **Stage 0** | 独立建仓、硬件建档、`Mu-Silicium` `bixiPkg` + 初始 SM8750 ACPI 工程与首版 UEFI 编译通过 | **零（仅构建）** | ✅ 已完成 |
 | **Stage 1** | 免刷机免切槽跑通 `bixi` UEFI 诊断（`PABL-FB` → `UEFI ESP`）：内屏 GOP、EL1、12 GB RAM、6× UFS LUN 与原厂 ACPI 探明 | **零（不改 GPT）** | ✅ **真机实测通过！** |
-| **Stage 2** | 零切槽动态注入 SM8750/`bixi` ACPI（去 ITS + 完整 DSDT），拉起 `WinPE ARM64` 图形桌面 + `Synaptics S3910` 内屏触控 | **零（不改 GPT）** | 🔧 下一阶段 |
+| **Stage 2** | 零切槽动态注入 SM8750/`bixi` ACPI（去 ITS + 完整 DSDT），拉起 `WinPE ARM64` 图形桌面 + `Synaptics S3910` 内屏触控 | **零（不改 GPT）** | 🔧 **引导器已编出，待 U 盘首测** |
 | **Stage 3** | 备份并安全分区安装完整 Win11 ARM64：UFS 全速 → Adreno 830 3D 加速 → WCN7860 Wi-Fi/BT → 电池/充电/温控保护 | ⚠️ 需全备份后操作 | ⏳ 计划中 |
 | **Stage 4** | 3× `cs35l43` 音频、休眠唤醒、外屏 (`1208×1392`) 与双屏合盖状态、指纹与进阶打磨 | 低 | ⏳ 计划中 |
 
@@ -23,8 +23,9 @@
 | 类别 | 组件 / 功能 | 硬件规格 | 当前状态 | 备注 |
 | --- | --- | --- | --- | --- |
 | **引导** | `PABL-FB` 零切槽单次链式引导 (`BOOTAA64.EFI`) | `UEFI 2.70` / `EL1` / `MIDR 0x514F0014` | ✅ 真机通过 | `logfs:\EFI\BOOT\BOOTAA64.EFI` 亮屏并回写 `\bixi_stage1_report.txt` |
-| **引导** | `Mu-Silicium` `bixiPkg` 独立 UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出 | 52 PE 全验证通过，供非 PABL-FB 解锁设备使用 |
-| **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 (去 20B ITS) | 🔧 待 Stage 2 注入 | 已实测 PABL-FB 原生 `APIC` 为 728B（含 ITS），Stage 2 将动态替换 |
+| **引导** | `BixiWoaLoader.efi` 零切槽 Windows 链式引导器 | 动态替换 5 张 ACPI + 原厂表备份 + USB-C 枚举 | 🔧 已编出 | 支持无副作用回退 PABL-FB、`Vol+` 热插拔重扫与链式拉起 `bootmgfw.efi` |
+| **引导** | `Mu-Silicium` `bixiPkg` 独立 UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出 | 53 PE 全验证通过，供非 PABL-FB 解锁设备使用 |
+| **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 (去 20B ITS) | 🔧 已嵌入引导器 | 实测 PABL-FB 原生 `APIC` 为 728B（含 ITS），`BixiWoaLoader` 将在 `<4 GiB` 动态替换 |
 | **显示** | 内屏基础显示（SimpleFB / GOP） | `1224×2912` (`0xFC800000`, `13923 KiB`) | ✅ 真机通过 | PixelFormat=1 (BGRX), Stride=1224 |
 | **内存** | 12 GB LPDDR5X 全量探测 | `Usable 10510 MiB` + `Resv 764 MiB` | ✅ 真机通过 | `Max RAM End = 0x0B00000000` |
 | **存储** | UFS 4.0（UEFI 阶段 6× LUN 全挂载） | `LUN0 ~250 GB` + `LUN1..5`, 135 分区 | ✅ 真机通过 | 10 个 FAT 卷原生读写正常，无需 `UFSDxe` 唤醒补丁 |
