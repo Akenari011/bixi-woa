@@ -31,7 +31,8 @@
        - **MADT (`02_APIC.bin`, 728 B)**：8 核 Oryon V2 GICR (`0x16080000` 步长 `0x40000`)、`MPIDR` (`0x0..0x500` + `0x10000/0x10100`)、`GICD 0x16000000`、`VGIC=25`、`PMU=23` 与我们自建 `Madt.aslc` 100% 吻合，且实锤原厂多出正好 20 字节的 `GIC_ITS @ 0x16040000`；
        - **GTDT (`05_GTDT.bin`, 156 B)**：实测真机原厂与小米 15 Pro (`haotianPkg`) 一致均为 `flags=0x4` (`ALWAYS_ON_CAPABILITY`)，已立即将 `Gtdt.aslc` 对齐为 `0x4`；
        - **MCFG (`06_MCFG.bin`, 156 B)**：记录 7 段 PCIe ECAM 基址（Seg0 `0x700000000`、Seg1 `0x600000000`、Seg2..6 `0x3c000000..0x30000000`）；
-    4. **USB-C 枚举根因定位与修复（`v0.2.1` → `v0.2.2`）**：
+    4. **USB-C 枚举根因定位与修复（`v0.2.1` → `v0.2.3`）**：
        - `v0.2.0` 实测 `PciIo=0 | Usb2Hc=0`，因进入 PABL-FB 时停留在 Fastboot Device 模式；
        - `v0.2.1` 实测通过 `QcomUsbConfigProtocol->StartController(0, 0x08)` **一次成功切换至 XHCI Host（`StartController(0, HOST) -> Success`, `PciIo=1 | Usb2Hc=1`）**；
-       - `v0.2.2` 进一步通过 `QcomUsbPwrCtrlProtocol` (`SetSrcMaxOutputCurrent(0, 900mA)` + `SetVbusEn(0, TRUE)`) 主动开启 Type-C 5V OTG 供电，改用 UEFI `WaitForEvent` 定时等待、打印 XHCI RootHub 端口硬件状态（`CONN/EN/PWR/HS`），并对 `Usb2Hc` 执行 `Disconnect+Connect` 强制 `UsbBusDxe` 重扫已上电 U 盘。
+       - `v0.2.2` 实测发现 `UsbPwrCtrl.SetSrcMaxOutputCurrent` 返回 `Unsupported` 且 `VBUS SrcOK=0`，确认 `UsbPwrCtrlDxe` 对 OTG 落入 `AUTO` 空操作；
+       - `v0.2.3` 改为直接调用高通 `QcomPmicSchgProtocol` (`GetPmicInfo` + `SetOtgCurrentLimit(900mA)` + `EnableOtg(TRUE)`) 强制拉起 PMIC 5V OTG Boost，同时检查 `Usb2Hc->GetState()` 并在需要时切换至 `Operational`、经 `PciIo` 安全读取 XHCI BAR0 (`USBCMD/USBSTS/PORTSC0/1`)，配合手机本地格式化就绪的 16 GiB GPT EFI FAT32 启动 U 盘（`BIXI_WOA`）进行无拓展坞直连验证。

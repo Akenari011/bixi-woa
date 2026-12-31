@@ -57,6 +57,10 @@ STATIC EFI_GUID  mQcomUsbPwrCtrlProtocolGuid = {
   0xe07df17e, 0xe79e, 0x4150, { 0x93, 0x78, 0x50, 0x62, 0x3a, 0x14, 0x99, 0x4a }
 };
 
+STATIC EFI_GUID  mQcomPmicSchgProtocolGuid = {
+  0xae6ae96e, 0x483f, 0x42ae, { 0x9c, 0xc1, 0x9f, 0xac, 0x1b, 0x58, 0x47, 0x28 }
+};
+
 // Verified against bixi Pakala BOOT.MXF.2.5.1 UsbInitDxe + UsbConfigDxe ABI
 #define QCOM_USB_CORE_0                0U
 #define QCOM_USB_MODE_HOST_XHCI        0x08U
@@ -70,6 +74,12 @@ STATIC EFI_GUID  mQcomUsbPwrCtrlProtocolGuid = {
 #define QCOM_USBPWR_OFF_GET_VBUS_OK    0x18U
 #define QCOM_USBPWR_OFF_SET_SRC_CURR   0x48U
 #define QCOM_USBPWR_OFF_SET_VBUS_EN    0x50U
+
+// Verified against bixi Pakala BOOT.MXF.2.5.1 PmicDxe + UsbPwrCtrlDxe ABI (no This arg!)
+#define QCOM_SCHG_OFF_SET_OTG_ILIM     0x38U
+#define QCOM_SCHG_OFF_ENABLE_OTG       0x60U
+#define QCOM_SCHG_OFF_GET_OTG_STATUS   0x78U
+#define QCOM_SCHG_OFF_GET_PMIC_INFO    0x110U
 
 typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_START_FN) (
   IN VOID    *This,
@@ -104,6 +114,25 @@ typedef EFI_STATUS (EFIAPI *QCOM_USBPWR_SET_VBUS_FN) (
   IN BOOLEAN  Enable
   );
 
+typedef EFI_STATUS (EFIAPI *QCOM_SCHG_GET_PMIC_INFO_FN) (
+  OUT VOID  *SchgPmicInfo
+  );
+
+typedef EFI_STATUS (EFIAPI *QCOM_SCHG_SET_OTG_ILIM_FN) (
+  IN UINT32  PmicDeviceIndex,
+  IN UINT32  CurrentMa
+  );
+
+typedef EFI_STATUS (EFIAPI *QCOM_SCHG_ENABLE_OTG_FN) (
+  IN UINT32   PmicDeviceIndex,
+  IN BOOLEAN  Enable
+  );
+
+typedef EFI_STATUS (EFIAPI *QCOM_SCHG_GET_OTG_STATUS_FN) (
+  IN  UINT32  PmicDeviceIndex,
+  OUT UINT32  *OtgStatus
+  );
+
 STATIC CHAR8                 *mLogBuf          = NULL;
 STATIC UINTN                 mLogUsed          = 0;
 STATIC VOID                  *mOrigAcpi20      = NULL;
@@ -113,8 +142,11 @@ STATIC EFI_PHYSICAL_ADDRESS  mAcpiPoolPhys     = 0;
 STATIC BOOLEAN               mAcpiReplaced     = FALSE;
 STATIC VOID                  *mUsbConfigProto  = NULL;
 STATIC VOID                  *mUsbPwrProto     = NULL;
+STATIC VOID                  *mPmicSchgProto   = NULL;
+STATIC UINT32                mSchgPmicIdx      = 7;
 STATIC BOOLEAN               mSwitchedToHost   = FALSE;
 STATIC BOOLEAN               mEnabledVbus      = FALSE;
+STATIC BOOLEAN               mEnabledSchgOtg   = FALSE;
 
 #pragma pack(1)
 typedef struct {
@@ -419,6 +451,15 @@ RestoreOriginalTables (
     mSwitchedToHost = FALSE;
   }
 
+  if (mEnabledSchgOtg && (mPmicSchgProto != NULL)) {
+    QCOM_SCHG_ENABLE_OTG_FN  EnOtgFn = NULL;
+    CopyMem (&EnOtgFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_ENABLE_OTG, sizeof (EnOtgFn));
+    if (EnOtgFn != NULL) {
+      EnOtgFn (mSchgPmicIdx, FALSE);
+    }
+    mEnabledSchgOtg = FALSE;
+  }
+
   if (mEnabledVbus && (mUsbPwrProto != NULL)) {
     QCOM_USBPWR_SET_VBUS_FN  SetVbusFn = NULL;
     CopyMem (&SetVbusFn, (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_VBUS_EN, sizeof (SetVbusFn));
@@ -603,54 +644,73 @@ EnableUsbTypeCVbus (
   IN EFI_HANDLE  ImageHandle
   )
 {
-  EFI_STATUS               Status;
-  QCOM_USBPWR_GET_BOOL_FN  GetVbusDetFn = NULL;
-  QCOM_USBPWR_GET_BOOL_FN  GetVbusOkFn  = NULL;
-  QCOM_USBPWR_SET_CURR_FN  SetCurrFn    = NULL;
-  QCOM_USBPWR_SET_VBUS_FN  SetVbusFn    = NULL;
-  BOOLEAN                  VbusDet      = FALSE;
-  BOOLEAN                  VbusOk       = FALSE;
+  EFI_STATUS                  Status;
+  QCOM_USBPWR_GET_BOOL_FN     GetVbusOkFn  = NULL;
+  QCOM_USBPWR_SET_VBUS_FN     SetVbusFn    = NULL;
+  QCOM_SCHG_GET_PMIC_INFO_FN  GetPmicInfFn = NULL;
+  QCOM_SCHG_SET_OTG_ILIM_FN   SetOtgIlimFn = NULL;
+  QCOM_SCHG_ENABLE_OTG_FN     EnOtgFn      = NULL;
+  QCOM_SCHG_GET_OTG_STATUS_FN GetOtgStFn   = NULL;
+  BOOLEAN                     VbusOk       = FALSE;
+  UINT32                      PmicInfo[32];
+  UINT32                      OtgSt        = 0xFF;
 
   Status = gBS->LocateProtocol (&mQcomUsbPwrCtrlProtocolGuid, NULL, &mUsbPwrProto);
   LogPrint ("  QcomUsbPwrCtrlProtocol: %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  if (mUsbPwrProto == NULL) {
-    return;
-  }
-
-  CopyMem (&GetVbusDetFn, (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_GET_VBUS_DET, sizeof (GetVbusDetFn));
-  CopyMem (&GetVbusOkFn,  (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_GET_VBUS_OK,  sizeof (GetVbusOkFn));
-  CopyMem (&SetCurrFn,    (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_SRC_CURR, sizeof (SetCurrFn));
-  CopyMem (&SetVbusFn,    (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_VBUS_EN,  sizeof (SetVbusFn));
-
-  if (GetVbusDetFn != NULL) {
-    Status = GetVbusDetFn (0, &VbusDet);
-    LogPrint ("  VBUS Detect (before)  : %u (%r)\r\n", VbusDet ? 1 : 0, Status);
-  }
-  if (GetVbusOkFn != NULL) {
-    Status = GetVbusOkFn (0, &VbusOk);
-    LogPrint ("  VBUS SrcOK  (before)  : %u (%r)\r\n", VbusOk ? 1 : 0, Status);
-  }
-
-  SaveLogToOwnVolume (ImageHandle);
-
-  if (SetCurrFn != NULL) {
-    Status = SetCurrFn (0, 900);
-    LogPrint ("  SetSrcMaxOutputCurrent(0, 900mA) -> %r\r\n", Status);
-  }
-  if (SetVbusFn != NULL) {
-    Status = SetVbusFn (0, TRUE);
-    LogPrint ("  SetVbusEn(0, TRUE)               -> %r\r\n", Status);
-    if (!EFI_ERROR (Status)) {
-      mEnabledVbus = TRUE;
+  if (mUsbPwrProto != NULL) {
+    CopyMem (&GetVbusOkFn, (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_GET_VBUS_OK, sizeof (GetVbusOkFn));
+    CopyMem (&SetVbusFn,   (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_VBUS_EN, sizeof (SetVbusFn));
+    if (SetVbusFn != NULL) {
+      Status = SetVbusFn (0, TRUE);
+      LogPrint ("  UsbPwrCtrl.SetVbusEn(0, 1) -> %r\r\n", Status);
+      if (!EFI_ERROR (Status)) {
+        mEnabledVbus = TRUE;
+      }
     }
   }
 
-  WaitMsWithEvents (500);
+  Status = gBS->LocateProtocol (&mQcomPmicSchgProtocolGuid, NULL, &mPmicSchgProto);
+  LogPrint ("  QcomPmicSchgProtocol  : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
+  if (mPmicSchgProto != NULL) {
+    CopyMem (&GetPmicInfFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_GET_PMIC_INFO,  sizeof (GetPmicInfFn));
+    CopyMem (&SetOtgIlimFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_SET_OTG_ILIM,   sizeof (SetOtgIlimFn));
+    CopyMem (&EnOtgFn,      (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_ENABLE_OTG,     sizeof (EnOtgFn));
+    CopyMem (&GetOtgStFn,   (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_GET_OTG_STATUS, sizeof (GetOtgStFn));
+
+    ZeroMem (PmicInfo, sizeof (PmicInfo));
+    if (GetPmicInfFn != NULL) {
+      Status = GetPmicInfFn (PmicInfo);
+      LogPrint ("  Schg.GetPmicInfo -> %r (idx@+0x20=%u, raw0..3=%u,%u,%u,%u)\r\n",
+                Status, PmicInfo[8], PmicInfo[0], PmicInfo[1], PmicInfo[2], PmicInfo[3]);
+      if (!EFI_ERROR (Status) && (PmicInfo[8] < 16)) {
+        mSchgPmicIdx = PmicInfo[8];
+      }
+    }
+
+    SaveLogToOwnVolume (ImageHandle);
+
+    if (SetOtgIlimFn != NULL) {
+      Status = SetOtgIlimFn (mSchgPmicIdx, 900);
+      LogPrint ("  Schg.SetOtgIlim(pmic=%u, 900mA) -> %r\r\n", mSchgPmicIdx, Status);
+    }
+    if (EnOtgFn != NULL) {
+      Status = EnOtgFn (mSchgPmicIdx, TRUE);
+      LogPrint ("  Schg.EnableOtg(pmic=%u, TRUE)   -> %r\r\n", mSchgPmicIdx, Status);
+      if (!EFI_ERROR (Status)) {
+        mEnabledSchgOtg = TRUE;
+      }
+    }
+    WaitMsWithEvents (500);
+    if (GetOtgStFn != NULL) {
+      Status = GetOtgStFn (mSchgPmicIdx, &OtgSt);
+      LogPrint ("  Schg.GetOtgStatus(pmic=%u)      -> %u (%r)\r\n", mSchgPmicIdx, OtgSt, Status);
+    }
+  }
 
   if (GetVbusOkFn != NULL) {
     VbusOk = FALSE;
     Status = GetVbusOkFn (0, &VbusOk);
-    LogPrint ("  VBUS SrcOK  (after)   : %u (%r)\r\n", VbusOk ? 1 : 0, Status);
+    LogPrint ("  VBUS SrcOK (after)    : %u (%r)\r\n", VbusOk ? 1 : 0, Status);
   }
 }
 
@@ -715,6 +775,39 @@ SwitchQcomUsbToHost (
 
 STATIC
 VOID
+DumpXhciBar0Regs (
+  IN EFI_HANDLE  HcHandle
+  )
+{
+  EFI_PCI_IO_PROTOCOL  *PciIo   = NULL;
+  UINT32               Cap0     = 0;
+  UINT32               Hcs1     = 0;
+  UINT32               UsbCmd   = 0;
+  UINT32               UsbSts   = 0;
+  UINT32               PortSc0  = 0;
+  UINT32               PortSc1  = 0;
+  UINT32               CapLen;
+
+  if (EFI_ERROR (gBS->HandleProtocol (HcHandle, &gEfiPciIoProtocolGuid, (VOID **)&PciIo)) || (PciIo == NULL)) {
+    return;
+  }
+  if (EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x00, 1, &Cap0))) {
+    return;
+  }
+  CapLen = Cap0 & 0xFFU;
+  PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x04, 1, &Hcs1);
+  if ((CapLen >= 0x20U) && (CapLen <= 0x80U)) {
+    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x00,  1, &UsbCmd);
+    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x04,  1, &UsbSts);
+    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x400, 1, &PortSc0);
+    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x410, 1, &PortSc1);
+  }
+  LogPrint ("    XHCI BAR0: CapLen=0x%02x HCS1=0x%08x CMD=0x%08x STS=0x%08x PORTSC0=0x%08x PORTSC1=0x%08x\r\n",
+            CapLen, Hcs1, UsbCmd, UsbSts, PortSc0, PortSc1);
+}
+
+STATIC
+VOID
 ProbeAndReconnectUsb2Hc (
   VOID
   )
@@ -731,6 +824,7 @@ ProbeAndReconnectUsb2Hc (
 
   for (Idx = 0; Idx < HcCount; Idx++) {
     EFI_USB2_HC_PROTOCOL  *Usb2Hc   = NULL;
+    EFI_USB_HC_STATE      HcState   = EfiUsbHcStateHalt;
     UINT8                 MaxSpeed  = 0;
     UINT8                 PortCount = 0;
     UINT8                 Is64Bit   = 0;
@@ -738,6 +832,16 @@ ProbeAndReconnectUsb2Hc (
     if (EFI_ERROR (gBS->HandleProtocol (HcHandles[Idx], &gEfiUsb2HcProtocolGuid, (VOID **)&Usb2Hc)) || (Usb2Hc == NULL)) {
       continue;
     }
+
+    Status = Usb2Hc->GetState (Usb2Hc, &HcState);
+    LogPrint ("  Usb2Hc[%u]: State=%u (%r)\r\n", (UINT32)Idx, (UINT32)HcState, Status);
+    if (!EFI_ERROR (Status) && (HcState != EfiUsbHcStateOperational)) {
+      EFI_STATUS  StSet = Usb2Hc->SetState (Usb2Hc, EfiUsbHcStateOperational);
+      LogPrint ("    SetState(Operational) -> %r\r\n", StSet);
+      WaitMsWithEvents (300);
+    }
+
+    DumpXhciBar0Regs (HcHandles[Idx]);
 
     Status = Usb2Hc->GetCapability (Usb2Hc, &MaxSpeed, &PortCount, &Is64Bit);
     LogPrint ("  Usb2Hc[%u]: Cap(%r) MaxSpeed=%u Ports=%u Is64=%u\r\n",
@@ -770,7 +874,6 @@ ProbeAndReconnectUsb2Hc (
     }
     WaitMsWithEvents (1200);
 
-    // Re-read root port status after rescan
     for (Idx = 0; Idx < HcCount; Idx++) {
       EFI_USB2_HC_PROTOCOL  *Usb2Hc   = NULL;
       UINT8                 MaxSpeed  = 0;
@@ -779,6 +882,7 @@ ProbeAndReconnectUsb2Hc (
       if (EFI_ERROR (gBS->HandleProtocol (HcHandles[Idx], &gEfiUsb2HcProtocolGuid, (VOID **)&Usb2Hc)) || (Usb2Hc == NULL)) {
         continue;
       }
+      DumpXhciBar0Regs (HcHandles[Idx]);
       if (!EFI_ERROR (Usb2Hc->GetCapability (Usb2Hc, &MaxSpeed, &PortCount, &Is64Bit))) {
         for (UINT8 p = 0; p < PortCount && p < 8; p++) {
           EFI_USB_PORT_STATUS  Ps;
