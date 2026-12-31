@@ -1,0 +1,54 @@
+;
+; Xiaomi MIX Flip 2 (bixi / O8, Qualcomm SM8750-AB)
+; Inner Display Synaptics S3910 Touchscreen HID Minidriver INF
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = HIDClass
+ClassGuid   = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider    = %MfgName%
+CatalogFile = BixiTouchS3910.cat
+DriverVer   = 12/31/2026,0.2.6.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir       = 12
+BixiTouch_CopyFiles  = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+BixiTouchS3910.sys = 1,,
+
+[Manufacturer]
+%MfgName% = BixiMfg,NTarm64
+
+[BixiMfg.NTarm64]
+%BixiTouch.DeviceDesc% = BixiTouch_Inst, ACPI\BIXI3910
+
+[BixiTouch_Inst.NT]
+CopyFiles = BixiTouch_CopyFiles
+
+[BixiTouch_CopyFiles]
+BixiTouchS3910.sys
+
+[BixiTouch_Inst.NT.Services]
+AddService = BixiTouchS3910, 0x00000002, BixiTouch_Service_Inst
+
+[BixiTouch_Service_Inst]
+DisplayName    = %BixiTouch.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+LoadOrderGroup = Extended Base
+ServiceBinary  = %12%\BixiTouchS3910.sys
+
+[Strings]
+MfgName              = "bixi-woa Open Source Project"
+DiskName             = "bixi-woa Synaptics S3910 Touch Driver Disk"
+BixiTouch.DeviceDesc = "Xiaomi MIX Flip 2 Synaptics S3910 Inner Touchscreen (bixi-woa)"
+BixiTouch.SvcDesc    = "bixi-woa Synaptics S3910 HID Minidriver"

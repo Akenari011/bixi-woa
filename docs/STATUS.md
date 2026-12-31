@@ -15,7 +15,7 @@
 | **Stage 2A** | 零切槽备份原厂 10 张 QCOM ACPI 表、校准 GTDT (`flags=0x4`)、`<4 GiB` 动态注入干净 `bixi` ACPI、验证 XHCI Host | **零（不改 GPT）** | ✅ **真机实测通过！** |
 | **Stage 2B-1** | 零拓展坞 `/dev/logfs` 实机点亮微软官方 ARM64 `bootmgfw.efi (10.0.28000.367)` 图形界面（验证 GOP/字体/BCD/ACPI/无 MemoryAttr 陷阱） | **零（不改 GPT）** | ✅ **真机首亮通过！** |
 | **Stage 2B-2** | 借用现成 `rawdump (+1 MiB)` 虚拟盘零拓展坞零改分区拉起 `Build 26100` ARM64 WinPE（`ntoskrnl.exe` 8 核 + `wpeinit` 进图形桌面） | **零（不改 GPT）** | ✅ **首次进核 0 蓝屏通关！** |
-| **Stage 2C** | 移植并实机验证 `Synaptics S3910` 内屏多点触控驱动（`bixi-touch-s3910`），实现脱离外设手触操作 Win11 ARM64 | **零（不改 GPT）** | ⏳ 下一阶段 |
+| **Stage 2C** | 移植并实机验证 `Synaptics S3910` 内屏触控驱动（`BixiTouchS3910.sys`）+ 8 核/12G 自检与任务管理器交互 | **零（不改 GPT）** | 🔧 **已编出签名包，待真机实测** |
 | **Stage 3** | 备份并安全分区（或供电外设）安装完整 Win11 ARM64：UFS 全速 → Adreno 830 3D 加速 → WCN7860 Wi-Fi/BT → 电池/充电/温控保护 | ⚠️ 需全备份后操作 | ⏳ 计划中 |
 | **Stage 4** | 3× `cs35l43` 音频、休眠唤醒、外屏 (`1208×1392`) 与双屏合盖状态、指纹与进阶打磨 | 低 | ⏳ 计划中 |
 
@@ -38,7 +38,7 @@
 | **图形** | Adreno 830 硬件 3D 加速 (WDDM + D3D/Vulkan/OpenGL) | `gen80000_zap.mbn` | ⏳ 计划中 | Stage 3（参考 `haotiangpu` / `nxgpu` / `woa_oneplus_ace5_pro`） |
 | **存储** | UFS 4.0（UEFI 读 + Windows StorPort） | SM8750 UFS 4.0 | 🔧 UEFI 阶段 | 需核验原厂 `UFSDxe` 补丁及 Windows `winufs` / 链路保活 |
 | **输入** | 物理按键（音量 / 电源） | PMIC + TLMM | 🔧 UEFI 阶段 | Stage 1 验证 `ButtonsDxe`，Stage 2 补 `ACPI0011` |
-| **输入** | 内屏触控 | **Synaptics S3910** (`spi2`) | ⏳ Stage 2 | 与 OnePlus 13 同款芯片，优先移植 |
+| **输入** | 内屏触控 | **Synaptics S3910** (`spi2`, `ACPI\BIXI3910`) | 🔧 **已编出 (`v0.2.6`)** | 洁净室 WDM HID 驱动 + RPMh `ldob12` + GCC + GENI SPI2 + `0x11`/`0xC0` 双协议 |
 | **输入** | 外屏触控 | Goodix GT9916 (`spi10`) | ⏳ Stage 4 | 随外屏一起适配 |
 | **USB** | USB 2.0 OTG 键鼠 / U 盘 & 主从切换 | `DWC3` + `eUSB2` | ⏳ Stage 1–2 | 支持接扩展坞/键鼠 |
 | **网络** | Wi-Fi (WCN7860 PCIe) | `17cb:110e` | ⏳ Stage 3 | 同小米 15 Pro / 平板 8 Pro |

@@ -1,13 +1,15 @@
 #!/system/bin/sh
-# bixi-woa Stage 2B Helper: Stage Official Microsoft Windows 11 24H2 (Build 26100)
-# ARM64 WinPE into rawdump (+1 MiB) as a virtual 512B-sector GPT/FAT32 disk.
+# bixi-woa Stage 2C Helper: Stage Official Microsoft Windows 11 24H2 (Build 26100)
+# ARM64 WinPE + Clean-Room Synaptics S3910 Touch Driver into rawdump (+1 MiB).
 #
 # Safety & Compliance Guarantees:
 #   - ZERO modifications to physical UFS GPT partition table.
 #   - Preserves the stock 1 MiB Qualcomm Raw_Dmp! header on rawdump (sda25) untouched
 #     and backs it up to /sdcard/Download/bixi_rawdump_head1m_bak.bin first.
 #   - ZERO Microsoft proprietary binaries hosted in Akenari011/bixi-woa; all CABs are
-#     fetched directly from Microsoft CDN (download.microsoft.com) with SHA-256 checks.
+#     fetched directly from Microsoft CDN (download.microsoft.com) with SHA-256 checks,
+#     and BCD / SOFTWARE hives are patched locally on-device via open-source bixi-hivepatch.
+#   - Reuses /data/local/tmp/bixi_ms_cache/ so incremental driver updates take ~15 seconds.
 #   - Clean revert anytime:
 #       dd if=/dev/zero of=/dev/block/by-name/rawdump bs=1M seek=1 count=299 conv=fsync
 #
@@ -15,8 +17,9 @@
 
 set -eu
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.2.5-stage2-winpe}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.2.6-stage2-touch}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
+GH_BASE_PREV="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
 
 LOGFS="${BIXI_LOGFS:-/dev/logfs}"
@@ -29,6 +32,7 @@ WIM_BIN="${CACHE}/wimlib-imagex"
 GPT_BIN="${CACHE}/bixi-mkvirtgpt"
 MKFS_BIN="${CACHE}/mkfs.fat"
 MTOOLS_BIN="${CACHE}/mtools"
+HIVE_BIN="${CACHE}/bixi-hivepatch"
 
 CAB_UAP="e4ef343897232361feeab2810591d8ae.cab"
 SHA_UAP="b2cda6e142ec4729d07c648e02b764df4163614c1366987e472b774a0b1e7007"
@@ -48,6 +52,15 @@ SHA_WIM_BIN="9f7516d1cf90a2a3f177502ac284683d830cf1f1f3ce3153b8d73df1d9606622"
 SHA_GPT_BIN="817753ce30515fa8dce63c211e798d6d8334eafac0a2bbfc68835cb4ffacb090"
 SHA_MKFS_BIN="31d666cddcbcdb2a719e5cea0d20c772313e25f600c996a4731d8efab6ddff3a"
 SHA_MTOOLS_BIN="aa502e0754eedb9743dc2ba58f0eee4c7e30604091686e532dd8bd759031bdd4"
+
+# Stage 2C open-source touch driver + hive patcher assets
+SHA_HIVE_BIN="a90af851f4b98e6a9b321681ef465f8433f210fef2b4f461be3f634007993e5b"
+SHA_TOUCH_SYS="184063c7fef59df1a30de9eb8821e60194132720c5684fd36e0db39e58736c8e"
+SHA_TOUCH_INF="4411783f94a5938515e90e619f537c1acbf33003252287f566098e2b102385d0"
+SHA_TOUCH_CAT="56b681b531ac474558d6ee45e110542e3ab7eefb5296937e1c78fe2a40d5c55b"
+SHA_CERT_BLOB="125a2b99009b5decefd440449c85ab11f5717bf7a17e425473fe38c9e4c52b60"
+SHA_STARTNET="46742528ee8898727bc50d3256d07ce3172cfea78823f913a03e27c87fc42e09"
+CERT_THUMB="64C54C4D732627535B0985BBD264F7749BBACA82"
 
 SHA_BOOTMGFW="fae47d78487e781aa06466775cb461adeb7ff7f887fe2c15295bb2eb4f4954e1"
 SHA_BCD_FILE="18582af647e3d089ff560500fa90ac8bf3cd55ba56011ed9707647f73bfa6e6c"
@@ -75,7 +88,7 @@ fetch_cached() {
   dest="$2"
   expect="$3"
   if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$expect" ]; then
-    echo "  [CACHE HIT] $(basename "$dest") sha256=${expect}"
+    echo "  [CACHE HIT] $(basename "$dest")"
     return 0
   fi
   echo "  Downloading $(basename "$dest")..."
@@ -85,7 +98,7 @@ fetch_cached() {
 }
 
 echo "=================================================================="
-echo " bixi-woa: Zero-Hub Win11 24H2 (26100) ARM64 WinPE rawdump Setup"
+echo " bixi-woa Stage 2C: Win11 24H2 WinPE + S3910 Touch Driver Setup"
 echo "=================================================================="
 
 # 0. Strict safety checks on rawdump & logfs
@@ -115,29 +128,37 @@ if [ ! -f /sdcard/Download/bixi_rawdump_head1m_bak.bin ]; then
   echo "[SAFE] Backed up original 1 MiB rawdump header -> /sdcard/Download/bixi_rawdump_head1m_bak.bin"
 fi
 
-mkdir -p "${CACHE}"
+mkdir -p "${CACHE}/touch_v026"
 rm -rf "${STAGE}"
-mkdir -p "${STAGE}/ext" "${STAGE}/bin"
+mkdir -p "${STAGE}/ext" "${STAGE}/bin" "${STAGE}/touch"
 
-echo "[1/7] Fetching open-source BixiWoaLoader (${RELEASE_TAG}) & static ARM64 tools..."
-fetch_cached "${GH_BASE}/BOOTAA64.EFI"                 "${CACHE}/BOOTAA64.EFI" "${SHA_LOADER_DEFAULT}"
-fetch_cached "${GH_BASE}/cabextract-1.11-arm64-static" "${CAB_BIN}"            "${SHA_CAB_BIN}"
-fetch_cached "${GH_BASE}/wimlib-imagex-arm64-static"   "${WIM_BIN}"            "${SHA_WIM_BIN}"
-fetch_cached "${GH_BASE}/bixi-mkvirtgpt-arm64-static"  "${GPT_BIN}"            "${SHA_GPT_BIN}"
-fetch_cached "${GH_BASE}/mkfs.fat-4.2-arm64-static"    "${MKFS_BIN}"           "${SHA_MKFS_BIN}"
-fetch_cached "${GH_BASE}/mtools-4.0.44-noiconv-arm64-static" "${MTOOLS_BIN}"   "${SHA_MTOOLS_BIN}"
-chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}"
+echo "[1/7] Fetching open-source tools & Stage 2C S3910 touch driver (cached tools skipped)..."
+fetch_cached "${GH_BASE_PREV}/BOOTAA64.EFI"                     "${CACHE}/BOOTAA64.EFI" "${SHA_LOADER_DEFAULT}"
+fetch_cached "${GH_BASE_PREV}/cabextract-1.11-arm64-static"     "${CAB_BIN}"            "${SHA_CAB_BIN}"
+fetch_cached "${GH_BASE_PREV}/wimlib-imagex-arm64-static"       "${WIM_BIN}"            "${SHA_WIM_BIN}"
+fetch_cached "${GH_BASE_PREV}/bixi-mkvirtgpt-arm64-static"      "${GPT_BIN}"            "${SHA_GPT_BIN}"
+fetch_cached "${GH_BASE_PREV}/mkfs.fat-4.2-arm64-static"        "${MKFS_BIN}"           "${SHA_MKFS_BIN}"
+fetch_cached "${GH_BASE_PREV}/mtools-4.0.44-noiconv-arm64-static" "${MTOOLS_BIN}"       "${SHA_MTOOLS_BIN}"
+
+fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"           "${HIVE_BIN}"                             "${SHA_HIVE_BIN}"
+fetch_cached "${GH_BASE}/BixiTouchS3910.sys"                    "${CACHE}/touch_v026/BixiTouchS3910.sys"  "${SHA_TOUCH_SYS}"
+fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                    "${CACHE}/touch_v026/BixiTouchS3910.inf"  "${SHA_TOUCH_INF}"
+fetch_cached "${GH_BASE}/BixiTouchS3910.cat"                    "${CACHE}/touch_v026/BixiTouchS3910.cat"  "${SHA_TOUCH_CAT}"
+fetch_cached "${GH_BASE}/bixi_testsign.regblob"                 "${CACHE}/touch_v026/bixi_testsign.regblob" "${SHA_CERT_BLOB}"
+fetch_cached "${GH_BASE}/startnet.cmd"                          "${CACHE}/touch_v026/startnet.cmd"        "${SHA_STARTNET}"
+
+chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}" "${HIVE_BIN}"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mmd"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mcopy"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mdir"
 
-echo "[2/7] Fetching official Microsoft Win11 24H2 (26100) ARM64 WinPE CABs (~322 MiB)..."
+echo "[2/7] Fetching official Microsoft Win11 24H2 (26100) ARM64 WinPE CABs (cached if present)..."
 fetch_cached "${MS_BASE}/${CAB_UAP}" "${CACHE}/${CAB_UAP}" "${SHA_UAP}"
 fetch_cached "${MS_BASE}/${CAB_BCD}" "${CACHE}/${CAB_BCD}" "${SHA_BCD}"
 fetch_cached "${MS_BASE}/${CAB_MUI}" "${CACHE}/${CAB_MUI}" "${SHA_MUI}"
 fetch_cached "${MS_BASE}/${CAB_WIM}" "${CACHE}/${CAB_WIM}" "${SHA_WIM}"
 
-echo "[3/7] Extracting official ARM64 bootmgfw.efi, BCD, boot.sdi, fonts, MUI, and winpe.wim..."
+echo "[3/7] Extracting official ARM64 boot files & winpe.wim..."
 "${CAB_BIN}" -q -d "${STAGE}/ext" \
   -F fil64d56a4a9083ab078bf24e6c06c7696d \
   -F fil321a21d291a416daf144125ab2d3ba5d \
@@ -164,9 +185,19 @@ verify_sha "${STAGE}/ext/fil64d56a4a9083ab078bf24e6c06c7696d" "${SHA_BOOTMGFW}"
 verify_sha "${STAGE}/ext/filf6356703147169a9a35ca5b2c66bd584" "${SHA_BCD_FILE}"
 verify_sha "${STAGE}/ext/fil321a21d291a416daf144125ab2d3ba5d" "${SHA_BOOTSDI}"
 
-echo "[4/7] Fast-trimming offline servicingstack + CJK boot fonts + emoji font (~3s, zero recompress)..."
+echo "[4/7] Patching BCD (testsigning) + injecting S3910 driver, cert & startnet.cmd into boot.wim..."
+"${HIVE_BIN}" patch-bcd "${STAGE}/ext/filf6356703147169a9a35ca5b2c66bd584"
+
 WIM_WORK="${STAGE}/boot.wim"
 mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
+
+# Extract SOFTWARE hive from WIM and inject test-signing root cert into ROOT + TrustedPublisher
+"${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
+"${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${CERT_THUMB}" "${CACHE}/touch_v026/bixi_testsign.regblob"
+
+cp -f "${CACHE}/touch_v026/BixiTouchS3910.sys" "${STAGE}/touch/"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910.inf" "${STAGE}/touch/"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910.cat" "${STAGE}/touch/"
 
 "${WIM_BIN}" dir "${WIM_WORK}" 1 | awk '
 {
@@ -185,27 +216,28 @@ mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
              (index(low, "/windows/winsxs/") == 1 && index(low, "seguiemj.ttf") > 0)) {
     print "delete --force \"" p "\""
   }
-}' > "${STAGE}/trim_cmds.txt"
+}' > "${STAGE}/wim_cmds.txt"
 
-RULE_CNT="$(wc -l < "${STAGE}/trim_cmds.txt")"
-echo "  Generated ${RULE_CNT} safe non-runtime trim rules."
-if [ "${RULE_CNT}" -lt 20 ]; then
-  echo "[ERROR] Unexpected trim rule count (${RULE_CNT}); aborting."
-  exit 1
-fi
+cat >> "${STAGE}/wim_cmds.txt" <<EOF
+delete --force "/Windows/System32/config/SOFTWARE"
+add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
+delete --force "/Windows/System32/startnet.cmd"
+add "${CACHE}/touch_v026/startnet.cmd" "/Windows/System32/startnet.cmd"
+add "${STAGE}/touch" "/bixi/touch"
+EOF
 
-"${WIM_BIN}" update "${WIM_WORK}" 1 < "${STAGE}/trim_cmds.txt" >/dev/null
+"${WIM_BIN}" update "${WIM_WORK}" 1 < "${STAGE}/wim_cmds.txt" >/dev/null
 "${WIM_BIN}" optimize "${WIM_WORK}" >/dev/null
 "${WIM_BIN}" verify "${WIM_WORK}" >/dev/null
 
 WIM_SZ="$(stat -c %s "${WIM_WORK}")"
-echo "  [OK] Trimmed & verified Build 26100 boot.wim: ${WIM_SZ} bytes ($((WIM_SZ / 1048576)) MiB)"
+echo "  [OK] Patched & verified Build 26100 boot.wim: ${WIM_SZ} bytes ($((WIM_SZ / 1048576)) MiB)"
 if [ "${WIM_SZ}" -gt 300000000 ]; then
-  echo "[ERROR] boot.wim (${WIM_SZ} B) still exceeds 298 MiB virtual FAT32 budget!"
+  echo "[ERROR] boot.wim (${WIM_SZ} B) exceeds 298 MiB virtual FAT32 budget!"
   exit 1
 fi
 
-echo "[5/7] Building 298.75 MiB 512B-sector FAT32 image in userspace (mkfs.fat + mtools, zero loop/mount)..."
+echo "[5/7] Building 298.75 MiB 512B-sector FAT32 image in userspace (mkfs.fat + mtools)..."
 FAT_IMG="${STAGE}/fat32.img"
 dd if=/dev/zero of="${FAT_IMG}" bs=131072 count=2390 2>/dev/null
 "${MKFS_BIN}" -F 32 -S 512 -s 8 -n BIXI_WINPE "${FAT_IMG}"
@@ -232,7 +264,7 @@ export MTOOLS_SKIP_CHECK=1
 
 "${STAGE}/bin/mdir" -i "${FAT_IMG}" ::/sources/ ::/boot/ ::/EFI/Microsoft/Boot/ | tail -n 18
 
-echo "[6/7] Writing Virtual GPT + FAT32 into ${RAWDUMP} at +1 MiB (leaving 0..1 MiB Raw_Dmp! intact)..."
+echo "[6/7] Writing Virtual GPT + FAT32 into ${RAWDUMP} at +1 MiB (0..1 MiB Raw_Dmp! intact)..."
 "${GPT_BIN}" write-hdr "${RAWDUMP}" 1048576 313524224
 dd if="${FAT_IMG}" of="${RAWDUMP}" bs=4096 seek=288 conv=fsync status=progress 2>&1 || \
   dd if="${FAT_IMG}" of="${RAWDUMP}" bs=4096 seek=288 conv=fsync
@@ -245,14 +277,15 @@ if [ "${HEAD8_AFTER}" != "${HEAD8}" ]; then
 fi
 echo "  [SAFE] Verified rawdump 0..8B stock Raw_Dmp! header untouched (${HEAD8_AFTER})"
 
-echo "[7/7] Updating /dev/logfs/EFI/BOOT/BOOTAA64.EFI -> ${RELEASE_TAG}..."
+echo "[7/7] Ensuring /dev/logfs/EFI/BOOT/BOOTAA64.EFI is up to date..."
 mkdir -p "${LOGFS}/EFI/BOOT"
-cp -f "${CACHE}/BOOTAA64.EFI" "${LOGFS}/EFI/BOOT/BOOTAA64.EFI"
+if [ ! -f "${LOGFS}/EFI/BOOT/BOOTAA64.EFI" ] || [ "$(sha256_of "${LOGFS}/EFI/BOOT/BOOTAA64.EFI")" != "${SHA_LOADER_DEFAULT}" ]; then
+  cp -f "${CACHE}/BOOTAA64.EFI" "${LOGFS}/EFI/BOOT/BOOTAA64.EFI"
+fi
 sync
 
 rm -rf "${STAGE}"
-df -h "${LOGFS}"
 echo "=================================================================="
-echo " ALL DONE! Zero-Hub Win11 24H2 (26100) ARM64 WinPE is READY!"
+echo " ALL DONE! Stage 2C (WinPE + S3910 Touch + TaskMgr) is READY!"
 echo " Next: svc power reboot pabl  ->  Reboot > UEFI ESP"
 echo "=================================================================="
