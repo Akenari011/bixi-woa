@@ -32,7 +32,7 @@
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
 
-#define PROBE_VERSION          "v0.2.7-otg-ro-probe"
+#define PROBE_VERSION          "v0.2.7-r2-otg-ro-probe"
 #define LOG_BUF_CAP            (256 * 1024)
 
 // SM8750 (Pakala) SPMI PMIC Arbiter v7 MMIO layout (mapped under AOSS 0x0B000000+0x04000000)
@@ -201,6 +201,10 @@ Sid7PeriphHint (
   switch (Periph) {
     case 0x01: return "REVID";
     case 0x08: return "PON_HLOS";
+    case 0x22: return "SCPQ_CHGR2_22";
+    case 0x23: return "SCPQ_CHGR2_23";
+    case 0x24: return "SCPQ_CHGR2_24";
+    case 0x25: return "SCPQ_CHGR2_25";
     case 0x26: return "SCPQ_CHGR";
     case 0x27: return "SCPQ_DCDC/OTG";
     case 0x28: return "SCPQ_BATIF";
@@ -211,7 +215,9 @@ Sid7PeriphHint (
     case 0x2D: return "SCPQ_EXT_2D";
     case 0x2E: return "SCPQ_EXT_2E";
     case 0x2F: return "SCPQ_EXT_2F";
-    case 0xF0: return "HAPTICS/BOOST";
+    case 0xF0: return "HAPTICS_CFG";
+    case 0xF1: return "HAPTICS_PAT";
+    case 0xF2: return "HAP_BOOST";
     case 0xFD: return "EUSB2_REPEATER";
     default:   return "";
   }
@@ -313,16 +319,18 @@ ShouldFullDumpSid7 (
   IN CONST SPMI_APID_INFO  *Info
   )
 {
-  if (Info->Sid != 7) {
+  if ((Info->Bus != 0) || (Info->Sid != 7)) {
     return FALSE;
   }
-  if (((Info->Periph >= 0x26) && (Info->Periph <= 0x2F)) ||
+  if (((Info->Periph >= 0x22) && (Info->Periph <= 0x2F)) ||
       (Info->Periph == 0xF0) ||
+      (Info->Periph == 0xF1) ||
+      (Info->Periph == 0xF2) ||
       (Info->Periph == 0xFD))
   {
     return TRUE;
   }
-  if ((Info->Type == 0x1B) || (Info->Type == 0x1D) || (Info->Type == 0x29)) {
+  if ((Info->Type == 0x1B) || (Info->Type == 0x1D) || (Info->Type == 0x29) || (Info->Type == 0x31)) {
     return TRUE;
   }
   return FALSE;
@@ -334,7 +342,7 @@ DumpPeriphRegsRo (
   IN CONST SPMI_APID_INFO  *Info
   )
 {
-  UINT8       Buf[128];
+  UINT8       Buf[256];
   UINT32      Off;
   UINT32      St = 0;
   EFI_STATUS  Status;
@@ -342,7 +350,7 @@ DumpPeriphRegsRo (
 
   SetMem (Buf, sizeof (Buf), 0xEE);
 
-  for (Off = 0; Off < 128; Off += 4) {
+  for (Off = 0; Off < 256; Off += 4) {
     Status = SpmiObsRead (Info->Apid, (UINT8)Off, 4, &Buf[Off], &St);
     if (!EFI_ERROR (Status)) {
       OkBytes += 4;
@@ -352,14 +360,14 @@ DumpPeriphRegsRo (
   }
 
   LogOnly (
-    "\r\n--- [RO DUMP] bus=%u apid=%u sid=%u addr=0x%02x00 (%a) write_ee=%u(%a) type=0x%02x/0x%02x ok=%u/128 ---\r\n",
+    "\r\n--- [RO DUMP] bus=%u apid=%u sid=%u addr=0x%02x00 (%a) write_ee=%u(%a) type=0x%02x/0x%02x ok=%u/256 ---\r\n",
     Info->Bus, Info->Apid, Info->Sid, Info->Periph,
     Sid7PeriphHint (Info->Periph),
     Info->WriteEe, EeName (Info->WriteEe),
     Info->Type, Info->Subtype, OkBytes
     );
 
-  for (Off = 0; Off < 128; Off += 16) {
+  for (Off = 0; Off < 256; Off += 16) {
     LogOnly (
       "  +0x%02x: %02x %02x %02x %02x  %02x %02x %02x %02x  %02x %02x %02x %02x  %02x %02x %02x %02x\r\n",
       Off,
@@ -525,7 +533,7 @@ UefiMain (
     EeCounts[Info->WriteEe & 0xFU]++;
     SidCounts[BusIdx][Info->Sid & 0xFU]++;
 
-    if (!mObsAborted) {
+    if (!mObsAborted && (BusIdx == 0)) {
       UINT8       Meta[8];
       UINT32      St = 0;
       EFI_STATUS  RStatus;
@@ -573,14 +581,14 @@ UefiMain (
     LogOnly ("\r\n");
   }
 
-  // Pass 2: On-screen + log summary for key SID=7 SCPQ/OTG/TypeC/Haptics/eUSB2 permissions
-  LogPrint ("\r\n=== [3] PMIH0108 (SID=7) Key OTG/Charger/TypeC Write Ownership ===\r\n");
+  // Pass 2: On-screen + log summary for key SID=7 SCPQ/OTG/TypeC/Haptics/HAP_BOOST/eUSB2 permissions
+  LogPrint ("\r\n=== [3] PMIH0108 (SID=7) Key OTG/Charger/TypeC/HAP_BOOST Ownership ===\r\n");
   for (Idx = 0; Idx < TotalValid; Idx++) {
     SPMI_APID_INFO  *Info = &AllInfos[Idx];
-    if ((Info->Sid == 7) &&
+    if ((Info->Bus == 0) && (Info->Sid == 7) &&
         (((Info->Periph >= 0x26) && (Info->Periph <= 0x2F)) ||
-         (Info->Periph == 0xF0) || (Info->Periph == 0xFD) ||
-         (Info->Type == 0x1B) || (Info->Type == 0x1D) || (Info->Type == 0x29)))
+         (Info->Periph == 0xF0) || (Info->Periph == 0xF2) || (Info->Periph == 0xFD) ||
+         (Info->Type == 0x1B) || (Info->Type == 0x1D) || (Info->Type == 0x29) || (Info->Type == 0x31)))
     {
       LogPrint (
         "  B%u APID=%3u SID7:0x%02x00 (%-14a) WR_EE=%u(%-4a) IRQ=%u T=0x%02x/0x%02x ST1=0x%02x EN46=0x%02x\r\n",
@@ -630,19 +638,25 @@ UefiMain (
       );
   }
 
-  // Pass 5: Full 0x00..0x7F read-only hex dumps for key SID=7 peripherals
-  LogOnly ("\r\n=== [6] SID=7 Key Peripheral Read-Only Register Dumps (0x00..0x7F) ===\r\n");
+  // Pass 5: Full 0x00..0xFF read-only hex dumps for key SID=7 peripherals (prefer WR_EE=0 APID)
+  LogOnly ("\r\n=== [6] SID=7 Key Peripheral Read-Only Register Dumps (0x00..0xFF) ===\r\n");
   if (!mObsAborted) {
-    for (Idx = 0; Idx < TotalValid; Idx++) {
-      SPMI_APID_INFO  *Info = &AllInfos[Idx];
-      if (!ShouldFullDumpSid7 (Info)) {
-        continue;
+    UINT32  Pass;
+    for (Pass = 0; Pass < 2; Pass++) {
+      for (Idx = 0; Idx < TotalValid; Idx++) {
+        SPMI_APID_INFO  *Info = &AllInfos[Idx];
+        if (!ShouldFullDumpSid7 (Info)) {
+          continue;
+        }
+        if ((Pass == 0) && (Info->WriteEe != 0)) {
+          continue;
+        }
+        if (DumpedSid7[Info->Periph]) {
+          continue;
+        }
+        DumpedSid7[Info->Periph] = TRUE;
+        DumpPeriphRegsRo (Info);
       }
-      if (DumpedSid7[Info->Periph]) {
-        continue;
-      }
-      DumpedSid7[Info->Periph] = TRUE;
-      DumpPeriphRegsRo (Info);
     }
   } else {
     LogOnly ("  Skipped register dumps because Observer aborted.\r\n");
