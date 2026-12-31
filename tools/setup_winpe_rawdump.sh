@@ -212,19 +212,20 @@ echo "[5/7] Building 298.75 MiB 512B-sector FAT32 image (BIXI_WINPE)..."
 FAT_IMG="${STAGE}/fat32.img"
 dd if=/dev/zero of="${FAT_IMG}" bs=4096 count=0 seek=76480 2>/dev/null
 
+LOOPDEV="$(losetup -f)"
+losetup "${LOOPDEV}" "${FAT_IMG}"
+echo "  Attached loop block device: ${LOOPDEV}"
+
 if command -v newfs_msdos >/dev/null 2>&1; then
-  newfs_msdos -F 32 -c 8 -L BIXI_WINPE -s 611840 "${FAT_IMG}"
+  newfs_msdos -F 32 -S 512 -c 8 -L BIXI_WINPE -s 611840 "${LOOPDEV}"
 elif command -v mkfs.vfat >/dev/null 2>&1; then
-  mkfs.vfat -F 32 -s 8 -n BIXI_WINPE "${FAT_IMG}"
+  mkfs.vfat -F 32 -S 512 -s 8 -n BIXI_WINPE "${LOOPDEV}"
 else
   echo "[ERROR] Neither newfs_msdos nor mkfs.vfat found on device."
   exit 1
 fi
 
-if ! mount -t vfat -o loop "${FAT_IMG}" "${MNT}" 2>/dev/null; then
-  LOOPDEV="$(losetup -f -s "${FAT_IMG}" 2>/dev/null || losetup -f --show "${FAT_IMG}")"
-  mount -t vfat "${LOOPDEV}" "${MNT}"
-fi
+mount -t vfat "${LOOPDEV}" "${MNT}"
 
 mkdir -p "${MNT}/EFI/Microsoft/Boot/Fonts" \
          "${MNT}/EFI/Microsoft/Boot/Resources" \
