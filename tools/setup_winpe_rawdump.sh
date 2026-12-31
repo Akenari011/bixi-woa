@@ -23,12 +23,12 @@ LOGFS="${BIXI_LOGFS:-/dev/logfs}"
 RAWDUMP_LINK="/dev/block/by-name/rawdump"
 CACHE="/data/local/tmp/bixi_ms_cache"
 STAGE="/data/local/tmp/bixi_winpe_stage"
-MNT="${STAGE}/mnt"
-LOOPDEV=""
 
 CAB_BIN="${CACHE}/cabextract"
 WIM_BIN="${CACHE}/wimlib-imagex"
 GPT_BIN="${CACHE}/bixi-mkvirtgpt"
+MKFS_BIN="${CACHE}/mkfs.fat"
+MTOOLS_BIN="${CACHE}/mtools"
 
 CAB_UAP="e4ef343897232361feeab2810591d8ae.cab"
 SHA_UAP="b2cda6e142ec4729d07c648e02b764df4163614c1366987e472b774a0b1e7007"
@@ -46,20 +46,12 @@ SHA_LOADER_DEFAULT="49ef46c78867cc45e7ed9bd031ed0bc787f8fd6212c28980c2e663d23f29
 SHA_CAB_BIN="d5a7d0e30f073a5a6a534e0fce323f491f09cf2c7482e9f9aa0dcb4e5ba1ef5e"
 SHA_WIM_BIN="9f7516d1cf90a2a3f177502ac284683d830cf1f1f3ce3153b8d73df1d9606622"
 SHA_GPT_BIN="817753ce30515fa8dce63c211e798d6d8334eafac0a2bbfc68835cb4ffacb090"
+SHA_MKFS_BIN="31d666cddcbcdb2a719e5cea0d20c772313e25f600c996a4731d8efab6ddff3a"
+SHA_MTOOLS_BIN="950cfab1a66d9ef6584e01084cdd9a5f7187a8a49a3a33e0de2585fe2bbb754e"
 
 SHA_BOOTMGFW="fae47d78487e781aa06466775cb461adeb7ff7f887fe2c15295bb2eb4f4954e1"
 SHA_BCD_FILE="18582af647e3d089ff560500fa90ac8bf3cd55ba56011ed9707647f73bfa6e6c"
 SHA_BOOTSDI="cd2c00ce027687ce4a8bdc967f26a8ab82f651c9becd703658ba282ec49702bd"
-
-cleanup() {
-  if [ -d "${MNT}" ]; then
-    umount "${MNT}" 2>/dev/null || true
-  fi
-  if [ -n "${LOOPDEV}" ]; then
-    losetup -d "${LOOPDEV}" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT INT TERM
 
 sha256_of() {
   sha256sum "$1" | awk '{print $1}'
@@ -125,14 +117,19 @@ fi
 
 mkdir -p "${CACHE}"
 rm -rf "${STAGE}"
-mkdir -p "${STAGE}/ext" "${MNT}"
+mkdir -p "${STAGE}/ext" "${STAGE}/bin"
 
 echo "[1/7] Fetching open-source BixiWoaLoader (${RELEASE_TAG}) & static ARM64 tools..."
-fetch_cached "${GH_BASE}/BOOTAA64.EFI"                "${CACHE}/BOOTAA64.EFI" "${SHA_LOADER_DEFAULT}"
+fetch_cached "${GH_BASE}/BOOTAA64.EFI"                 "${CACHE}/BOOTAA64.EFI" "${SHA_LOADER_DEFAULT}"
 fetch_cached "${GH_BASE}/cabextract-1.11-arm64-static" "${CAB_BIN}"            "${SHA_CAB_BIN}"
 fetch_cached "${GH_BASE}/wimlib-imagex-arm64-static"   "${WIM_BIN}"            "${SHA_WIM_BIN}"
 fetch_cached "${GH_BASE}/bixi-mkvirtgpt-arm64-static"  "${GPT_BIN}"            "${SHA_GPT_BIN}"
-chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}"
+fetch_cached "${GH_BASE}/mkfs.fat-4.2-arm64-static"    "${MKFS_BIN}"           "${SHA_MKFS_BIN}"
+fetch_cached "${GH_BASE}/mtools-4.0.44-arm64-static"   "${MTOOLS_BIN}"         "${SHA_MTOOLS_BIN}"
+chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}"
+ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mmd"
+ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mcopy"
+ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mdir"
 
 echo "[2/7] Fetching official Microsoft Win11 24H2 (26100) ARM64 WinPE CABs (~322 MiB)..."
 fetch_cached "${MS_BASE}/${CAB_UAP}" "${CACHE}/${CAB_UAP}" "${SHA_UAP}"
@@ -208,49 +205,32 @@ if [ "${WIM_SZ}" -gt 300000000 ]; then
   exit 1
 fi
 
-echo "[5/7] Building 298.75 MiB 512B-sector FAT32 image (BIXI_WINPE)..."
+echo "[5/7] Building 298.75 MiB 512B-sector FAT32 image in userspace (mkfs.fat + mtools, zero loop/mount)..."
 FAT_IMG="${STAGE}/fat32.img"
-dd if=/dev/zero of="${FAT_IMG}" bs=4096 count=0 seek=76480 2>/dev/null
+dd if=/dev/zero of="${FAT_IMG}" bs=131072 count=2390 2>/dev/null
+"${MKFS_BIN}" -F 32 -S 512 -s 8 -n BIXI_WINPE "${FAT_IMG}"
 
-LOOPDEV="$(losetup -f)"
-losetup "${LOOPDEV}" "${FAT_IMG}"
-echo "  Attached loop block device: ${LOOPDEV}"
+export HOME="${STAGE}"
+export MTOOLSRC="/dev/null"
+export MTOOLS_SKIP_CHECK=1
 
-if command -v newfs_msdos >/dev/null 2>&1; then
-  newfs_msdos -F 32 -S 512 -c 8 -L BIXI_WINPE -s 611840 "${LOOPDEV}"
-elif command -v mkfs.vfat >/dev/null 2>&1; then
-  mkfs.vfat -F 32 -S 512 -s 8 -n BIXI_WINPE "${LOOPDEV}"
-else
-  echo "[ERROR] Neither newfs_msdos nor mkfs.vfat found on device."
-  exit 1
-fi
+"${STAGE}/bin/mmd" -i "${FAT_IMG}" \
+  ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot \
+  ::/EFI/Microsoft/Boot/Fonts ::/EFI/Microsoft/Boot/Resources ::/EFI/Microsoft/Boot/en-us \
+  ::/boot ::/sources
 
-mount -t vfat "${LOOPDEV}" "${MNT}"
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fil64d56a4a9083ab078bf24e6c06c7696d" ::/EFI/Microsoft/Boot/bootmgfw.efi
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/filf6356703147169a9a35ca5b2c66bd584" ::/EFI/Microsoft/Boot/BCD
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fil6f545033b0598fe01669236f240a8cf4" ::/EFI/Microsoft/Boot/boot.stl
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fila67e8b3ac98241e38763460d4d0b2e57" ::/EFI/Microsoft/Boot/Resources/bootres.dll
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fila9173a41a7495d17b9282d42983dd3cd" ::/EFI/Microsoft/Boot/Fonts/segoe_slboot.ttf
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/filcd49672825a00f7eb126b7c4b8cc6211" ::/EFI/Microsoft/Boot/Fonts/segmono_boot.ttf
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fil0044398d0b4b964d55fd6452f25bf0a3" ::/EFI/Microsoft/Boot/Fonts/wgl4_boot.ttf
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fil4d1e1a24679993351570b3a1a9b1fb1c" ::/EFI/Microsoft/Boot/en-us/bootmgfw.efi.mui
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${STAGE}/ext/fil321a21d291a416daf144125ab2d3ba5d" ::/boot/boot.sdi
+"${STAGE}/bin/mcopy" -i "${FAT_IMG}" "${WIM_WORK}"                                      ::/sources/boot.wim
 
-mkdir -p "${MNT}/EFI/Microsoft/Boot/Fonts" \
-         "${MNT}/EFI/Microsoft/Boot/Resources" \
-         "${MNT}/EFI/Microsoft/Boot/en-us" \
-         "${MNT}/boot" \
-         "${MNT}/sources"
-
-cp -f "${STAGE}/ext/fil64d56a4a9083ab078bf24e6c06c7696d"  "${MNT}/EFI/Microsoft/Boot/bootmgfw.efi"
-cp -f "${STAGE}/ext/filf6356703147169a9a35ca5b2c66bd584"  "${MNT}/EFI/Microsoft/Boot/BCD"
-cp -f "${STAGE}/ext/fil6f545033b0598fe01669236f240a8cf4"  "${MNT}/EFI/Microsoft/Boot/boot.stl"
-cp -f "${STAGE}/ext/fila67e8b3ac98241e38763460d4d0b2e57"  "${MNT}/EFI/Microsoft/Boot/Resources/bootres.dll"
-cp -f "${STAGE}/ext/fila9173a41a7495d17b9282d42983dd3cd"  "${MNT}/EFI/Microsoft/Boot/Fonts/segoe_slboot.ttf"
-cp -f "${STAGE}/ext/filcd49672825a00f7eb126b7c4b8cc6211"  "${MNT}/EFI/Microsoft/Boot/Fonts/segmono_boot.ttf"
-cp -f "${STAGE}/ext/fil0044398d0b4b964d55fd6452f25bf0a3"  "${MNT}/EFI/Microsoft/Boot/Fonts/wgl4_boot.ttf"
-cp -f "${STAGE}/ext/fil4d1e1a24679993351570b3a1a9b1fb1c"  "${MNT}/EFI/Microsoft/Boot/en-us/bootmgfw.efi.mui"
-cp -f "${STAGE}/ext/fil321a21d291a416daf144125ab2d3ba5d"  "${MNT}/boot/boot.sdi"
-cp -f "${WIM_WORK}"                                       "${MNT}/sources/boot.wim"
-
-sync
-df -h "${MNT}"
-umount "${MNT}"
-if [ -n "${LOOPDEV}" ]; then
-  losetup -d "${LOOPDEV}" 2>/dev/null || true
-  LOOPDEV=""
-fi
+"${STAGE}/bin/mdir" -i "${FAT_IMG}" ::/sources/ ::/boot/ ::/EFI/Microsoft/Boot/ | tail -n 18
 
 echo "[6/7] Writing Virtual GPT + FAT32 into ${RAWDUMP} at +1 MiB (leaving 0..1 MiB Raw_Dmp! intact)..."
 "${GPT_BIN}" write-hdr "${RAWDUMP}" 1048576 313524224
