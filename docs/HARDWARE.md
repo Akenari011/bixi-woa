@@ -54,21 +54,24 @@
 
 | 子系统 | 实机规格 | 关键限制 / 适配细节 |
 | --- | --- | --- |
-| **USB Type-C** | `DWC3` + `usb_hsphy` + `pmih0108_eusb2_repeater` | **仅物理连接 eUSB2 High-Speed (USB 2.0)，无 SuperSpeed QMP PHY，不支持有线 DP Alt Mode 视频输出！** UEFI 阶段通过 `QcomUsbConfigProtocol` (`0x08`) 从 Fastboot Device 切换至 Host (XHCI) 枚举 U 盘/键鼠 |
+| **USB Type-C** | `DWC3` + `usb_hsphy` + `pmih0108_eusb2_repeater` + `fsa4480` (`2-0042`) | **仅物理连接 eUSB2 High-Speed (USB 2.0)，无 SuperSpeed QMP PHY，不支持有线 DP Alt Mode 视频输出！** UEFI 阶段通过 `QcomUsbConfigProtocol (0x08)` 切换 XHCI Host 已通；但有线 5V OTG (`otg_boost_src=2`) 走独立外置 5V Boost + 外置 OTG OVP 管，其使能脚 `PMIH0108 GPIO 10/11 (0x9100/0x9200)` 被 SPMI v7 硬锁在 `EE=3 (ADSP)`，UEFI 阶段 ADSP 未启故无法纯软件出 5V，无源 U 盘需配合纯 5V 辅助供电 HUB（非 PD 抢角色） |
 | **Wi-Fi** | **Qualcomm WCN7860** (`peach_v2`, PCIe0 `17cb:110e`) | `vreg_pmu_pcie_0p9` (LDO8) + `1p8` (LDO9)，实测原厂 `MCFG` Seg0 `0x700000000` / Seg1 `0x600000000` / Seg2..6 `0x3c..0x30M` |
 | **蓝牙** | **Qualcomm WCN7860 BT** (`uart14` / `QUP2_SE6`) | 4 线 UART (`GPIO 24/25/26/27`)，**必须 3.2 Mbps**（921600 下载 `gngbtfw20.mbn` 会超时），关闭 IBS 与 deep sleep |
-| **NFC** | NXP NCI (`i2c0`) | 后期项 |
+| **NFC** | NXP NCI (`i2c0`, `1-0028` `sn-nci`) | 后期项 |
 | **蜂窝基带** | SM8750 Modem (`modem.mdt`, IPA `ipa_fws.mdt`) | 后期进阶项（前期先保障 Wi-Fi / 蓝牙） |
 
 ---
 
-## 6. 电源、电池与音频
+## 6. 电源、电池、SPMI 与音频
 
-| 子系统 | 实机芯片 | 关键风险与适配备注 |
+| 子系统 | 实机芯片 / 物理地址 | 关键风险与适配备注 |
 | --- | --- | --- |
-| **双电芯电量计** | **2× TI `bq27z561`** (`i2c5` + `i2c6`) | 小折叠上下双电芯架构，需分别读取并汇总电量/温度 |
-| **有线/无线充电** | 南芯 `sc7601` (`i2c6`) + 双 `sc8541` (`i2c11`) + 无线充 `sc96281` (`i2c11`) + `pmic-glink` | **高危注意：在电源与温控驱动完善前，严禁在 UEFI/WinPE 下接入高功率快充长时间无人看管** |
-| **音频** | **3× Cirrus Logic `cs35l43`** (`i2c_hub_0` `@40/@41/@42`, `B/TF/TB`) + `WCD939x` + ADSP (`adsp.mdt`) | 前期先用蓝牙音频 / USB 声卡过渡，中后期补齐 3 功放音频链 |
+| **SPMI PMIC 仲裁器** | **SM8750 SPMI Arbiter v7** (`0x0C400000`, `VERSION=0x70020000`) | `Bus0=896 ch (CNFG 0x0C42D000)`, `Bus1=128 ch (CNFG 0x0C432000)`, `OBSRVR 0x0C440000`；实测映射 `749/1024` APID（`EE0 APPS=128, EE1 TZ=9, EE2 MPSS=12, EE3 ADSP=60, EE4 AOP=540`） |
+| **主充 / Type-C PMIC** | **Qualcomm `PMIH0108`** (`SID=7`, `SCPQ_PK 0x2200..0x2C00` + `HAP_BOOST 0xF200`) | `SCPQ_PK` 与 `HAP_BOOST` 虽具 `EE=0` 通道，但已取消老代 `0x2740 CMD_OTG`；`HAP_BOOST (0xF200)` 专供无线反充（5.5V–9.0V，`rev_boost_src=0`），**严禁为试探 OTG 盲写高压升压块**；有线 5V OTG 控制脚 `GPIO 10/11 (0x9100/0x9200, APID 570/571 & 729/730)` 锁死 `EE=3 (ADSP)`，CID 脚为 `GPIO 9 (0x9000)` |
+| **双电芯电量计** | **2× TI `bq27z561`**（`3-0055` `bq27z561_master` + `4-0055` `bq27z561_slave`） | 小折叠上下双电芯架构，标准 I2C 寄存器直读电压/电流/电量/温度，无需依赖 ADSP/GLink，适合 Windows 洁净室电池驱动 |
+| **VSYS 稳压 & 负载开关** | **`hl7603`** (`3-0077`, 硅碳负极低电压 Boost/Bypass) + **`sc7601`** (`4-0053`, `loadsw_master`, `i2c@a98000`) | 负责双电芯低电压兜底与主路径通断控制 |
+| **有线/无线快充** | **2× 南芯 `sc8541`** (`7-006a` / `7-006c`, `i2c@88c000`, 2:1 电荷泵 + `OVPGATE`) + 无线充 **`sc96281`** (`7-0033`) + `glink-i2c` (`8-003b/@68/@69`) | 开启 5V OTG 时需同步关闭 `sc8541 OVPGATE` 防倒灌；**高危注意：在电源与温控驱动完善前，严禁在 UEFI/WinPE 下接入高功率快充长时间无人看管** |
+| **音频** | **3× Cirrus Logic `cs35l43`** (`0-0040/@41/@42`, `B/TF/TB`) + `WCD939x` + ADSP (`adsp.mdt`) | 前期先用蓝牙音频 / USB 声卡过渡，中后期补齐 3 功放音频链 |
 
 ---
 

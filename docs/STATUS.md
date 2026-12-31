@@ -1,6 +1,6 @@
 # Xiaomi MIX Flip 2 (`bixi`) Windows 11 ARM64 移植进度表
 
-> 最后更新：2026-12-31（**Stage 2C 里程碑全面通关**：零电脑/零拓展坞/零改分区，实机点亮 **Windows 11 24H2 `Build 26100` ARM64** 8 核 Oryon V2（L1 1.68 MB / L2 24.0 MB / 10510 MiB RAM），并跑通全球首个洁净室零 WDK **Synaptics S3910** 内屏触控驱动 `BixiTouchS3910.sys (r8)`，实机精准指哪点哪、拖拽窗口并打开任务管理器性能页！）
+> 最后更新：2026-12-31（**Stage 2C 里程碑全面通关** + **`v0.2.7-otg-ro-probe (r2)` 只读硬件定案归档**：零电脑/零拓展坞/零改分区点亮 **Windows 11 24H2 `Build 26100` ARM64** 8 核 Oryon V2（10510 MiB RAM）并跑通洁净室零 WDK **Synaptics S3910** 内屏触控 `BixiTouchS3910.sys (r8)`；同时 100% 零写入实测完成 SM8750 SPMI v7 全表权限测绘与 `bixi` Type-C 5V OTG 硬件锁死定案，同步摸清全机双电芯/快充 I2C 链路！）
 >
 > 图例：✅ 已真机验证通过 · 🔧 开发/已编译待真机测试 · 🟡 部分可用/有限制 · ⏳ 计划中 · ❌ 硬件不支持
 
@@ -40,9 +40,9 @@
 | **输入** | 物理按键（音量 / 电源） | PMIC + TLMM | 🔧 UEFI 阶段 | Stage 1 验证 `ButtonsDxe`，Stage 2 补 `ACPI0011` |
 | **输入** | 内屏触控 | **Synaptics S3910** (`S3910VA0A0-15.20`, `ACPI\BIXI3910`) | ✅ **真机精准通关 (`r8`)** | 洁净室零 WDK 驱动 + RPMh `ldob12` + 19.2 MHz 定时 TLMM GPIO-SPI (绕过 TZ `FIFO_IF_DISABLE=1`) + `19583×46591` 精准点击/拖拽/60Hz 防闪烁 |
 | **输入** | 外屏触控 | Goodix GT9916 (`spi10`) | ⏳ Stage 4 | 随外屏一起适配 |
-| **USB** | USB 2.0 OTG 键鼠 / U 盘 & 主从切换 | `DWC3` + `eUSB2` | 🟡 需外接供电 | UEFI 阶段 ADSP 未启致 Type-C Sink-Only，实测 XHCI Host 已通 |
+| **USB** | USB 2.0 OTG 键鼠 / U 盘 & 主从切换 | `DWC3` + `eUSB2` + `PMIH0108` | 🟡 需外接纯 5V 供电 | `BixiOtgProbe (v0.2.7-r2)` 实锤：`otg_boost_src=2` 外置 5V Boost & OTG OVP 使能脚 (`PMIH0108 0x9100/0x9200`) 被 SPMI v7 硬锁 `EE=3 (ADSP)`，UEFI 阶段无法纯软件出 5V，实测 XHCI Host 已通，需配纯 5V 辅助供电 HUB（非 PD 抢角色） |
 | **网络** | Wi-Fi (WCN7860 PCIe) | `17cb:110e` | ⏳ Stage 3 | 同小米 15 Pro / 平板 8 Pro |
 | **网络** | 蓝牙 (WCN7860 UART14 3.2Mbps) | `QUP2_SE6` | ⏳ Stage 3 | 优先打通蓝牙音频与键鼠 |
-| **电源** | 电量读取 + 充电管理 + 温控保护 | 双 `bq27z561` + 南芯 `sc7601/sc8541` | ⏳ Stage 3 | 完善前禁止 UEFI/WinPE 下无人看管快充 |
+| **电源** | 电量读取 + 充电管理 + 温控保护 | 双 `bq27z561` (`3/4-0055`) + `hl7603` + `sc7601` + 双 `sc8541` | ⏳ Stage 3 | 已摸清全机 I2C 电源链与 SPMI v7 权限；双 `bq27z561` 可零 ADSP 直读电量，完善前禁止 UEFI/WinPE 下无人看管快充 |
 | **音频** | 扬声器 / 麦克风 | 3× `cs35l43` + `wcd939x` | ⏳ Stage 4 | 前期以蓝牙音频过渡 |
 | **安全** | 侧边指纹 / 相机 / 蜂窝基带 | `gf3626` / OVX8000 / Modem | ⏳ Stage 4+ | 远期目标 |
