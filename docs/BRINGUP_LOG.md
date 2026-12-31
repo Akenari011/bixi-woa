@@ -36,7 +36,7 @@
        - `v0.2.1` 实测通过 `QcomUsbConfigProtocol->StartController(0, 0x08)` **一次成功切换至 XHCI Host（`StartController(0, HOST) -> Success`, `PciIo=1 | Usb2Hc=1`）**；
        - `v0.2.2` 实测发现 `UsbPwrCtrl.SetSrcMaxOutputCurrent` 返回 `Unsupported` 且 `VBUS SrcOK=0`，确认 `UsbPwrCtrlDxe` 对 OTG 落入 `AUTO` 空操作；
        - `v0.2.3` 经 `PciIo` 安全读取 XHCI BAR0 实测确认 **DWC3/XHCI 控制器已完美进入运行态**（`State=1`, `CapLen=0x30`, `HCS1=0x02000340`, `CMD=0x00000001`, `STS=0x00000000`, `PORTSC0=0x000002A0`）；但同时反汇编本机原厂 `PmicDxe.efi` 证实 `PmicSchgProtocol->EnableOtg` (`0x23908`) 被高通编为两行空桩 `mov x0, xzr; ret`，交叉印证小米 SM8750 在 UEFI 阶段（ADSP 未启动）Type-C 硬件锁死 `Sink-Only`，无源 U 盘需配合外接供电拓展坞；
-    5. **Stage 2B-1 历史性突破 — 全球首张 MIX Flip 2 (`bixi`) Windows 11 ARM64 图形界面实机点亮（`v0.2.4-stage2-winboot`）**：
+    5. **Stage 2B-1 — MIX Flip 2 (`bixi`) Windows 11 ARM64 引导界面实机点亮（`v0.2.4-stage2-winboot`）**：
        - **零电脑、零拓展坞、零 U 盘、零改分区、零刷机**，通过 `/dev/logfs`（4.9 MiB FAT，余 672 KiB）一次实机拉起微软官方签名 ARM64 `bootmgfw.efi (10.0.28000.367)`；
        - 实测日志验证：`SecureBoot=0`、`SetupMode=1`、`EFI_MEMORY_ATTRIBUTE_PROTOCOL=ABSENT`、`Display GOP 1224×2912 (Fmt=1, FB=0xFC800000)`、`LoadImage OK @ 0xCB942000 (Size=0x341000)`；
        - 真机实拍确认满屏纯正微软蓝图形界面清晰渲染（`Recovery / Your PC/Device needs to be repaired / Error code: 0xc000000f`，Segoe 矢量字体与 `en-us` MUI 全程无乱码、无花屏、无偏色），长按电源键 10 秒干净回归 HyperOS，三绿伪回锁完好无损。
@@ -50,7 +50,7 @@
        - 完全独立在 Linux 上基于 `clang --target=aarch64-pc-windows-msvc` + `lld-link` + `llvm-dlltool` + `openssl` + `osslsigncode` 建成零 WDK Windows ARM64 内核驱动交叉编译与自签名管线（`drivers/common/bixi_wdm_min.h` 含全量 `_Static_assert` LLP64 ABI 校验、`tools/make_cat.py` 产出规范 SHA-256 Security Catalog v2、测试证书有效期 `2018-01-01..2049-12-31` 免疫离线 RTC 偏差，且自动审计零 `x18` KPCR 误写）；
        - 独立完成 `drivers/bixi-touch-s3910/`（`BixiTouchS3910.sys` 17.7 KB WDM HID Minidriver，匹配 `ACPI\BIXI3910`）：依次实现 `cmd-db` + `APPS RSC DRV2` 开启 `ldob12 (1.8V)`、SM8750 GCC QUPv3_1/SPI2 三页无重叠时钟配置、TLMM `GPIO 112` (AVDD 3.3V) / `GPIO 40..43` (SPI2) / `GPIO 161` (RST) / `GPIO 162` (IRQ)、GENI SPI2 全双工 FIFO 引擎及 Synaptics TouchComm v1（同时支持 `0x11` 标准报告与 `0xC0` 互电容原始矩阵质心解算），以标准 Absolute HID Mouse 接入 `mouhid.sys` 实现 WinPE 指针显形与指哪点哪/拖拽/双指右键；
        - 静态交叉编译零 `iconv` 依赖的 `bixi-hivepatch-arm64-static`（基于开源 `libhivex` LGPL-2.1），支持在手机端原地给微软官方 `BCD` 写入 `testsigning`/`nointegritychecks` 并向 WinPE `SOFTWARE` 离线注入测试根证书，复用缓存 ~15 秒完成热更新。
-       - **真机实测迭代 `r1` → `r8` 全面通关（2026-12-31 历史性里程碑）**：
+       - **真机实测迭代 `r1` → `r8` 验证通过（2026-12-31）**：
          - `r1`→`r3`：清除 WinPE 缺失的 `findstr` 与管道依赖；强制产出 ARM64 `.reloc`（修复 `Code 39 / 0xC0000018`）并启用 `NOT_PAGED(ERP/RP/RWP)` 审计，实现 `DrvLoad: Successfully loaded (exit code = 0)` + 屏中央鼠标指针点亮；
          - `r4`→`r6`：修正 SM8750 TLMM 精确物理基址为 `0x0F100000`（原误用 `0x0F000000` 触发 XPU SError），通过 RPMh `cmd-db` + `APPS RSC DRV2 (v3.8)` 一次成功点亮 `ldob12 (1800mV/EN/HPM)` 与 `QUP1 BCM`，同时真机读出生产机 TZ 将 `QUPv3_1 SE2` 硬锁在 `FIFO_IF_DISABLE=1` + `DMA_MODE_EN=1`（强制经 `apps_smmu SID 0xA3` 走 GPI DMA）；
          - `r7`→`r8`：改用 **纯 TLMM `GPIO 40..43 (func=0)` 19.2 MHz `cntvct_el0` 精确定时 ~960 kHz Bit-Bang SPI Mode 0** 彻底绕过 TZ/GPI/SMMU 限制，主动下发标准 128B `SET_TOUCH_REPORT_CONFIG (0x26)` + `SET_DYNAMIC_CONFIG (gesture=0, hold=2)`，并加入 1.8 px 死区去重与 60 Hz 节流消除 WinPE SimpleFB 软光标闪烁；
