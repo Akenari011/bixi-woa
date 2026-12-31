@@ -45,17 +45,49 @@ STATIC EFI_GUID  mQcomUsbConfigProtocolGuid = {
   0xe722b03f, 0xb250, 0x42ce, { 0x8e, 0xbd, 0x5b, 0xd5, 0x18, 0x12, 0xd0, 0x37 }
 };
 
+STATIC EFI_GUID  mQcomUsbInitProtocolGuid = {
+  0x2da15ac7, 0x4909, 0x4c4c, { 0xb8, 0xc3, 0xa7, 0x42, 0x19, 0x5e, 0xa4, 0x6e }
+};
+
 STATIC EFI_GUID  mQcomUsbfnIoProtocolGuid = {
   0x32d2963a, 0xfe5d, 0x4f30, { 0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc }
 };
 
-STATIC CHAR8                 *mLogBuf        = NULL;
-STATIC UINTN                 mLogUsed        = 0;
-STATIC VOID                  *mOrigAcpi20    = NULL;
-STATIC VOID                  *mOrigAcpi10    = NULL;
-STATIC VOID                  *mOrigFdt       = NULL;
-STATIC EFI_PHYSICAL_ADDRESS  mAcpiPoolPhys   = 0;
-STATIC BOOLEAN               mAcpiReplaced   = FALSE;
+// Verified against bixi Pakala BOOT.MXF.2.5.1 UsbInitDxe + UsbConfigDxe ABI
+#define QCOM_USB_CORE_0                0U
+#define QCOM_USB_MODE_HOST_XHCI        0x08U
+#define QCOM_USB_MODE_DEVICE_SS        0x10U
+#define QCOM_USB_CONFIG_OFF_START      0x50U
+#define QCOM_USB_CONFIG_OFF_STOP       0x58U
+#define QCOM_USB_CONFIG_OFF_GET_MODES  0x80U
+
+typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_START_FN) (
+  IN VOID    *This,
+  IN UINT32  CoreNum,
+  IN UINT32  ModeType
+  );
+
+typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_STOP_FN) (
+  IN VOID    *This,
+  IN UINT32  CoreNum,
+  IN UINT32  ModeType
+  );
+
+typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_GET_MODES_FN) (
+  IN  VOID    *This,
+  IN  UINT32  CoreNum,
+  OUT UINT32  *SupportedModes
+  );
+
+STATIC CHAR8                 *mLogBuf          = NULL;
+STATIC UINTN                 mLogUsed          = 0;
+STATIC VOID                  *mOrigAcpi20      = NULL;
+STATIC VOID                  *mOrigAcpi10      = NULL;
+STATIC VOID                  *mOrigFdt         = NULL;
+STATIC EFI_PHYSICAL_ADDRESS  mAcpiPoolPhys     = 0;
+STATIC BOOLEAN               mAcpiReplaced     = FALSE;
+STATIC VOID                  *mUsbConfigProto  = NULL;
+STATIC BOOLEAN               mSwitchedToHost   = FALSE;
 
 #pragma pack(1)
 typedef struct {
@@ -328,6 +360,15 @@ RestoreOriginalTables (
   VOID
   )
 {
+  if (mSwitchedToHost && (mUsbConfigProto != NULL)) {
+    QCOM_USB_CONFIG_START_FN  StartFn = NULL;
+    CopyMem (&StartFn, (UINT8 *)mUsbConfigProto + QCOM_USB_CONFIG_OFF_START, sizeof (StartFn));
+    if (StartFn != NULL) {
+      StartFn (mUsbConfigProto, QCOM_USB_CORE_0, QCOM_USB_MODE_DEVICE_SS);
+    }
+    mSwitchedToHost = FALSE;
+  }
+
   if (mAcpiReplaced) {
     if (mOrigAcpi20 != NULL) {
       gBS->InstallConfigurationTable (&gEfiAcpi20TableGuid, mOrigAcpi20);
@@ -402,7 +443,7 @@ InstallBixiAcpiTables (
   FixAcpiHeaderChecksum (Madt);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiMadtAcpi), 64);
 
-  // 4. GTDT (104 bytes, verified LEVEL_LOW timer polarity)
+  // 4. GTDT (104 bytes, aligned with stock bixi 05_GTDT.bin flags=0x4)
   Gtdt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
   CopyMem (Gtdt, gBixiGtdtAcpi, sizeof (gBixiGtdtAcpi));
   FixAcpiHeaderChecksum (Gtdt);
@@ -473,7 +514,7 @@ InstallBixiAcpiTables (
 
   LogPrint ("  [OK] Installed clean RSDP @0x%08lx -> XSDT @0x%08lx\r\n",
             (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt);
-  LogPrint ("       DSDT=%u B @0x%08lx | FACP=%u B | APIC=%u B (no ITS) | GTDT=%u B (LEVEL_LOW) | PPTT=%u B\r\n",
+  LogPrint ("       DSDT=%u B @0x%08lx | FACP=%u B | APIC=%u B (no ITS) | GTDT=%u B (flags=0x4) | PPTT=%u B\r\n",
             Dsdt->Length, (UINT64)(UINTN)Dsdt,
             Fadt->Header.Length, Madt->Length, Gtdt->Length, Pptt->Length);
   return EFI_SUCCESS;
@@ -499,13 +540,68 @@ CountProtocolHandles (
 
 STATIC
 VOID
+SwitchQcomUsbToHost (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_STATUS                     Status;
+  VOID                           *ProtoProbe = NULL;
+  QCOM_USB_CONFIG_GET_MODES_FN   GetModesFn  = NULL;
+  QCOM_USB_CONFIG_START_FN       StartFn     = NULL;
+  QCOM_USB_CONFIG_STOP_FN        StopFn      = NULL;
+  UINT32                         Modes       = 0;
+
+  Status = gBS->LocateProtocol (&mQcomUsbConfigProtocolGuid, NULL, &mUsbConfigProto);
+  LogPrint ("  QcomUsbConfigProtocol : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
+  Status = gBS->LocateProtocol (&mQcomUsbInitProtocolGuid, NULL, &ProtoProbe);
+  LogPrint ("  QcomUsbInitProtocol   : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
+  Status = gBS->LocateProtocol (&mQcomUsbfnIoProtocolGuid, NULL, &ProtoProbe);
+  LogPrint ("  UsbfnIoProtocol       : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
+
+  if (mUsbConfigProto == NULL) {
+    return;
+  }
+
+  CopyMem (&GetModesFn, (UINT8 *)mUsbConfigProto + QCOM_USB_CONFIG_OFF_GET_MODES, sizeof (GetModesFn));
+  CopyMem (&StartFn,    (UINT8 *)mUsbConfigProto + QCOM_USB_CONFIG_OFF_START,     sizeof (StartFn));
+  CopyMem (&StopFn,     (UINT8 *)mUsbConfigProto + QCOM_USB_CONFIG_OFF_STOP,      sizeof (StopFn));
+
+  if (GetModesFn != NULL) {
+    Status = GetModesFn (mUsbConfigProto, QCOM_USB_CORE_0, &Modes);
+    LogPrint ("  Core0 SupportedModes  : 0x%x (%r)\r\n", Modes, Status);
+  }
+
+  // Only force-switch if Host Controller is not already active
+  if ((CountProtocolHandles (&gEfiUsb2HcProtocolGuid) == 0) && (StartFn != NULL)) {
+    LogPrint ("  Switching USB Core0 from Device -> Host (XHCI, 0x08)...\r\n");
+    SaveLogToOwnVolume (ImageHandle);
+
+    Status = StartFn (mUsbConfigProto, QCOM_USB_CORE_0, QCOM_USB_MODE_HOST_XHCI);
+    LogPrint ("  StartController(0, HOST) -> %r\r\n", Status);
+    if (EFI_ERROR (Status) && (StopFn != NULL)) {
+      EFI_STATUS  StopSt = StopFn (mUsbConfigProto, QCOM_USB_CORE_0, QCOM_USB_MODE_DEVICE_SS);
+      LogPrint ("  Retry: StopController(0, DEVICE) -> %r\r\n", StopSt);
+      gBS->Stall (300000);
+      Status = StartFn (mUsbConfigProto, QCOM_USB_CORE_0, QCOM_USB_MODE_HOST_XHCI);
+      LogPrint ("  Retry: StartController(0, HOST)  -> %r\r\n", Status);
+    }
+
+    if (!EFI_ERROR (Status)) {
+      mSwitchedToHost = TRUE;
+      LogPrint ("  Waiting 2500 ms for USB-C VBUS & mass-storage enumeration...\r\n");
+      gBS->Stall (2500000);
+    }
+  }
+}
+
+STATIC
+VOID
 ReconnectUsbAndStorage (
-  VOID
+  IN EFI_HANDLE  ImageHandle
   )
 {
   EFI_STATUS  Status;
-  EFI_EVENT   UsbEvt       = NULL;
-  VOID        *ProtoProbe  = NULL;
+  EFI_EVENT   UsbEvt = NULL;
   EFI_HANDLE  *Handles;
   UINTN       Count;
   UINTN       Idx;
@@ -513,24 +609,23 @@ ReconnectUsbAndStorage (
 
   LogPrint ("\r\n=== [3] Probing USB-C Host & Storage Volumes ===\r\n");
 
-  Status = gBS->LocateProtocol (&mQcomUsbConfigProtocolGuid, NULL, &ProtoProbe);
-  LogPrint ("  QcomUsbConfigProtocol : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  Status = gBS->LocateProtocol (&mQcomUsbfnIoProtocolGuid, NULL, &ProtoProbe);
-  LogPrint ("  UsbfnIoProtocol       : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
+  SwitchQcomUsbToHost (ImageHandle);
 
-  Status = gBS->CreateEventEx (
-                  EVT_NOTIFY_SIGNAL,
-                  TPL_CALLBACK,
-                  DummyUsbNotify,
-                  NULL,
-                  &mQcomInitUsbControllerGuid,
-                  &UsbEvt
-                  );
-  if (!EFI_ERROR (Status) && (UsbEvt != NULL)) {
-    gBS->SignalEvent (UsbEvt);
-    gBS->CloseEvent (UsbEvt);
-    LogPrint ("  Signaled Qualcomm InitUsbControllerGuid; waiting 1500 ms...\r\n");
-    gBS->Stall (1500000);
+  if (CountProtocolHandles (&gEfiUsb2HcProtocolGuid) == 0) {
+    Status = gBS->CreateEventEx (
+                    EVT_NOTIFY_SIGNAL,
+                    TPL_CALLBACK,
+                    DummyUsbNotify,
+                    NULL,
+                    &mQcomInitUsbControllerGuid,
+                    &UsbEvt
+                    );
+    if (!EFI_ERROR (Status) && (UsbEvt != NULL)) {
+      gBS->SignalEvent (UsbEvt);
+      gBS->CloseEvent (UsbEvt);
+      LogPrint ("  Fallback: signaled InitUsbControllerGuid; waiting 1500 ms...\r\n");
+      gBS->Stall (1500000);
+    }
   }
 
   Guids[0] = &gEfiPciIoProtocolGuid;
@@ -554,6 +649,40 @@ ReconnectUsbAndStorage (
             (UINT32)CountProtocolHandles (&gEfiUsb2HcProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiUsbIoProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiBlockIoProtocolGuid));
+
+  // Dump any removable BlockIo devices even if not yet FAT32-formatted
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles)) && (Handles != NULL)) {
+    UINTN  RemovCount = 0;
+    for (Idx = 0; Idx < Count; Idx++) {
+      EFI_BLOCK_IO_PROTOCOL  *Blk = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
+          (Blk != NULL) && (Blk->Media != NULL) && Blk->Media->RemovableMedia)
+      {
+        UINT64  MiB = ((Blk->Media->LastBlock + 1ULL) * Blk->Media->BlockSize) / (1024ULL * 1024ULL);
+        CHAR16  *DpTxt = ConvertDevicePathToText (DevicePathFromHandle (Handles[Idx]), TRUE, TRUE);
+        RemovCount++;
+        if (DpTxt != NULL) {
+          if (StrLen (DpTxt) > 96) {
+            DpTxt[96] = L'\0';
+          }
+          LogPrint ("  [REMOVABLE BLK #%u] Part=%u BlkSz=%u Size~%lu MiB DP=%s\r\n",
+                    (UINT32)RemovCount, Blk->Media->LogicalPartition ? 1 : 0,
+                    Blk->Media->BlockSize, MiB, DpTxt);
+          FreePool (DpTxt);
+        } else {
+          LogPrint ("  [REMOVABLE BLK #%u] Part=%u BlkSz=%u Size~%lu MiB\r\n",
+                    (UINT32)RemovCount, Blk->Media->LogicalPartition ? 1 : 0,
+                    Blk->Media->BlockSize, MiB);
+        }
+      }
+    }
+    if (RemovCount == 0) {
+      LogPrint ("  Removable BlockIo devices: 0\r\n");
+    }
+    FreePool (Handles);
+  }
 }
 
 STATIC
@@ -705,7 +834,7 @@ UefiMain (
 
   // 3. Probe USB-C Host + FAT volumes (with interactive rescan loop if bootmgfw.efi absent)
   for (;;) {
-    ReconnectUsbAndStorage ();
+    ReconnectUsbAndStorage (ImageHandle);
     if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath))) {
       break;
     }

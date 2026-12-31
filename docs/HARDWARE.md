@@ -54,8 +54,8 @@
 
 | 子系统 | 实机规格 | 关键限制 / 适配细节 |
 | --- | --- | --- |
-| **USB Type-C** | `DWC3` + `usb_hsphy` + `pmih0108_eusb2_repeater` | **仅物理连接 eUSB2 High-Speed (USB 2.0)，无 SuperSpeed QMP PHY，不支持有线 DP Alt Mode 视频输出！** 支持 USB 2.0 OTG 键鼠/U 盘与主机/设备角色切换 |
-| **Wi-Fi** | **Qualcomm WCN7860** (`peach_v2`, PCIe0 `17cb:110e`) | `vreg_pmu_pcie_0p9` (LDO8) + `1p8` (LDO9)，与小米 15 Pro / 小米平板 8 Pro 同宗 |
+| **USB Type-C** | `DWC3` + `usb_hsphy` + `pmih0108_eusb2_repeater` | **仅物理连接 eUSB2 High-Speed (USB 2.0)，无 SuperSpeed QMP PHY，不支持有线 DP Alt Mode 视频输出！** UEFI 阶段通过 `QcomUsbConfigProtocol` (`0x08`) 从 Fastboot Device 切换至 Host (XHCI) 枚举 U 盘/键鼠 |
+| **Wi-Fi** | **Qualcomm WCN7860** (`peach_v2`, PCIe0 `17cb:110e`) | `vreg_pmu_pcie_0p9` (LDO8) + `1p8` (LDO9)，实测原厂 `MCFG` Seg0 `0x700000000` / Seg1 `0x600000000` / Seg2..6 `0x3c..0x30M` |
 | **蓝牙** | **Qualcomm WCN7860 BT** (`uart14` / `QUP2_SE6`) | 4 线 UART (`GPIO 24/25/26/27`)，**必须 3.2 Mbps**（921600 下载 `gngbtfw20.mbn` 会超时），关闭 IBS 与 deep sleep |
 | **NFC** | NXP NCI (`i2c0`) | 后期项 |
 | **蜂窝基带** | SM8750 Modem (`modem.mdt`, IPA `ipa_fws.mdt`) | 后期进阶项（前期先保障 Wi-Fi / 蓝牙） |

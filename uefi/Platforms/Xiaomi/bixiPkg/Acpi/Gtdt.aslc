@@ -1,16 +1,15 @@
 /** @file
   Generic Timer Description Table (GTDT) for Xiaomi MIX Flip 2 (bixi / SM8750-AB).
 
-  Interrupt polarity verified against live mainline sm8750.dtsi:
-    arm,armv8-timer: PPI 13/14/11/10 (GSIV 29/30/27/26) are IRQ_TYPE_LEVEL_LOW.
+  Timer flags verified against live bixi stock 05_GTDT.bin (rev=2, flags=0x4)
+  and Xiaomi 15 Pro (haotianPkg): ALWAYS_ON_CAPABILITY (0x4).
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include "BixiAcpi.h"
 
-#define BIXI_TIMER_FLAGS  (EFI_ACPI_6_4_GTDT_TIMER_FLAG_TIMER_INTERRUPT_POLARITY | \
-                           EFI_ACPI_6_4_GTDT_TIMER_FLAG_ALWAYS_ON_CAPABILITY)
+#define BIXI_TIMER_FLAGS  EFI_ACPI_6_4_GTDT_TIMER_FLAG_ALWAYS_ON_CAPABILITY
 
 STATIC EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE mGtdt = {
   .Header = BIXI_ACPI_HEADER (
