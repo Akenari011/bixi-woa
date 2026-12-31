@@ -35,4 +35,8 @@
        - `v0.2.0` 实测 `PciIo=0 | Usb2Hc=0`，因进入 PABL-FB 时停留在 Fastboot Device 模式；
        - `v0.2.1` 实测通过 `QcomUsbConfigProtocol->StartController(0, 0x08)` **一次成功切换至 XHCI Host（`StartController(0, HOST) -> Success`, `PciIo=1 | Usb2Hc=1`）**；
        - `v0.2.2` 实测发现 `UsbPwrCtrl.SetSrcMaxOutputCurrent` 返回 `Unsupported` 且 `VBUS SrcOK=0`，确认 `UsbPwrCtrlDxe` 对 OTG 落入 `AUTO` 空操作；
-       - `v0.2.3` 改为直接调用高通 `QcomPmicSchgProtocol` (`GetPmicInfo` + `SetOtgCurrentLimit(900mA)` + `EnableOtg(TRUE)`) 强制拉起 PMIC 5V OTG Boost，同时检查 `Usb2Hc->GetState()` 并在需要时切换至 `Operational`、经 `PciIo` 安全读取 XHCI BAR0 (`USBCMD/USBSTS/PORTSC0/1`)，配合手机本地格式化就绪的 16 GiB GPT EFI FAT32 启动 U 盘（`BIXI_WOA`）进行无拓展坞直连验证。
+       - `v0.2.3` 经 `PciIo` 安全读取 XHCI BAR0 实测确认 **DWC3/XHCI 控制器已完美进入运行态**（`State=1`, `CapLen=0x30`, `HCS1=0x02000340`, `CMD=0x00000001`, `STS=0x00000000`, `PORTSC0=0x000002A0`）；但同时反汇编本机原厂 `PmicDxe.efi` 证实 `PmicSchgProtocol->EnableOtg` (`0x23908`) 被高通编为两行空桩 `mov x0, xzr; ret`，交叉印证小米 SM8750 在 UEFI 阶段（ADSP 未启动）Type-C 硬件锁死 `Sink-Only`，无源 U 盘需配合外接供电拓展坞；
+    5. **零拓展坞提前点亮微软官方 ARM64 `bootmgfw.efi`（`v0.2.4-stage2-winboot`）**：
+       - 优化 `BixiWoaLoader` 为智能两段式发现：优先扫描本地已挂载 FAT 卷（如 `/dev/logfs`），命中 `\EFI\Microsoft\Boot\bootmgfw.efi` 后直接跳过 USB-C Host 强切保持最纯净 UEFI 状态，仅在未找到时才回退至外接带供电拓展坞枚举；
+       - 新增启动前诊断：采集 `SecureBoot`、`SetupMode`、`EFI_MEMORY_ATTRIBUTE_PROTOCOL` (`f4560cf6-40ec-4b4a-a192-bf1d57d0b189`)、GOP 与配套 `BCD`/字体/MUI 体积并刷盘；
+       - 提供纯开源部署脚本 `tools/fetch_winboot_logfs.sh`：用户手机端直接从微软官方公开 CDN（Windows ADK `10.1.26100.9457` WinPE Add-on）拉取 3 个官方 `.cab`（~10.3 MB），SHA-256 严格校验后仅部署 3.52 MiB 精简启动集（ARM64 `bootmgfw.efi 10.0.28000.367` + `BCD` + `bootres.dll` + 3 套字体 + `en-us` MUI）至 `/dev/logfs`，不改分区、不刷机、零闭源搬运。

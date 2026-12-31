@@ -3,7 +3,9 @@
 
   Runs inside PABL-FB v3.1.0 without touching boot_a/boot_b, A/B slots, AVB lock
   state, or GPT partitions. Dynamically installs clean SM8750/bixi Windows ACPI
-  tables, enumerates USB-C removable media, and chainloads bootmgfw.efi.
+  tables, fast-paths local Windows Boot Manager volumes (e.g. logfs), supports
+  powered USB-C Host enumeration as fallback, diagnoses Windows boot readiness,
+  and chainloads bootmgfw.efi with full stock-table restoration on exit.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -27,14 +29,21 @@
 #include <Protocol/Usb2HostController.h>
 #include <Protocol/UsbIo.h>
 #include <Guid/Acpi.h>
+#include <Guid/FileInfo.h>
+#include <Guid/GlobalVariable.h>
 
 #include "BixiAcpiBlobs.h"
 
-#define LOG_BUF_CAP     (64 * 1024)
-#define ACPI_POOL_PAGES 4
+#define BIXI_LOADER_VER  "v0.2.4-stage2-winboot"
+#define LOG_BUF_CAP      (64 * 1024)
+#define ACPI_POOL_PAGES  4
 
 STATIC EFI_GUID  mBixiFdtTableGuid = {
   0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
+};
+
+STATIC EFI_GUID  mEfiMemoryAttributeProtocolGuid = {
+  0xf4560cf6, 0x40ec, 0x4b4a, { 0xa1, 0x92, 0xbf, 0x1d, 0x57, 0xd0, 0xb1, 0x89 }
 };
 
 STATIC EFI_GUID  mQcomInitUsbControllerGuid = {
@@ -45,22 +54,6 @@ STATIC EFI_GUID  mQcomUsbConfigProtocolGuid = {
   0xe722b03f, 0xb250, 0x42ce, { 0x8e, 0xbd, 0x5b, 0xd5, 0x18, 0x12, 0xd0, 0x37 }
 };
 
-STATIC EFI_GUID  mQcomUsbInitProtocolGuid = {
-  0x2da15ac7, 0x4909, 0x4c4c, { 0xb8, 0xc3, 0xa7, 0x42, 0x19, 0x5e, 0xa4, 0x6e }
-};
-
-STATIC EFI_GUID  mQcomUsbfnIoProtocolGuid = {
-  0x32d2963a, 0xfe5d, 0x4f30, { 0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc }
-};
-
-STATIC EFI_GUID  mQcomUsbPwrCtrlProtocolGuid = {
-  0xe07df17e, 0xe79e, 0x4150, { 0x93, 0x78, 0x50, 0x62, 0x3a, 0x14, 0x99, 0x4a }
-};
-
-STATIC EFI_GUID  mQcomPmicSchgProtocolGuid = {
-  0xae6ae96e, 0x483f, 0x42ae, { 0x9c, 0xc1, 0x9f, 0xac, 0x1b, 0x58, 0x47, 0x28 }
-};
-
 // Verified against bixi Pakala BOOT.MXF.2.5.1 UsbInitDxe + UsbConfigDxe ABI
 #define QCOM_USB_CORE_0                0U
 #define QCOM_USB_MODE_HOST_XHCI        0x08U
@@ -68,18 +61,6 @@ STATIC EFI_GUID  mQcomPmicSchgProtocolGuid = {
 #define QCOM_USB_CONFIG_OFF_START      0x50U
 #define QCOM_USB_CONFIG_OFF_STOP       0x58U
 #define QCOM_USB_CONFIG_OFF_GET_MODES  0x80U
-
-// Verified against bixi Pakala BOOT.MXF.2.5.1 UsbPwrCtrlDxe ABI (no This arg!)
-#define QCOM_USBPWR_OFF_GET_VBUS_DET   0x10U
-#define QCOM_USBPWR_OFF_GET_VBUS_OK    0x18U
-#define QCOM_USBPWR_OFF_SET_SRC_CURR   0x48U
-#define QCOM_USBPWR_OFF_SET_VBUS_EN    0x50U
-
-// Verified against bixi Pakala BOOT.MXF.2.5.1 PmicDxe + UsbPwrCtrlDxe ABI (no This arg!)
-#define QCOM_SCHG_OFF_SET_OTG_ILIM     0x38U
-#define QCOM_SCHG_OFF_ENABLE_OTG       0x60U
-#define QCOM_SCHG_OFF_GET_OTG_STATUS   0x78U
-#define QCOM_SCHG_OFF_GET_PMIC_INFO    0x110U
 
 typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_START_FN) (
   IN VOID    *This,
@@ -99,40 +80,6 @@ typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_GET_MODES_FN) (
   OUT UINT32  *SupportedModes
   );
 
-typedef EFI_STATUS (EFIAPI *QCOM_USBPWR_GET_BOOL_FN) (
-  IN  UINT8    PortIndex,
-  OUT BOOLEAN  *OutVal
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_USBPWR_SET_CURR_FN) (
-  IN UINT8   PortIndex,
-  IN UINT32  MaxCurrentMa
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_USBPWR_SET_VBUS_FN) (
-  IN UINT8    PortIndex,
-  IN BOOLEAN  Enable
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_SCHG_GET_PMIC_INFO_FN) (
-  OUT VOID  *SchgPmicInfo
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_SCHG_SET_OTG_ILIM_FN) (
-  IN UINT32  PmicDeviceIndex,
-  IN UINT32  CurrentMa
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_SCHG_ENABLE_OTG_FN) (
-  IN UINT32   PmicDeviceIndex,
-  IN BOOLEAN  Enable
-  );
-
-typedef EFI_STATUS (EFIAPI *QCOM_SCHG_GET_OTG_STATUS_FN) (
-  IN  UINT32  PmicDeviceIndex,
-  OUT UINT32  *OtgStatus
-  );
-
 STATIC CHAR8                 *mLogBuf          = NULL;
 STATIC UINTN                 mLogUsed          = 0;
 STATIC VOID                  *mOrigAcpi20      = NULL;
@@ -141,12 +88,7 @@ STATIC VOID                  *mOrigFdt         = NULL;
 STATIC EFI_PHYSICAL_ADDRESS  mAcpiPoolPhys     = 0;
 STATIC BOOLEAN               mAcpiReplaced     = FALSE;
 STATIC VOID                  *mUsbConfigProto  = NULL;
-STATIC VOID                  *mUsbPwrProto     = NULL;
-STATIC VOID                  *mPmicSchgProto   = NULL;
-STATIC UINT32                mSchgPmicIdx      = 7;
 STATIC BOOLEAN               mSwitchedToHost   = FALSE;
-STATIC BOOLEAN               mEnabledVbus      = FALSE;
-STATIC BOOLEAN               mEnabledSchgOtg   = FALSE;
 
 #pragma pack(1)
 typedef struct {
@@ -269,7 +211,7 @@ WriteFileBuffer (
     return Status;
   }
 
-  // Truncate existing content by setting size via SetPosition(0) + write; delete & recreate for exact length
+  // Delete and recreate so the new file has exact length without trailing stale bytes
   File->Delete (File);
   File   = NULL;
   Status = Dir->Open (Dir, &File, (CHAR16 *)Name, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
@@ -451,24 +393,6 @@ RestoreOriginalTables (
     mSwitchedToHost = FALSE;
   }
 
-  if (mEnabledSchgOtg && (mPmicSchgProto != NULL)) {
-    QCOM_SCHG_ENABLE_OTG_FN  EnOtgFn = NULL;
-    CopyMem (&EnOtgFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_ENABLE_OTG, sizeof (EnOtgFn));
-    if (EnOtgFn != NULL) {
-      EnOtgFn (mSchgPmicIdx, FALSE);
-    }
-    mEnabledSchgOtg = FALSE;
-  }
-
-  if (mEnabledVbus && (mUsbPwrProto != NULL)) {
-    QCOM_USBPWR_SET_VBUS_FN  SetVbusFn = NULL;
-    CopyMem (&SetVbusFn, (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_VBUS_EN, sizeof (SetVbusFn));
-    if (SetVbusFn != NULL) {
-      SetVbusFn (0, FALSE);
-    }
-    mEnabledVbus = FALSE;
-  }
-
   if (mAcpiReplaced) {
     if (mOrigAcpi20 != NULL) {
       gBS->InstallConfigurationTable (&gEfiAcpi20TableGuid, mOrigAcpi20);
@@ -640,88 +564,11 @@ CountProtocolHandles (
 
 STATIC
 VOID
-EnableUsbTypeCVbus (
-  IN EFI_HANDLE  ImageHandle
-  )
-{
-  EFI_STATUS                  Status;
-  QCOM_USBPWR_GET_BOOL_FN     GetVbusOkFn  = NULL;
-  QCOM_USBPWR_SET_VBUS_FN     SetVbusFn    = NULL;
-  QCOM_SCHG_GET_PMIC_INFO_FN  GetPmicInfFn = NULL;
-  QCOM_SCHG_SET_OTG_ILIM_FN   SetOtgIlimFn = NULL;
-  QCOM_SCHG_ENABLE_OTG_FN     EnOtgFn      = NULL;
-  QCOM_SCHG_GET_OTG_STATUS_FN GetOtgStFn   = NULL;
-  BOOLEAN                     VbusOk       = FALSE;
-  UINT32                      PmicInfo[32];
-  UINT32                      OtgSt        = 0xFF;
-
-  Status = gBS->LocateProtocol (&mQcomUsbPwrCtrlProtocolGuid, NULL, &mUsbPwrProto);
-  LogPrint ("  QcomUsbPwrCtrlProtocol: %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  if (mUsbPwrProto != NULL) {
-    CopyMem (&GetVbusOkFn, (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_GET_VBUS_OK, sizeof (GetVbusOkFn));
-    CopyMem (&SetVbusFn,   (UINT8 *)mUsbPwrProto + QCOM_USBPWR_OFF_SET_VBUS_EN, sizeof (SetVbusFn));
-    if (SetVbusFn != NULL) {
-      Status = SetVbusFn (0, TRUE);
-      LogPrint ("  UsbPwrCtrl.SetVbusEn(0, 1) -> %r\r\n", Status);
-      if (!EFI_ERROR (Status)) {
-        mEnabledVbus = TRUE;
-      }
-    }
-  }
-
-  Status = gBS->LocateProtocol (&mQcomPmicSchgProtocolGuid, NULL, &mPmicSchgProto);
-  LogPrint ("  QcomPmicSchgProtocol  : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  if (mPmicSchgProto != NULL) {
-    CopyMem (&GetPmicInfFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_GET_PMIC_INFO,  sizeof (GetPmicInfFn));
-    CopyMem (&SetOtgIlimFn, (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_SET_OTG_ILIM,   sizeof (SetOtgIlimFn));
-    CopyMem (&EnOtgFn,      (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_ENABLE_OTG,     sizeof (EnOtgFn));
-    CopyMem (&GetOtgStFn,   (UINT8 *)mPmicSchgProto + QCOM_SCHG_OFF_GET_OTG_STATUS, sizeof (GetOtgStFn));
-
-    ZeroMem (PmicInfo, sizeof (PmicInfo));
-    if (GetPmicInfFn != NULL) {
-      Status = GetPmicInfFn (PmicInfo);
-      LogPrint ("  Schg.GetPmicInfo -> %r (idx@+0x20=%u, raw0..3=%u,%u,%u,%u)\r\n",
-                Status, PmicInfo[8], PmicInfo[0], PmicInfo[1], PmicInfo[2], PmicInfo[3]);
-      if (!EFI_ERROR (Status) && (PmicInfo[8] < 16)) {
-        mSchgPmicIdx = PmicInfo[8];
-      }
-    }
-
-    SaveLogToOwnVolume (ImageHandle);
-
-    if (SetOtgIlimFn != NULL) {
-      Status = SetOtgIlimFn (mSchgPmicIdx, 900);
-      LogPrint ("  Schg.SetOtgIlim(pmic=%u, 900mA) -> %r\r\n", mSchgPmicIdx, Status);
-    }
-    if (EnOtgFn != NULL) {
-      Status = EnOtgFn (mSchgPmicIdx, TRUE);
-      LogPrint ("  Schg.EnableOtg(pmic=%u, TRUE)   -> %r\r\n", mSchgPmicIdx, Status);
-      if (!EFI_ERROR (Status)) {
-        mEnabledSchgOtg = TRUE;
-      }
-    }
-    WaitMsWithEvents (500);
-    if (GetOtgStFn != NULL) {
-      Status = GetOtgStFn (mSchgPmicIdx, &OtgSt);
-      LogPrint ("  Schg.GetOtgStatus(pmic=%u)      -> %u (%r)\r\n", mSchgPmicIdx, OtgSt, Status);
-    }
-  }
-
-  if (GetVbusOkFn != NULL) {
-    VbusOk = FALSE;
-    Status = GetVbusOkFn (0, &VbusOk);
-    LogPrint ("  VBUS SrcOK (after)    : %u (%r)\r\n", VbusOk ? 1 : 0, Status);
-  }
-}
-
-STATIC
-VOID
 SwitchQcomUsbToHost (
   IN EFI_HANDLE  ImageHandle
   )
 {
   EFI_STATUS                     Status;
-  VOID                           *ProtoProbe = NULL;
   QCOM_USB_CONFIG_GET_MODES_FN   GetModesFn  = NULL;
   QCOM_USB_CONFIG_START_FN       StartFn     = NULL;
   QCOM_USB_CONFIG_STOP_FN        StopFn      = NULL;
@@ -729,14 +576,6 @@ SwitchQcomUsbToHost (
 
   Status = gBS->LocateProtocol (&mQcomUsbConfigProtocolGuid, NULL, &mUsbConfigProto);
   LogPrint ("  QcomUsbConfigProtocol : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  Status = gBS->LocateProtocol (&mQcomUsbInitProtocolGuid, NULL, &ProtoProbe);
-  LogPrint ("  QcomUsbInitProtocol   : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-  Status = gBS->LocateProtocol (&mQcomUsbfnIoProtocolGuid, NULL, &ProtoProbe);
-  LogPrint ("  UsbfnIoProtocol       : %a (%r)\r\n", EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status);
-
-  // Power up 5V USB-C OTG VBUS first so attached flash drives wake up before XHCI probe
-  EnableUsbTypeCVbus (ImageHandle);
-
   if (mUsbConfigProto == NULL) {
     return;
   }
@@ -750,7 +589,6 @@ SwitchQcomUsbToHost (
     LogPrint ("  Core0 SupportedModes  : 0x%x (%r)\r\n", Modes, Status);
   }
 
-  // Only force-switch if Host Controller is not already active
   if ((CountProtocolHandles (&gEfiUsb2HcProtocolGuid) == 0) && (StartFn != NULL)) {
     LogPrint ("  Switching USB Core0 from Device -> Host (XHCI, 0x08)...\r\n");
     SaveLogToOwnVolume (ImageHandle);
@@ -767,139 +605,9 @@ SwitchQcomUsbToHost (
 
     if (!EFI_ERROR (Status)) {
       mSwitchedToHost = TRUE;
-      LogPrint ("  Waiting 1500 ms for USB-C link & flash drive boot...\r\n");
-      WaitMsWithEvents (1500);
+      WaitMsWithEvents (1200);
     }
   }
-}
-
-STATIC
-VOID
-DumpXhciBar0Regs (
-  IN EFI_HANDLE  HcHandle
-  )
-{
-  EFI_PCI_IO_PROTOCOL  *PciIo   = NULL;
-  UINT32               Cap0     = 0;
-  UINT32               Hcs1     = 0;
-  UINT32               UsbCmd   = 0;
-  UINT32               UsbSts   = 0;
-  UINT32               PortSc0  = 0;
-  UINT32               PortSc1  = 0;
-  UINT32               CapLen;
-
-  if (EFI_ERROR (gBS->HandleProtocol (HcHandle, &gEfiPciIoProtocolGuid, (VOID **)&PciIo)) || (PciIo == NULL)) {
-    return;
-  }
-  if (EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x00, 1, &Cap0))) {
-    return;
-  }
-  CapLen = Cap0 & 0xFFU;
-  PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x04, 1, &Hcs1);
-  if ((CapLen >= 0x20U) && (CapLen <= 0x80U)) {
-    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x00,  1, &UsbCmd);
-    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x04,  1, &UsbSts);
-    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x400, 1, &PortSc0);
-    PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, CapLen + 0x410, 1, &PortSc1);
-  }
-  LogPrint ("    XHCI BAR0: CapLen=0x%02x HCS1=0x%08x CMD=0x%08x STS=0x%08x PORTSC0=0x%08x PORTSC1=0x%08x\r\n",
-            CapLen, Hcs1, UsbCmd, UsbSts, PortSc0, PortSc1);
-}
-
-STATIC
-VOID
-ProbeAndReconnectUsb2Hc (
-  VOID
-  )
-{
-  EFI_STATUS             Status;
-  EFI_HANDLE             *HcHandles = NULL;
-  UINTN                  HcCount    = 0;
-  UINTN                  Idx;
-
-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiUsb2HcProtocolGuid, NULL, &HcCount, &HcHandles);
-  if (EFI_ERROR (Status) || (HcHandles == NULL) || (HcCount == 0)) {
-    return;
-  }
-
-  for (Idx = 0; Idx < HcCount; Idx++) {
-    EFI_USB2_HC_PROTOCOL  *Usb2Hc   = NULL;
-    EFI_USB_HC_STATE      HcState   = EfiUsbHcStateHalt;
-    UINT8                 MaxSpeed  = 0;
-    UINT8                 PortCount = 0;
-    UINT8                 Is64Bit   = 0;
-
-    if (EFI_ERROR (gBS->HandleProtocol (HcHandles[Idx], &gEfiUsb2HcProtocolGuid, (VOID **)&Usb2Hc)) || (Usb2Hc == NULL)) {
-      continue;
-    }
-
-    Status = Usb2Hc->GetState (Usb2Hc, &HcState);
-    LogPrint ("  Usb2Hc[%u]: State=%u (%r)\r\n", (UINT32)Idx, (UINT32)HcState, Status);
-    if (!EFI_ERROR (Status) && (HcState != EfiUsbHcStateOperational)) {
-      EFI_STATUS  StSet = Usb2Hc->SetState (Usb2Hc, EfiUsbHcStateOperational);
-      LogPrint ("    SetState(Operational) -> %r\r\n", StSet);
-      WaitMsWithEvents (300);
-    }
-
-    DumpXhciBar0Regs (HcHandles[Idx]);
-
-    Status = Usb2Hc->GetCapability (Usb2Hc, &MaxSpeed, &PortCount, &Is64Bit);
-    LogPrint ("  Usb2Hc[%u]: Cap(%r) MaxSpeed=%u Ports=%u Is64=%u\r\n",
-              (UINT32)Idx, Status, MaxSpeed, PortCount, Is64Bit);
-
-    for (UINT8 p = 0; p < PortCount && p < 8; p++) {
-      EFI_USB_PORT_STATUS  Ps;
-      Usb2Hc->SetRootHubPortFeature (Usb2Hc, p, EfiUsbPortPower);
-      ZeroMem (&Ps, sizeof (Ps));
-      Status = Usb2Hc->GetRootHubPortStatus (Usb2Hc, p, &Ps);
-      LogPrint ("    RootPort[%u]: (%r) Stat=0x%04x Chg=0x%04x [CONN=%u EN=%u PWR=%u HS=%u]\r\n",
-                p, Status, Ps.PortStatus, Ps.PortChangeStatus,
-                (Ps.PortStatus & USB_PORT_STAT_CONNECTION) ? 1 : 0,
-                (Ps.PortStatus & USB_PORT_STAT_ENABLE) ? 1 : 0,
-                (Ps.PortStatus & USB_PORT_STAT_POWER) ? 1 : 0,
-                (Ps.PortStatus & USB_PORT_STAT_HIGH_SPEED) ? 1 : 0);
-    }
-  }
-
-  // If UsbBusDxe bound before the drive finished powering up, bounce Disconnect+Connect to force full port scan
-  if (CountProtocolHandles (&gEfiUsbIoProtocolGuid) == 0) {
-    LogPrint ("  UsbIo=0 -> bouncing Disconnect+Connect on Usb2Hc to force UsbBusDxe rescan...\r\n");
-    WaitMsWithEvents (500);
-    for (Idx = 0; Idx < HcCount; Idx++) {
-      gBS->DisconnectController (HcHandles[Idx], NULL, NULL);
-    }
-    WaitMsWithEvents (300);
-    for (Idx = 0; Idx < HcCount; Idx++) {
-      gBS->ConnectController (HcHandles[Idx], NULL, NULL, TRUE);
-    }
-    WaitMsWithEvents (1200);
-
-    for (Idx = 0; Idx < HcCount; Idx++) {
-      EFI_USB2_HC_PROTOCOL  *Usb2Hc   = NULL;
-      UINT8                 MaxSpeed  = 0;
-      UINT8                 PortCount = 0;
-      UINT8                 Is64Bit   = 0;
-      if (EFI_ERROR (gBS->HandleProtocol (HcHandles[Idx], &gEfiUsb2HcProtocolGuid, (VOID **)&Usb2Hc)) || (Usb2Hc == NULL)) {
-        continue;
-      }
-      DumpXhciBar0Regs (HcHandles[Idx]);
-      if (!EFI_ERROR (Usb2Hc->GetCapability (Usb2Hc, &MaxSpeed, &PortCount, &Is64Bit))) {
-        for (UINT8 p = 0; p < PortCount && p < 8; p++) {
-          EFI_USB_PORT_STATUS  Ps;
-          ZeroMem (&Ps, sizeof (Ps));
-          Status = Usb2Hc->GetRootHubPortStatus (Usb2Hc, p, &Ps);
-          LogPrint ("    RootPort[%u] (after): (%r) Stat=0x%04x Chg=0x%04x [CONN=%u EN=%u PWR=%u HS=%u]\r\n",
-                    p, Status, Ps.PortStatus, Ps.PortChangeStatus,
-                    (Ps.PortStatus & USB_PORT_STAT_CONNECTION) ? 1 : 0,
-                    (Ps.PortStatus & USB_PORT_STAT_ENABLE) ? 1 : 0,
-                    (Ps.PortStatus & USB_PORT_STAT_POWER) ? 1 : 0,
-                    (Ps.PortStatus & USB_PORT_STAT_HIGH_SPEED) ? 1 : 0);
-        }
-      }
-    }
-  }
-
-  FreePool (HcHandles);
 }
 
 STATIC
@@ -915,7 +623,8 @@ ReconnectUsbAndStorage (
   UINTN       Idx;
   EFI_GUID    *Guids[4];
 
-  LogPrint ("\r\n=== [3] Probing USB-C Host & Storage Volumes ===\r\n");
+  LogPrint ("\r\n=== [3B] Powered USB-C Hub / Removable Storage Fallback ===\r\n");
+  LogPrint ("  Note: bixi UEFI locks Type-C to Sink-Only; passive USB drives need a powered hub.\r\n");
 
   SwitchQcomUsbToHost (ImageHandle);
 
@@ -931,12 +640,9 @@ ReconnectUsbAndStorage (
     if (!EFI_ERROR (Status) && (UsbEvt != NULL)) {
       gBS->SignalEvent (UsbEvt);
       gBS->CloseEvent (UsbEvt);
-      LogPrint ("  Fallback: signaled InitUsbControllerGuid; waiting 1500 ms...\r\n");
-      WaitMsWithEvents (1500);
+      WaitMsWithEvents (1200);
     }
   }
-
-  ProbeAndReconnectUsb2Hc ();
 
   Guids[0] = &gEfiPciIoProtocolGuid;
   Guids[1] = &gEfiUsb2HcProtocolGuid;
@@ -959,40 +665,6 @@ ReconnectUsbAndStorage (
             (UINT32)CountProtocolHandles (&gEfiUsb2HcProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiUsbIoProtocolGuid),
             (UINT32)CountProtocolHandles (&gEfiBlockIoProtocolGuid));
-
-  // Dump any removable BlockIo devices even if not yet FAT32-formatted
-  Handles = NULL;
-  Count   = 0;
-  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles)) && (Handles != NULL)) {
-    UINTN  RemovCount = 0;
-    for (Idx = 0; Idx < Count; Idx++) {
-      EFI_BLOCK_IO_PROTOCOL  *Blk = NULL;
-      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
-          (Blk != NULL) && (Blk->Media != NULL) && Blk->Media->RemovableMedia)
-      {
-        UINT64  MiB = ((Blk->Media->LastBlock + 1ULL) * Blk->Media->BlockSize) / (1024ULL * 1024ULL);
-        CHAR16  *DpTxt = ConvertDevicePathToText (DevicePathFromHandle (Handles[Idx]), TRUE, TRUE);
-        RemovCount++;
-        if (DpTxt != NULL) {
-          if (StrLen (DpTxt) > 96) {
-            DpTxt[96] = L'\0';
-          }
-          LogPrint ("  [REMOVABLE BLK #%u] Part=%u BlkSz=%u Size~%lu MiB DP=%s\r\n",
-                    (UINT32)RemovCount, Blk->Media->LogicalPartition ? 1 : 0,
-                    Blk->Media->BlockSize, MiB, DpTxt);
-          FreePool (DpTxt);
-        } else {
-          LogPrint ("  [REMOVABLE BLK #%u] Part=%u BlkSz=%u Size~%lu MiB\r\n",
-                    (UINT32)RemovCount, Blk->Media->LogicalPartition ? 1 : 0,
-                    Blk->Media->BlockSize, MiB);
-        }
-      }
-    }
-    if (RemovCount == 0) {
-      LogPrint ("  Removable BlockIo devices: 0\r\n");
-    }
-    FreePool (Handles);
-  }
 }
 
 STATIC
@@ -1001,7 +673,8 @@ FindWindowsBootManager (
   IN  EFI_HANDLE  ImageHandle,
   OUT EFI_HANDLE  *OutVolumeHandle,
   OUT CHAR16      *OutPathBuf,
-  IN  UINTN       OutPathBufBytes
+  IN  UINTN       OutPathBufBytes,
+  IN  BOOLEAN     VerboseList
   )
 {
   EFI_STATUS                   Status;
@@ -1028,38 +701,40 @@ FindWindowsBootManager (
     return FALSE;
   }
 
-  LogPrint ("  SimpleFileSystem FAT volumes (%u):\r\n", (UINT32)Count);
-  for (Idx = 0; Idx < Count; Idx++) {
-    EFI_BLOCK_IO_PROTOCOL  *Blk   = NULL;
-    BOOLEAN                Remov  = FALSE;
-    UINT64                 MiB    = 0;
-    UINT32                 BlkSz  = 0;
-    BOOLEAN                IsSelf = (Handles[Idx] == SelfDev);
-    CHAR16                 *DpTxt = NULL;
+  if (VerboseList) {
+    LogPrint ("  SimpleFileSystem FAT volumes (%u):\r\n", (UINT32)Count);
+    for (Idx = 0; Idx < Count; Idx++) {
+      EFI_BLOCK_IO_PROTOCOL  *Blk   = NULL;
+      BOOLEAN                Remov  = FALSE;
+      UINT64                 MiB    = 0;
+      UINT32                 BlkSz  = 0;
+      BOOLEAN                IsSelf = (Handles[Idx] == SelfDev);
+      CHAR16                 *DpTxt = NULL;
 
-    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
-        (Blk != NULL) && (Blk->Media != NULL))
-    {
-      Remov = Blk->Media->RemovableMedia;
-      BlkSz = Blk->Media->BlockSize;
-      MiB   = ((Blk->Media->LastBlock + 1ULL) * BlkSz) / (1024ULL * 1024ULL);
-    }
-
-    DpTxt = ConvertDevicePathToText (DevicePathFromHandle (Handles[Idx]), TRUE, TRUE);
-    if (DpTxt != NULL) {
-      if (StrLen (DpTxt) > 96) {
-        DpTxt[96] = L'\0';
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
+          (Blk != NULL) && (Blk->Media != NULL))
+      {
+        Remov = Blk->Media->RemovableMedia;
+        BlkSz = Blk->Media->BlockSize;
+        MiB   = ((Blk->Media->LastBlock + 1ULL) * BlkSz) / (1024ULL * 1024ULL);
       }
-      LogPrint ("    FS[%02u]%a: Remov=%u BlkSz=%u Size~%lu MiB DP=%s\r\n",
-                (UINT32)Idx, IsSelf ? " [SELF]" : "", Remov ? 1 : 0, BlkSz, MiB, DpTxt);
-      FreePool (DpTxt);
-    } else {
-      LogPrint ("    FS[%02u]%a: Remov=%u BlkSz=%u Size~%lu MiB\r\n",
-                (UINT32)Idx, IsSelf ? " [SELF]" : "", Remov ? 1 : 0, BlkSz, MiB);
+
+      DpTxt = ConvertDevicePathToText (DevicePathFromHandle (Handles[Idx]), TRUE, TRUE);
+      if (DpTxt != NULL) {
+        if (StrLen (DpTxt) > 96) {
+          DpTxt[96] = L'\0';
+        }
+        LogPrint ("    FS[%02u]%a: Remov=%u BlkSz=%u Size~%lu MiB DP=%s\r\n",
+                  (UINT32)Idx, IsSelf ? " [SELF]" : "", Remov ? 1 : 0, BlkSz, MiB, DpTxt);
+        FreePool (DpTxt);
+      } else {
+        LogPrint ("    FS[%02u]%a: Remov=%u BlkSz=%u Size~%lu MiB\r\n",
+                  (UINT32)Idx, IsSelf ? " [SELF]" : "", Remov ? 1 : 0, BlkSz, MiB);
+      }
     }
   }
 
-  // Two passes: removable USB drives first, then internal UFS volumes
+  // Two passes: removable USB drives first, then internal UFS volumes (including logfs)
   for (UINTN Pass = 0; Pass < 2; Pass++) {
     for (Idx = 0; Idx < Count; Idx++) {
       EFI_BLOCK_IO_PROTOCOL            *Blk   = NULL;
@@ -1089,8 +764,9 @@ FindWindowsBootManager (
           Root->Close (Root);
           *OutVolumeHandle = Handles[Idx];
           UnicodeSPrint (OutPathBuf, OutPathBufBytes, L"%s", Candidates[c]);
-          LogPrint ("  [FOUND] Windows Boot Manager on FS[%02u] (Remov=%u): %s\r\n",
-                    (UINT32)Idx, Remov ? 1 : 0, Candidates[c]);
+          LogPrint ("  [FOUND] Windows Boot Manager on FS[%02u]%a (Remov=%u): %s\r\n",
+                    (UINT32)Idx, (Handles[Idx] == SelfDev) ? " [SELF]" : "",
+                    Remov ? 1 : 0, Candidates[c]);
           FreePool (Handles);
           return TRUE;
         }
@@ -1100,8 +776,89 @@ FindWindowsBootManager (
   }
 
   FreePool (Handles);
-  LogPrint ("  No \\EFI\\Microsoft\\Boot\\bootmgfw.efi found yet.\r\n");
   return FALSE;
+}
+
+STATIC
+VOID
+LogFileSizeCheck (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *Path
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *File = NULL;
+  UINT8              InfoBuf[sizeof (EFI_FILE_INFO) + 128];
+  UINTN              InfoSz = sizeof (InfoBuf);
+
+  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    LogPrint ("    [MISS] %s (%r)\r\n", Path, Status);
+    return;
+  }
+
+  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSz, InfoBuf);
+  if (!EFI_ERROR (Status)) {
+    EFI_FILE_INFO  *Info = (EFI_FILE_INFO *)InfoBuf;
+    LogPrint ("    [ OK ] %s (%lu bytes)\r\n", Path, Info->FileSize);
+  } else {
+    LogPrint ("    [ OK ] %s (GetInfo=%r)\r\n", Path, Status);
+  }
+  File->Close (File);
+}
+
+STATIC
+VOID
+DiagnoseWinBootEnv (
+  IN EFI_HANDLE  WinVol
+  )
+{
+  EFI_STATUS                       Status;
+  UINT8                            Val      = 0xFF;
+  UINTN                            ValSz;
+  VOID                             *MemAttr = NULL;
+  EFI_GRAPHICS_OUTPUT_PROTOCOL     *Gop     = NULL;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs      = NULL;
+  EFI_FILE_PROTOCOL                *Root    = NULL;
+
+  LogPrint ("\r\n=== [4] Pre-Launch Windows Boot Readiness ===\r\n");
+
+  Val   = 0xFF;
+  ValSz = sizeof (Val);
+  Status = gRT->GetVariable (L"SecureBoot", &gEfiGlobalVariableGuid, NULL, &ValSz, &Val);
+  LogPrint ("  SecureBoot var        : %r (val=%u)\r\n", Status, Val);
+
+  Val   = 0xFF;
+  ValSz = sizeof (Val);
+  Status = gRT->GetVariable (L"SetupMode", &gEfiGlobalVariableGuid, NULL, &ValSz, &Val);
+  LogPrint ("  SetupMode var         : %r (val=%u)\r\n", Status, Val);
+
+  Status = gBS->LocateProtocol (&mEfiMemoryAttributeProtocolGuid, NULL, &MemAttr);
+  LogPrint ("  MemoryAttributeProto  : %a (%r, ptr=0x%lx)\r\n",
+            EFI_ERROR (Status) ? "ABSENT" : "PRESENT", Status, (UINT64)(UINTN)MemAttr);
+
+  Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
+  if (!EFI_ERROR (Status) && (Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL)) {
+    LogPrint ("  Display GOP           : %ux%u (Fmt=%u, FB=0x%lx, Sz=0x%lx)\r\n",
+              Gop->Mode->Info->HorizontalResolution,
+              Gop->Mode->Info->VerticalResolution,
+              Gop->Mode->Info->PixelFormat,
+              (UINT64)Gop->Mode->FrameBufferBase,
+              (UINT64)Gop->Mode->FrameBufferSize);
+  }
+
+  if (!EFI_ERROR (gBS->HandleProtocol (WinVol, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) &&
+      (Fs != NULL) && !EFI_ERROR (Fs->OpenVolume (Fs, &Root)) && (Root != NULL))
+  {
+    LogPrint ("  Boot volume payload audit:\r\n");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\BCD");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Resources\\bootres.dll");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\segoe_slboot.ttf");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\wgl4_boot.ttf");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\en-us\\bootmgfw.efi.mui");
+    Root->Close (Root);
+  }
 }
 
 EFI_STATUS
@@ -1111,12 +868,13 @@ UefiMain (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  EFI_STATUS                Status;
-  EFI_HANDLE                WinVol   = NULL;
-  CHAR16                    WinPath[128];
-  EFI_DEVICE_PATH_PROTOCOL  *WinDp   = NULL;
-  EFI_HANDLE                WinImage = NULL;
-  EFI_INPUT_KEY             Key;
+  EFI_STATUS                 Status;
+  EFI_HANDLE                 WinVol       = NULL;
+  CHAR16                     WinPath[128];
+  EFI_DEVICE_PATH_PROTOCOL   *WinDp       = NULL;
+  EFI_HANDLE                 WinImage     = NULL;
+  EFI_LOADED_IMAGE_PROTOCOL  *WinLoaded   = NULL;
+  EFI_INPUT_KEY              Key;
 
   mLogBuf = AllocateZeroPool (LOG_BUF_CAP);
   if (gST->ConOut != NULL) {
@@ -1124,7 +882,7 @@ UefiMain (
   }
 
   LogPrint ("=========================================================\r\n");
-  LogPrint (" bixi-woa Stage 2 Zero-Flash Windows Loader (SM8750 / O8)\r\n");
+  LogPrint (" bixi-woa Stage 2 Zero-Flash Loader %a (SM8750/O8)\r\n", BIXI_LOADER_VER);
   LogPrint ("=========================================================\r\n");
 
   // 1. Backup stock QCOM ACPI tables once for driver reverse engineering
@@ -1142,48 +900,57 @@ UefiMain (
     return Status;
   }
 
-  // 3. Probe USB-C Host + FAT volumes (with interactive rescan loop if bootmgfw.efi absent)
-  for (;;) {
-    ReconnectUsbAndStorage (ImageHandle);
-    if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath))) {
-      break;
-    }
-
-    SaveLogToOwnVolume (ImageHandle);
-    Print (L"\r\n[Vol+] Rescan USB drive   |   [Vol-] or 15s timeout -> Return to PABL-FB\r\n");
-
-    if (gST->ConIn != NULL) {
-      gST->ConIn->Reset (gST->ConIn, FALSE);
-    }
-
-    BOOLEAN  Rescan = FALSE;
-    for (UINTN ticks = 150; ticks > 0; ticks--) {
-      if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
-        if (Key.ScanCode == SCAN_UP) {
-          Rescan = TRUE;
-          break;
-        }
-        if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == CHAR_CARRIAGE_RETURN)) {
-          break;
-        }
+  // 3A. Fast-path: check already-mounted volumes first (e.g. logfs) without disturbing USB-C state
+  LogPrint ("\r\n=== [3A] Fast-Path Volume Scan (Local / Mounted FAT) ===\r\n");
+  if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
+    LogPrint ("  [FAST-PATH] Skipping USB-C Host switch to keep stock UEFI state clean.\r\n");
+  } else {
+    // 3B. Fallback: switch USB-C to Host for powered hub / external USB drives
+    for (;;) {
+      ReconnectUsbAndStorage (ImageHandle);
+      if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
+        break;
       }
-      gBS->Stall (100000);
-    }
 
-    if (!Rescan) {
-      LogPrint ("  Restoring stock UEFI tables and returning to PABL-FB...\r\n");
       SaveLogToOwnVolume (ImageHandle);
-      RestoreOriginalTables ();
-      if (mLogBuf != NULL) {
-        FreePool (mLogBuf);
+      Print (L"\r\n[Vol+] Rescan USB drive   |   [Vol-] or 15s timeout -> Return to PABL-FB\r\n");
+
+      if (gST->ConIn != NULL) {
+        gST->ConIn->Reset (gST->ConIn, FALSE);
       }
-      return EFI_SUCCESS;
+
+      BOOLEAN  Rescan = FALSE;
+      for (UINTN ticks = 150; ticks > 0; ticks--) {
+        if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+          if (Key.ScanCode == SCAN_UP) {
+            Rescan = TRUE;
+            break;
+          }
+          if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == CHAR_CARRIAGE_RETURN)) {
+            break;
+          }
+        }
+        gBS->Stall (100000);
+      }
+
+      if (!Rescan) {
+        LogPrint ("  Restoring stock UEFI tables and returning to PABL-FB...\r\n");
+        SaveLogToOwnVolume (ImageHandle);
+        RestoreOriginalTables ();
+        if (mLogBuf != NULL) {
+          FreePool (mLogBuf);
+        }
+        return EFI_SUCCESS;
+      }
+      LogPrint ("\r\n--- Rescanning USB-C & storage ---\r\n");
     }
-    LogPrint ("\r\n--- Rescanning USB-C & storage ---\r\n");
   }
 
-  // 4. Countdown 3 seconds (Vol- cancels back to PABL-FB) before launching Windows
-  LogPrint ("\r\n=== [4] Launching Windows Boot Manager in 3s (Vol- to cancel) ===\r\n");
+  // 4. Diagnose SecureBoot, MemoryAttributeProtocol, GOP, and Windows boot files
+  DiagnoseWinBootEnv (WinVol);
+
+  // 5. Countdown 3 seconds (Vol+ launch now, Vol- cancel back to PABL-FB)
+  LogPrint ("\r\n=== [5] Launching bootmgfw.efi in 3s (Vol+ now | Vol- cancel) ===\r\n");
   SaveLogToOwnVolume (ImageHandle);
 
   if (gST->ConIn != NULL) {
@@ -1191,6 +958,10 @@ UefiMain (
   }
   for (UINTN i = 0; i < 30; i++) {
     if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+      if (Key.ScanCode == SCAN_UP) {
+        LogPrint ("  Vol+ pressed -> launching immediately.\r\n");
+        break;
+      }
       if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_ESC)) {
         LogPrint ("  Launch canceled by user. Restoring stock tables & returning to PABL-FB.\r\n");
         SaveLogToOwnVolume (ImageHandle);
@@ -1229,14 +1000,26 @@ UefiMain (
     return Status;
   }
 
-  LogPrint ("  LoadImage OK -> calling StartImage(bootmgfw.efi)...\r\n");
+  if (!EFI_ERROR (gBS->HandleProtocol (WinImage, &gEfiLoadedImageProtocolGuid, (VOID **)&WinLoaded)) &&
+      (WinLoaded != NULL))
+  {
+    LogPrint ("  LoadImage OK: Base=0x%lx Size=0x%lx DevHandle=0x%lx\r\n",
+              (UINT64)(UINTN)WinLoaded->ImageBase,
+              (UINT64)WinLoaded->ImageSize,
+              (UINT64)(UINTN)WinLoaded->DeviceHandle);
+  } else {
+    LogPrint ("  LoadImage OK\r\n");
+  }
+
+  LogPrint ("  Flushing log & calling StartImage(bootmgfw.efi)...\r\n");
   SaveLogToOwnVolume (ImageHandle);
 
   Status = gBS->StartImage (WinImage, NULL, NULL);
-  LogPrint ("  bootmgfw.efi returned: %r\r\n", Status);
+  LogPrint ("\r\n  bootmgfw.efi returned: %r\r\n", Status);
+  LogPrint ("  Restoring stock QCOM UEFI tables -> returning to PABL-FB in 5s...\r\n");
   SaveLogToOwnVolume (ImageHandle);
   RestoreOriginalTables ();
-  gBS->Stall (8000000);
+  gBS->Stall (5000000);
   if (mLogBuf != NULL) {
     FreePool (mLogBuf);
   }

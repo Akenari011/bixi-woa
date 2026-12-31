@@ -4,9 +4,11 @@
 #  Invoked one-shot via PABL-FB v3.1.0 ("Reboot > UEFI ESP"):
 #    1. Backs up stock QCOM ACPI tables (including 51 KB CSRT / MCFG / DBG2) once.
 #    2. Atomically replaces UEFI ACPI 2.0 RSDP/XSDT with clean bixi SM8750 tables
-#       (DSDT + FADT + MADT without Gunyah-trapped ITS + GTDT LEVEL_LOW + PPTT).
-#    3. Signals Qualcomm USB host init & enumerates USB-C removable FAT32 drives.
-#    4. Chainloads \EFI\Microsoft\Boot\bootmgfw.efi (WinPE / Windows 11 ARM64).
+#       (DSDT + FADT + MADT without Gunyah-trapped ITS + GTDT flags=0x4 + PPTT).
+#    3. Fast-paths locally staged \EFI\Microsoft\Boot\bootmgfw.efi (e.g. logfs),
+#       falling back to Qualcomm USB-C Host enumeration for powered hubs/USB drives.
+#    4. Logs SecureBoot / EFI_MEMORY_ATTRIBUTE_PROTOCOL / BCD readiness and
+#       chainloads bootmgfw.efi with full stock-table restore on exit.
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -50,3 +52,5 @@
 [Guids]
   gEfiAcpi10TableGuid
   gEfiAcpi20TableGuid
+  gEfiFileInfoGuid
+  gEfiGlobalVariableGuid
