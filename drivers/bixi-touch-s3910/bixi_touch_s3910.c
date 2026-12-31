@@ -1532,8 +1532,12 @@ static VOID BixiDriverUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
 }
 
+/* Force lld-link to emit a valid non-empty .reloc section for pure-PC-relative ARM64 code */
+NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
+static PVOID volatile g_BixiRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
+
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    BixiLog("DriverEntry: registering HID minidriver (bixi-woa v0.2.6)");
+    BixiLog("DriverEntry: registering HID minidriver (bixi-woa v0.2.6, anchor=%p)", g_BixiRelocAnchor);
 
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = BixiInternalIoctlDispatch;
     DriverObject->MajorFunction[IRP_MJ_PNP]                     = BixiPnpDispatch;

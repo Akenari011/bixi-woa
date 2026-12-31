@@ -123,11 +123,24 @@ def build_import_libs(lib_dir: Path) -> tuple[Path, Path]:
 
 
 def audit_arm64_driver(sys_path: Path) -> None:
-    """Verify PE32+ ARM64 Native driver headers and ensure zero writes to Windows KPCR register x18."""
-    hdr = subprocess.check_output(["llvm-readobj", "--file-headers", str(sys_path)], text=True)
-    for must in ("Arch: aarch64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_FORCE_INTEGRITY"):
+    """Verify PE32+ ARM64 Native WDM headers, non-empty .reloc, NOT_PAGED, and 0 x18 clobbers."""
+    hdr = subprocess.check_output(["llvm-readobj", "--file-headers", "--sections", str(sys_path)], text=True)
+    for must in (
+        "Arch: aarch64",
+        "IMAGE_SUBSYSTEM_NATIVE",
+        "IMAGE_DLL_CHARACTERISTICS_FORCE_INTEGRITY",
+        "IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE",
+        "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
+        "IMAGE_SCN_MEM_NOT_PAGED",
+        "IMAGE_SCN_MEM_EXECUTE",
+        "IMAGE_SCN_MEM_READ",
+        "IMAGE_SCN_MEM_WRITE",
+        "Name: .reloc",
+    ):
         if must not in hdr:
             raise RuntimeError(f"PE header audit failed: missing '{must}' in {sys_path}")
+    if "BaseRelocationTableRVA: 0x0\n" in hdr or "BaseRelocationTableSize: 0x0\n" in hdr:
+        raise RuntimeError(f"PE header audit failed: empty BaseRelocationTable (causes 0xC0000018) in {sys_path}")
 
     dis = subprocess.check_output(["llvm-objdump", "-d", str(sys_path)], text=True)
     bad_x18 = []
@@ -140,7 +153,7 @@ def audit_arm64_driver(sys_path: Path) -> None:
                 bad_x18.append(line.strip())
     if bad_x18:
         raise RuntimeError(f"ARM64 Windows ABI violation: driver writes to x18 (KPCR):\n" + "\n".join(bad_x18[:5]))
-    print(f"[AUDIT] {sys_path.name}: PE32+ ARM64 Native + ForceIntegrity + 0 x18 clobbers [PASS]")
+    print(f"[AUDIT] {sys_path.name}: PE32+ ARM64 WDM + .reloc + NOT_PAGED(ERP/RP/RWP) + ForceIntegrity + 0 x18 [PASS]")
 
 
 def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
@@ -188,9 +201,14 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
 
     link_cmd = [
         "lld-link",
-        "/DRIVER",
+        "/DRIVER:WDM",
         "/SUBSYSTEM:NATIVE,10.0",
         "/MACHINE:ARM64",
+        "/BASE:0x1C0000000",
+        "/DYNAMICBASE",
+        "/HIGHENTROPYVA",
+        "/NXCOMPAT",
+        "/TSAWARE:NO",
         "/ENTRY:DriverEntry",
         "/INTEGRITYCHECK",
         "/NODEFAULTLIB",
@@ -198,7 +216,10 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
         "/OPT:REF",
         "/OPT:ICF",
         "/RELEASE",
-        "/MERGE:.pdata=.rdata",
+        "/SECTION:.text,ERP",
+        "/SECTION:.rdata,RP",
+        "/SECTION:.data,RWP",
+        "/SECTION:.pdata,RP",
         f"/OUT:{unsigned_sys}",
         *[str(o) for o in objs],
         str(ntos_lib),
