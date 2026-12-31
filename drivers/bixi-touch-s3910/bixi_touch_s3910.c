@@ -61,8 +61,8 @@
 #define GCC_OFF_VOTE1               0x008U  /* 0x52008 */
 #define GCC_OFF_VOTE2               0x010U  /* 0x52010 */
 
-#define BIXI_TLMM_BASE              0x0F000000ULL
-#define BIXI_TLMM_SIZE              0x00202000UL
+#define BIXI_TLMM_BASE              0x0F100000ULL
+#define BIXI_TLMM_SIZE              0x00102000UL
 #define TLMM_GPIO_CFG(n)            ((uint32_t)(n) * 0x1000U + 0x0U)
 #define TLMM_GPIO_IN_OUT(n)         ((uint32_t)(n) * 0x1000U + 0x4U)
 
@@ -440,7 +440,7 @@ _Static_assert(sizeof(CMD_DB_ENTRY) == 24, "CMD_DB_ENTRY size");
 static uint32_t BixiCmdDbLookup(const char *name) {
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)BIXI_CMD_DB_BASE;
-    volatile uint8_t *base = (volatile uint8_t *)MmMapIoSpace(pa, BIXI_CMD_DB_SIZE, MmNonCached);
+    volatile uint8_t *base = (volatile uint8_t *)MmMapIoSpace(pa, BIXI_CMD_DB_SIZE, MmCached);
     if (!base) {
         BixiLog("cmd-db: MmMapIoSpace(0x81C60000) failed");
         return 0;
@@ -485,6 +485,7 @@ static uint32_t BixiCmdDbLookup(const char *name) {
 
 static void BixiEnableLdob12ViaRpmh(void) {
     uint32_t vrmAddr = BixiCmdDbLookup("ldob12");
+    (void)BixiCmdDbLookup("QUP1");
     if (!vrmAddr) {
         BixiLog("rpmh: ldob12 not found in cmd-db (assuming UEFI pre-enabled)");
         return;
@@ -566,7 +567,7 @@ static void BixiEnableLdob12ViaRpmh(void) {
 /* =========================================================================
  * Step B & C: GCC QUPv3_1 + SPI2 Clocks & TLMM GPIOs
  * ========================================================================= */
-static void BixiEnableGccSpi2Clocks(void) {
+static BOOLEAN BixiEnableGccSpi2Clocks(void) {
     PHYSICAL_ADDRESS pa18, pa23, pa52;
     pa18.QuadPart = (LONGLONG)BIXI_GCC_P18_BASE;
     pa23.QuadPart = (LONGLONG)BIXI_GCC_P23_BASE;
@@ -580,22 +581,14 @@ static void BixiEnableGccSpi2Clocks(void) {
         if (p18) MmUnmapIoSpace((PVOID)p18, BIXI_PAGE_SIZE);
         if (p23) MmUnmapIoSpace((PVOID)p23, BIXI_PAGE_SIZE);
         if (p52) MmUnmapIoSpace((PVOID)p52, BIXI_PAGE_SIZE);
-        return;
+        return FALSE;
     }
 
     uint32_t oldCfg = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CFG);
     uint32_t oldCmd = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD);
     uint32_t s2Div  = BixiMmioRead32(p18, GCC_OFF_S2_DIV);
 
-    /* Configure qspi_ref_clk_src to 19.2 MHz BI_TCXO (src=0, div=1 -> CFG=0) */
-    BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CFG, 0U);
-    BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 1U);
-    for (int i = 0; i < 1000; i++) {
-        if ((BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & 1U) == 0U) break;
-        KeStallExecutionProcessor(1);
-    }
-
-    /* APPS clock branch votes */
+    /* Vote on APPS clock branches first (preserves any UEFI/XBL DFS table if active) */
     uint32_t v1 = BixiMmioRead32(p52, GCC_OFF_VOTE1);
     v1 |= (1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 24);
     BixiMmioWrite32Barrier(p52, GCC_OFF_VOTE1, v1);
@@ -608,30 +601,41 @@ static void BixiEnableGccSpi2Clocks(void) {
     BixiMmioWrite32Barrier(p23, GCC_OFF_M_AHB_CBCR, BixiMmioRead32(p23, GCC_OFF_M_AHB_CBCR) & ~(1U << 1));
     BixiMmioWrite32Barrier(p23, GCC_OFF_S_AHB_CBCR, BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR) & ~(1U << 1));
 
+    /* If qspi_ref root is still off after voting, configure 19.2 MHz BI_TCXO directly */
+    KeStallExecutionProcessor(100);
+    if (BixiMmioRead32(p18, GCC_OFF_QSPI_REF_CBCR) & (1U << 31)) {
+        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CFG, 0U);
+        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 1U);
+        for (int i = 0; i < 1000; i++) {
+            if ((BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & 1U) == 0U) break;
+            KeStallExecutionProcessor(1);
+        }
+    }
+
+    uint32_t mCbcr = 0, sCbcr = 0, cCbcr = 0, c2Cbcr = 0, s2Cbcr = 0, qrCbcr = 0;
     for (int i = 0; i < 5000; i++) {
-        uint32_t offMask =
-            (BixiMmioRead32(p23, GCC_OFF_M_AHB_CBCR) & (1U << 31)) |
-            (BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR) & (1U << 31)) |
-            (BixiMmioRead32(p23, GCC_OFF_CORE_CBCR) & (1U << 31)) |
-            (BixiMmioRead32(p23, GCC_OFF_CORE_2X_CBCR) & (1U << 31)) |
-            (BixiMmioRead32(p18, GCC_OFF_S2_CBCR) & (1U << 31)) |
-            (BixiMmioRead32(p18, GCC_OFF_QSPI_REF_CBCR) & (1U << 31));
-        if (offMask == 0U) break;
+        mCbcr  = BixiMmioRead32(p23, GCC_OFF_M_AHB_CBCR);
+        sCbcr  = BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR);
+        cCbcr  = BixiMmioRead32(p23, GCC_OFF_CORE_CBCR);
+        c2Cbcr = BixiMmioRead32(p23, GCC_OFF_CORE_2X_CBCR);
+        s2Cbcr = BixiMmioRead32(p18, GCC_OFF_S2_CBCR);
+        qrCbcr = BixiMmioRead32(p18, GCC_OFF_QSPI_REF_CBCR);
+        if (((mCbcr | sCbcr | cCbcr | c2Cbcr | s2Cbcr | qrCbcr) & (1U << 31)) == 0U) break;
         KeStallExecutionProcessor(2);
     }
 
     BixiLog("gcc: old_rcg=(%08x/%08x) s2_div=%u cbcr[m=%08x s=%08x core=%08x 2x=%08x s2=%08x qref=%08x]",
-            oldCmd, oldCfg, s2Div & 0xFU,
-            BixiMmioRead32(p23, GCC_OFF_M_AHB_CBCR),
-            BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR),
-            BixiMmioRead32(p23, GCC_OFF_CORE_CBCR),
-            BixiMmioRead32(p23, GCC_OFF_CORE_2X_CBCR),
-            BixiMmioRead32(p18, GCC_OFF_S2_CBCR),
-            BixiMmioRead32(p18, GCC_OFF_QSPI_REF_CBCR));
+            oldCmd, oldCfg, s2Div & 0xFU, mCbcr, sCbcr, cCbcr, c2Cbcr, s2Cbcr, qrCbcr);
 
     MmUnmapIoSpace((PVOID)p18, BIXI_PAGE_SIZE);
     MmUnmapIoSpace((PVOID)p23, BIXI_PAGE_SIZE);
     MmUnmapIoSpace((PVOID)p52, BIXI_PAGE_SIZE);
+
+    BOOLEAN clksOk = (((mCbcr | sCbcr | cCbcr | s2Cbcr) & (1U << 31)) == 0U);
+    if (!clksOk) {
+        BixiLog("gcc: WARNING core/s2 clocks still gated - skipping SPI2 MMIO to prevent SError!");
+    }
+    return clksOk;
 }
 
 static void BixiConfigureTlmmAndReset(BIXI_TOUCH_CTX *ctx) {
@@ -1213,7 +1217,7 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6 (SM8750 / MIX Flip 2 Inner S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.2.6-r4 (SM8750 TLMM=0x0F100000 / S3910) Starting ===");
 
     ctx->MaxX = 1223U;
     ctx->MaxY = 2911U;
@@ -1241,20 +1245,27 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
         return;
     }
 
-    /* Hardware bring-up sequence */
+    /* Hardware bring-up sequence with safe clock gate */
     BixiEnableLdob12ViaRpmh();
-    BixiEnableGccSpi2Clocks();
+    BOOLEAN clksOk = BixiEnableGccSpi2Clocks();
     BixiConfigureTlmmAndReset(ctx);
+
+    /* Park visible mouse pointer at screen center to confirm HID stack is live */
+    BixiSleepMs(100);
+    BixiSubmitHidReport(ctx, 0x00U, 16384U, 16384U);
+
+    if (!clksOk) {
+        BixiLog("=== Hardware Init Paused: GCC clocks gated (S3910=PROBING, safe exit) ===");
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
+
     BixiGeniSpiInit(ctx);
 
     BOOLEAN synaOk = BixiSynaHandshake(ctx);
     ctx->HwReady = synaOk;
     BixiLog("=== Hardware Init Complete: S3910=%s (max=%ux%u) ===",
             synaOk ? "ONLINE" : "PROBING", ctx->MaxX, ctx->MaxY);
-
-    /* Park visible mouse pointer at screen center to confirm HID stack is live */
-    BixiSleepMs(200);
-    BixiSubmitHidReport(ctx, 0x00U, 16384U, 16384U);
 
     ULONG reportCount = 0;
     ULONG idlePolls = 0;

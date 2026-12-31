@@ -228,7 +228,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0x00A88000, 0x00004000)
-                Memory32Fixed (ReadWrite, 0x0F000000, 0x00202000)
+                Memory32Fixed (ReadWrite, 0x0F100000, 0x00102000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
                 {
                     387
