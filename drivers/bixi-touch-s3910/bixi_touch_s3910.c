@@ -147,9 +147,16 @@
 #define SYNA_MIN_READ_LEN           9U
 #define SYNA_MAX_BUF                8192U
 
+#define SYNA_CMD_CONTINUE_WRITE     0x01U
+#define SYNA_CMD_RESET              0x04U
 #define SYNA_CMD_RUN_APP_FW         0x14U
 #define SYNA_CMD_GET_APP_INFO       0x20U
+#define SYNA_CMD_SET_DYNAMIC_CFG    0x24U
 #define SYNA_CMD_GET_TOUCH_CFG      0x25U
+#define SYNA_CMD_SET_TOUCH_CFG      0x26U
+
+#define SYNA_DC_GESTURE             0x09U
+#define SYNA_DC_TOUCH_HOLD          0xD4U
 
 #define SYNA_STATUS_IDLE            0x00U
 #define SYNA_STATUS_OK              0x01U
@@ -165,13 +172,22 @@
 #define SYNA_FRAME_HDR_SIZE         64U
 #define SYNA_FRAME_COLS_OFF         48U
 #define SYNA_FRAME_ROWS_OFF         49U
-#define SYNA_FRAME_TOUCH_LEVEL      200
-#define SYNA_FRAME_NOISE_LEVEL      30
+#define SYNA_FRAME_TOUCH_LEVEL      250
+#define SYNA_FRAME_NOISE_LEVEL      35
 #define SYNA_FRAME_REACH            2
 
 #define SYNA_OBJ_FINGER             1U
 #define SYNA_OBJ_GLOVED_FINGER      2U
 #define SYNA_MAX_OBJECTS            10U
+
+/* Verified bixi S3910VA0A0-15.20 geometry: 1224*16-1 x 2912*16-1 */
+#define BIXI_S3910_DEFAULT_MAX_X    19583U
+#define BIXI_S3910_DEFAULT_MAX_Y    46591U
+
+/* ARM64 Generic Timer (19.2 MHz on SM8750 -> 1 tick = 52.08 ns, 19200 ticks = 1 ms) */
+#define BIXI_TIMER_TICKS_PER_MS     19200ULL
+#define BIXI_HID_DEADZONE           48U     /* ~1.8 px on 1224px width, stops SimpleFB cursor flicker */
+#define BIXI_HID_MIN_INTERVAL_MS    16ULL   /* Cap drag updates to <= 60 Hz for clean software cursor */
 
 #define BIXI_POOL_TAG               0x49584942UL /* 'BIXI' */
 
@@ -253,6 +269,8 @@ typedef struct _BIXI_TOUCH_CTX {
     ULONG  MaxX;
     ULONG  MaxY;
     ULONG  MaxObjects;
+    ULONG  WrChunkSize;
+    ULONG  MaxTouchCfgSize;
     ULONG  ReadLen;
     UCHAR  TouchCfg[256];
     ULONG  TouchCfgLen;
@@ -260,13 +278,16 @@ typedef struct _BIXI_TOUCH_CTX {
     UCHAR *TmpBuf;
     UCHAR *OutBuf;
 
-    /* Touch -> Absolute Mouse gesture state */
-    ULONG   PrevCount;
-    USHORT  LastHidX;
-    USHORT  LastHidY;
-    BOOLEAN LeftDown;
-    BOOLEAN RightDown;
-    ULONG   TouchLogCount;
+    /* Touch -> Absolute Mouse gesture state & anti-flicker throttle */
+    ULONG    PrevCount;
+    USHORT   LastHidX;
+    USHORT   LastHidY;
+    UCHAR    LastButtons;
+    BOOLEAN  HaveLastHid;
+    uint64_t LastHidTick;
+    BOOLEAN  LeftDown;
+    BOOLEAN  RightDown;
+    ULONG    TouchLogCount;
 
     /* Worker thread control */
     volatile LONG StopRequested;
@@ -381,8 +402,8 @@ static VOID CsqCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp) {
 static void BixiSubmitHidReport(BIXI_TOUCH_CTX *ctx, UCHAR buttons, USHORT x, USHORT y) {
     BIXI_HID_MOUSE_REPORT rep;
     rep.Buttons = buttons;
-    rep.X = x;
-    rep.Y = y;
+    rep.X = (x <= 32767U) ? x : 32767U;
+    rep.Y = (y <= 32767U) ? y : 32767U;
 
     PIRP irp = IoCsqRemoveNextIrp(&ctx->ReadCsq, NULL);
     if (irp != NULL) {
@@ -673,13 +694,26 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
     return clksOk;
 }
 
+static inline uint64_t BixiReadCntvct(void) {
+    uint64_t val;
+    __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(val) :: "memory");
+    return val;
+}
+
+static inline void BixiWaitTicks(uint64_t ticks) {
+    uint64_t start = BixiReadCntvct();
+    while ((BixiReadCntvct() - start) < ticks) {
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
 static void BixiConfigureTlmmGpioSpiAndReset(BIXI_TOUCH_CTX *ctx) {
     volatile uint8_t *t = ctx->TlmmBase;
 
-    /* 1. AVDD 3.3V (GPIO 112) = Output HIGH */
+    /* 1. AVDD 3.3V (GPIO 112) = Output HIGH, allow rail stabilization */
     BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_AVDD), 0x2U);
     BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_TS_AVDD), (1U << 9));
-    BixiSleepMs(10);
+    BixiSleepMs(80);
 
     /*
      * 2. Configure SPI2 pins (verified from sm8750.dtsi qup_spi2_data_clk/cs) as pure GPIO (func=0)
@@ -701,12 +735,12 @@ static void BixiConfigureTlmmGpioSpiAndReset(BIXI_TOUCH_CTX *ctx) {
     /* 3. IRQ pin (GPIO 162): Input with pull-up (active low) */
     BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_TS_IRQ), 0x3U);
 
-    /* 4. RST pin (GPIO 161, active low): LOW 15ms -> HIGH -> wait 100ms */
+    /* 4. RST pin (GPIO 161, active low): LOW 15ms -> HIGH -> wait 120ms for S3910 boot */
     BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_RST), 0x0U);
     BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_TS_RST), (1U << 9));
     BixiSleepMs(15);
     BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_RST), 0x2U);
-    BixiSleepMs(100);
+    BixiSleepMs(120);
 
     uint32_t irqLevel  = BixiMmioRead32(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_IRQ)) & 1U;
     uint32_t misoLevel = BixiMmioRead32(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MISO)) & 1U;
@@ -718,16 +752,10 @@ static BOOLEAN BixiIrqAsserted(BIXI_TOUCH_CTX *ctx) {
 }
 
 /* =========================================================================
- * Step D: Pure TLMM GPIO Bit-Bang SPI Mode 0 Engine (~2-3 MHz on Oryon V2)
- * Zero QUPv3 FIFO_IF_DISABLE / GPI / SMMU / GCC dependencies.
+ * Step D: Precision-Timed TLMM GPIO Bit-Bang SPI Mode 0 Engine (~960 kHz)
+ * Uses ARM64 19.2 MHz cntvct_el0 (1 tick = 52.08 ns) for symmetrical 50% duty
+ * cycle and generous MOSI setup/hold + MISO valid margins (zero bit-slip).
  * ========================================================================= */
-static inline void BixiSpiHalfCycleDelay(void) {
-    /* ~120-200ns pacing so SCLK stays safely around 2-4 MHz (S3910 max = 15 MHz) */
-    for (volatile int d = 0; d < 12; d++) {
-        __asm__ __volatile__("" ::: "memory");
-    }
-}
-
 static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, ULONG len) {
     if (len == 0 || len > SYNA_MAX_BUF) return FALSE;
     volatile uint32_t *misoReg = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MISO));
@@ -735,45 +763,49 @@ static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, 
     volatile uint32_t *sclkReg = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_SCLK));
     volatile uint32_t *csReg   = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_CS0));
 
-    /* Assert CS0 (active low) with SCLK low */
+    /* Assert CS0 (active low) with SCLK=LOW and wait ~3 us for S3910 SPI wakeup */
     *sclkReg = 0U;
+    *mosiReg = 2U;
+    __asm__ __volatile__("dsb sy" ::: "memory");
     *csReg   = 0U;
     __asm__ __volatile__("dsb sy" ::: "memory");
-    KeStallExecutionProcessor(2);
+    BixiWaitTicks(58ULL); /* ~3.0 us */
 
     for (ULONG i = 0; i < len; i++) {
         UCHAR outByte = tx ? tx[i] : (UCHAR)SYNA_SPI_FILL;
         UCHAR inByte  = 0;
 
         for (int bit = 7; bit >= 0; bit--) {
-            /* Drive MOSI while SCLK is LOW */
+            /* Drive MOSI while SCLK is LOW; wait ~312 ns setup time */
             *mosiReg = (outByte & (1U << bit)) ? 2U : 0U;
-            __asm__ __volatile__("dsb st" ::: "memory");
-            BixiSpiHalfCycleDelay();
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            BixiWaitTicks(6ULL);
 
-            /* Rising edge: S3910 samples MOSI; read stable MISO */
+            /* Rising edge: S3910 samples MOSI; wait ~520 ns high phase then sample MISO */
             *sclkReg = 2U;
             __asm__ __volatile__("dsb sy" ::: "memory");
-            BixiSpiHalfCycleDelay();
+            BixiWaitTicks(10ULL);
             if ((*misoReg) & 1U) {
                 inByte |= (UCHAR)(1U << bit);
             }
 
-            /* Falling edge: S3910 shifts next MISO bit */
+            /* Falling edge: S3910 shifts next MISO bit; hold ~208 ns before changing MOSI */
             *sclkReg = 0U;
-            __asm__ __volatile__("dsb st" ::: "memory");
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            BixiWaitTicks(4ULL);
         }
 
         if (rx) rx[i] = inByte;
     }
 
-    /* Deassert CS0 (high) */
+    /* Deassert CS0 (high) with generous inter-transaction quiet gap */
     *sclkReg = 0U;
+    *mosiReg = 2U;
     __asm__ __volatile__("dsb sy" ::: "memory");
-    KeStallExecutionProcessor(2);
+    BixiWaitTicks(58ULL);  /* ~3.0 us */
     *csReg = 2U;
     __asm__ __volatile__("dsb sy" ::: "memory");
-    KeStallExecutionProcessor(5);
+    BixiWaitTicks(192ULL); /* ~10.0 us */
     return TRUE;
 }
 
@@ -788,6 +820,41 @@ static ULONG ReadLe32(const UCHAR *p) {
     return (ULONG)p[0] | ((ULONG)p[1] << 8) | ((ULONG)p[2] << 16) | ((ULONG)p[3] << 24);
 }
 
+static void BixiFormatHex(const UCHAR *buf, ULONG len, ULONG maxBytes, char *out, size_t outCap) {
+    static const char hex[] = "0123456789abcdef";
+    ULONG n = (len < maxBytes) ? len : maxBytes;
+    size_t pos = 0;
+    for (ULONG i = 0; i < n && pos + 3 < outCap; i++) {
+        if (i > 0 && pos + 1 < outCap) out[pos++] = ' ';
+        out[pos++] = hex[(buf[i] >> 4) & 0xFU];
+        out[pos++] = hex[buf[i] & 0xFU];
+    }
+    out[pos] = '\0';
+}
+
+/* Standard TouchComm v1 minimal active-object touch layout (11 bytes) */
+static const UCHAR g_SynaTouchCfg[] = {
+    0x01U,       /* FOREACH_ACTIVE_OBJECT */
+    0x06U, 4U,   /* OBJECT_N_INDEX (4 bits) */
+    0x07U, 4U,   /* OBJECT_N_CLASSIFICATION (4 bits) */
+    0x08U, 16U,  /* OBJECT_N_X_POSITION (16 bits) */
+    0x09U, 16U,  /* OBJECT_N_Y_POSITION (16 bits) */
+    0x03U,       /* FOREACH_END */
+    0x00U        /* TOUCH_END */
+};
+
+/* Factory S3910 v2 prefix + active-object layout fallback (17 bytes) */
+static const UCHAR g_SynaGestureCfg[] = {
+    0x10U, 8U, 0xC6U, 48U, 0xC7U, 192U,
+    0x01U,
+    0x06U, 4U,
+    0x07U, 4U,
+    0x08U, 16U,
+    0x09U, 16U,
+    0x03U,
+    0x00U
+};
+
 /* Returns: 0 = message ready in ctx->InBuf, 1 = idle/busy, -1 = error */
 static int SynaReadMessage(BIXI_TOUCH_CTX *ctx, UCHAR *outCode, ULONG *outPayloadLen) {
     if (ctx->ReadLen < SYNA_MIN_READ_LEN) ctx->ReadLen = SYNA_MIN_READ_LEN;
@@ -795,11 +862,11 @@ static int SynaReadMessage(BIXI_TOUCH_CTX *ctx, UCHAR *outCode, ULONG *outPayloa
 
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!BixiGeniSpiXfer(ctx, NULL, ctx->InBuf, ctx->ReadLen)) {
-            KeStallExecutionProcessor(2000);
+            KeStallExecutionProcessor(5000);
             continue;
         }
         if (ctx->InBuf[0] != SYNA_MARKER) {
-            KeStallExecutionProcessor(2000);
+            KeStallExecutionProcessor(5000);
             continue;
         }
 
@@ -813,7 +880,7 @@ static int SynaReadMessage(BIXI_TOUCH_CTX *ctx, UCHAR *outCode, ULONG *outPayloa
         }
         if (code == SYNA_STATUS_INVALID) {
             if (attempt == 0) {
-                KeStallExecutionProcessor(2000);
+                KeStallExecutionProcessor(5000);
                 continue;
             }
             return -1;
@@ -848,23 +915,76 @@ static int SynaReadMessage(BIXI_TOUCH_CTX *ctx, UCHAR *outCode, ULONG *outPayloa
     return -1;
 }
 
+static BOOLEAN SynaWriteCommandChunked(BIXI_TOUCH_CTX *ctx, UCHAR cmd, const UCHAR *payload, ULONG plen) {
+    ULONG remaining = plen + 2U;
+    ULONG chunkSpace = (ctx->WrChunkSize > 2U) ? (ctx->WrChunkSize - 1U) : remaining;
+    if (chunkSpace > SYNA_MAX_BUF - 2U) chunkSpace = SYNA_MAX_BUF - 2U;
+
+    ULONG idx = 0;
+    while (remaining > 0U) {
+        ULONG xferLen = (remaining < chunkSpace) ? remaining : chunkSpace;
+        if (idx == 0U) {
+            ctx->OutBuf[0] = cmd;
+            ctx->OutBuf[1] = (UCHAR)(plen & 0xFFU);
+            ctx->OutBuf[2] = (UCHAR)((plen >> 8) & 0xFFU);
+            if (xferLen > 2U && payload) {
+                BixiMemCopy(&ctx->OutBuf[3], payload, xferLen - 2U);
+            }
+        } else {
+            ctx->OutBuf[0] = SYNA_CMD_CONTINUE_WRITE;
+            ULONG srcOff = idx * chunkSpace - 2U;
+            if (payload && srcOff < plen) {
+                ULONG cp = ((srcOff + xferLen) <= plen) ? xferLen : (plen - srcOff);
+                BixiMemCopy(&ctx->OutBuf[1], &payload[srcOff], cp);
+            }
+        }
+
+        if (!BixiGeniSpiXfer(ctx, ctx->OutBuf, NULL, xferLen + 1U)) {
+            return FALSE;
+        }
+        remaining -= xferLen;
+        idx++;
+        if (remaining > 0U) {
+            KeStallExecutionProcessor(600);
+        }
+    }
+    return TRUE;
+}
+
+static void SynaRecordIdentify(BIXI_TOUCH_CTX *ctx, ULONG plen, UCHAR *outMode) {
+    if (plen < 22U) return;
+    const UCHAR *p = &ctx->InBuf[SYNA_HEADER_SIZE];
+    char part[17];
+    BixiMemCopy(part, &p[2], 16);
+    part[16] = '\0';
+    UCHAR mode = p[1];
+    ULONG buildId = ReadLe32(&p[18]);
+    ULONG wrChunk = (plen >= 24U) ? (ULONG)ReadLe16(&p[22]) : 0U;
+    if (wrChunk >= 16U && wrChunk <= SYNA_MAX_BUF) {
+        ctx->WrChunkSize = wrChunk;
+    }
+    if (outMode) *outMode = mode;
+    BixiLog("syna: IDENTIFY ver=%u mode=0x%02x part='%s' build=%u wr_chunk=%u",
+            p[0], mode, part, buildId, wrChunk);
+}
+
 static BOOLEAN SynaSendCommand(BIXI_TOUCH_CTX *ctx, UCHAR cmd, const UCHAR *payload, ULONG plen,
                                UCHAR *respBuf, ULONG respCap, ULONG *respLen)
 {
     if (plen + 3U > SYNA_MAX_BUF) return FALSE;
-    ctx->OutBuf[0] = cmd;
-    ctx->OutBuf[1] = (UCHAR)(plen & 0xFFU);
-    ctx->OutBuf[2] = (UCHAR)((plen >> 8) & 0xFFU);
-    if (plen && payload) {
-        BixiMemCopy(&ctx->OutBuf[3], payload, plen);
-    }
-
-    if (!BixiGeniSpiXfer(ctx, ctx->OutBuf, NULL, plen + 3U)) {
+    if (!SynaWriteCommandChunked(ctx, cmd, payload, plen)) {
         return FALSE;
     }
-    KeStallExecutionProcessor(500);
+    KeStallExecutionProcessor(600);
 
-    for (int wait = 0; wait < 200; wait++) {
+    BOOLEAN expectsReset = (cmd == SYNA_CMD_RESET || cmd == SYNA_CMD_RUN_APP_FW);
+
+    for (int wait = 0; wait < 250; wait++) {
+        /* Prefer reading once ATTN/IRQ asserts low; also poll periodically if missed */
+        if (!BixiIrqAsserted(ctx) && (wait % 4) != 3) {
+            BixiSleepMs(2);
+            continue;
+        }
         UCHAR code = 0;
         ULONG rlen = 0;
         int rc = SynaReadMessage(ctx, &code, &rlen);
@@ -875,22 +995,34 @@ static BOOLEAN SynaSendCommand(BIXI_TOUCH_CTX *ctx, UCHAR cmd, const UCHAR *payl
                 if (respLen) *respLen = rlen;
                 return TRUE;
             }
-            if (code == SYNA_STATUS_ERROR || (code > 0 && code <= SYNA_STATUS_ERROR)) {
-                BixiLog("syna: cmd 0x%02x failed with status 0x%02x", cmd, code);
+            if (code == SYNA_REPORT_IDENTIFY && expectsReset) {
+                SynaRecordIdentify(ctx, rlen, NULL);
+                if (respLen) *respLen = 0;
+                return TRUE;
+            }
+            if (code > SYNA_STATUS_OK && code <= SYNA_STATUS_ERROR) {
+                UCHAR errByte = (rlen > 0U) ? ctx->InBuf[SYNA_HEADER_SIZE] : 0U;
+                BixiLog("syna: cmd 0x%02x failed status=0x%02x err=0x%02x rlen=%u", cmd, code, errByte, rlen);
                 return FALSE;
             }
-            /* Asynchronous report (e.g., IDENTIFY 0x10) arrived while waiting -> keep reading */
+            /* Asynchronous report (e.g., 0x10 or 0x11) arrived before response -> keep draining */
         } else {
-            BixiSleepMs(5);
+            BixiSleepMs(3);
         }
     }
     BixiLog("syna: cmd 0x%02x response timeout", cmd);
     return FALSE;
 }
 
-/* Parse Synaptics 0x11 touch report using firmware's layout descriptor */
+/*
+ * Parse Synaptics 0x11 touch report using firmware's layout descriptor.
+ * In TouchComm v1, opcodes 0x00..0x04 are control codes without a width operand;
+ * ALL data/vendor opcodes >= 0x05 carry a 1-byte bit-width operand. Treating every
+ * unknown >= 0x05 opcode as having a width prevents vendor fields (e.g. 0xC0..0xCF)
+ * from desynchronizing the parser and misinterpreting width bytes as X/Y opcodes!
+ */
 static BOOLEAN SynaCodeHasWidth(UCHAR c) {
-    return (c >= 0x05U && c <= 0x1BU) || (c >= 0x80U && c <= 0x82U) || c == 0xC6U || c == 0xC7U;
+    return c >= 0x05U;
 }
 
 static ULONG SynaGetBits(const UCHAR *report, ULONG plen, ULONG bitOff, ULONG bits) {
@@ -912,6 +1044,8 @@ static ULONG SynaGetBits(const UCHAR *report, ULONG plen, ULONG bitOff, ULONG bi
 }
 
 static ULONG SynaParseTouchReport(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *fingers, ULONG maxF) {
+    if (ctx->TouchCfgLen == 0U || plen == 0U) return 0;
+
     const UCHAR *cfg = ctx->TouchCfg;
     ULONG cfgLen = ctx->TouchCfgLen;
     const UCHAR *rep = &ctx->InBuf[SYNA_HEADER_SIZE];
@@ -933,14 +1067,26 @@ static ULONG SynaParseTouchReport(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *
             obj = 0;
             next = idx;
             loopOff = off;
+            /* If no bits remain in payload for any object, skip foreach body cleanly */
+            if (activeOnly && !haveCount && off >= repBits) {
+                while (idx < cfgLen) {
+                    UCHAR sc = cfg[idx++];
+                    if (sc == 0x00U) { idx--; break; }
+                    if (sc == 0x03U) break;
+                    if (SynaCodeHasWidth(sc) && idx < cfgLen) idx++;
+                }
+            }
             continue;
         }
         if (code == 0x03U) { /* FOREACH_END */
+            ULONG iterBits = off - loopOff;
             if (!activeOnly) {
-                if (++obj < maxObj) idx = next;
+                if (++obj < maxObj && off < repBits) idx = next;
             } else if (haveCount) {
-                if (++objects < activeObjs && objects < maxObj) idx = next;
-            } else if (off < repBits && off != loopOff) {
+                if (++objects < activeObjs && objects < maxObj && off < repBits) idx = next;
+            } else if (iterBits > 0U && (off + iterBits) <= repBits && objects + 1U < maxObj) {
+                /* Only continue loop if a full object's bits remain (prevents trailing 0-padding overwrite) */
+                objects++;
                 idx = next;
             }
             loopOff = off;
@@ -956,6 +1102,10 @@ static ULONG SynaParseTouchReport(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *
         if (code >= 0x80U) {
             off += bits;
             continue;
+        }
+        if (off + bits > repBits) {
+            off = repBits;
+            break;
         }
         ULONG val = SynaGetBits(rep, plen, off, bits);
         off += bits;
@@ -985,16 +1135,18 @@ static ULONG SynaParseTouchReport(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *
     ULONG cnt = 0;
     for (ULONG i = 0; i < maxObj && cnt < maxF; i++) {
         if (objs[i].status == SYNA_OBJ_FINGER || objs[i].status == SYNA_OBJ_GLOVED_FINGER) {
-            fingers[cnt].Active = TRUE;
-            fingers[cnt].X = objs[i].x;
-            fingers[cnt].Y = objs[i].y;
-            cnt++;
+            if (objs[i].x <= ctx->MaxX && objs[i].y <= ctx->MaxY) {
+                fingers[cnt].Active = TRUE;
+                fingers[cnt].X = objs[i].x;
+                fingers[cnt].Y = objs[i].y;
+                cnt++;
+            }
         }
     }
     return cnt;
 }
 
-/* Parse Synaptics 0xC0 raw mutual-capacitance frame via peak + weighted centroid */
+/* Parse Synaptics 0xC0 raw mutual-capacitance frame via peak + neighbor check + weighted centroid */
 static LONG SynaFrameNode(const UCHAR *nodes, int rows, int cols, int r, int c) {
     if (r < 0 || r >= rows || c < 0 || c >= cols) return 0;
     int off = 2 * (r * cols + c);
@@ -1026,16 +1178,20 @@ static ULONG SynaParseRawFrame(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *fin
             if (val < SYNA_FRAME_TOUCH_LEVEL) continue;
 
             BOOLEAN peak = TRUE;
+            int activeNeighbors = 0;
             for (int dr = -1; peak && dr <= 1; dr++) {
                 for (int dc = -1; dc <= 1; dc++) {
+                    if (dr == 0 && dc == 0) continue;
                     LONG nb = SynaFrameNode(nodes, rows, cols, r + dr, c + dc);
                     if (nb > val || (nb == val && (dr < 0 || (dr == 0 && dc < 0)))) {
                         peak = FALSE;
                         break;
                     }
+                    if (nb > SYNA_FRAME_NOISE_LEVEL * 2) activeNeighbors++;
                 }
             }
-            if (!peak) continue;
+            /* Reject single-node SPI spike; a real finger lights >= 2 adjacent capacitance nodes */
+            if (!peak || activeNeighbors < 2) continue;
 
             LONG sum = 0, sumR = 0, sumC = 0;
             for (int dr = -SYNA_FRAME_REACH; dr <= SYNA_FRAME_REACH; dr++) {
@@ -1065,45 +1221,75 @@ static USHORT MapToHid32k(ULONG v, ULONG maxV) {
     return (USHORT)((v * 32767ULL) / maxV);
 }
 
-static void BixiEmitTouchAsMouse(BIXI_TOUCH_CTX *ctx, const SYNA_FINGER *fingers, ULONG cnt, UCHAR srcCode) {
-    if (cnt > 0) {
+static ULONG AbsDiffU16(USHORT a, USHORT b) {
+    return (a >= b) ? (ULONG)(a - b) : (ULONG)(b - a);
+}
+
+static void BixiEmitTouchAsMouse(BIXI_TOUCH_CTX *ctx, const SYNA_FINGER *fingers, ULONG cnt,
+                                 UCHAR srcCode, ULONG plen)
+{
+    uint64_t nowTick = BixiReadCntvct();
+
+    if (cnt > 0U) {
         USHORT hx = MapToHid32k(fingers[0].X, ctx->MaxX);
         USHORT hy = MapToHid32k(fingers[0].Y, ctx->MaxY);
+        UCHAR  wantBtn = (cnt >= 2U) ? 0x02U : 0x01U;
 
-        if (ctx->TouchLogCount < 8U) {
+        if (ctx->TouchLogCount < 12U) {
+            char hexBuf[64];
+            BixiFormatHex(&ctx->InBuf[SYNA_HEADER_SIZE], plen, 12U, hexBuf, sizeof(hexBuf));
             ctx->TouchLogCount++;
-            BixiLog("touch[%u]: src=0x%02x cnt=%u raw=(%u,%u) hid=(%u,%u)",
-                    ctx->TouchLogCount, srcCode, cnt, fingers[0].X, fingers[0].Y, hx, hy);
+            BixiLog("touch[%u]: src=0x%02x plen=%u cnt=%u raw=(%u,%u) hid=(%u,%u) hex=[%s]",
+                    ctx->TouchLogCount, srcCode, plen, cnt,
+                    fingers[0].X, fingers[0].Y, hx, hy, hexBuf);
         }
 
-        if (cnt >= 2U) {
-            /* Two fingers -> move cursor + right-click */
-            if (!ctx->RightDown) {
+        BOOLEAN btnChanged = (!ctx->HaveLastHid || wantBtn != ctx->LastButtons);
+        if (btnChanged) {
+            /* Touch-down or button transition: move cursor cleanly into place first, then click */
+            if (ctx->PrevCount == 0U || (wantBtn == 0x02U && !ctx->RightDown)) {
                 BixiSubmitHidReport(ctx, 0x00U, hx, hy);
-                KeStallExecutionProcessor(1500);
+                BixiSleepMs(4);
             }
-            BixiSubmitHidReport(ctx, 0x02U, hx, hy);
-            ctx->LeftDown = FALSE;
-            ctx->RightDown = TRUE;
+            BixiSubmitHidReport(ctx, wantBtn, hx, hy);
+            ctx->LastHidX = hx;
+            ctx->LastHidY = hy;
+            ctx->LastButtons = wantBtn;
+            ctx->HaveLastHid = TRUE;
+            ctx->LastHidTick = nowTick;
+            ctx->LeftDown = (wantBtn == 0x01U);
+            ctx->RightDown = (wantBtn == 0x02U);
         } else {
-            /* Single finger -> move cursor first on down, then press left button */
-            if (ctx->PrevCount == 0U) {
-                BixiSubmitHidReport(ctx, 0x00U, hx, hy);
-                KeStallExecutionProcessor(1500);
+            /* Dragging with button held: apply deadzone + 60 Hz cap to eliminate SimpleFB flicker */
+            ULONG dx = AbsDiffU16(hx, ctx->LastHidX);
+            ULONG dy = AbsDiffU16(hy, ctx->LastHidY);
+            uint64_t elapsedMs = (nowTick - ctx->LastHidTick) / BIXI_TIMER_TICKS_PER_MS;
+            if ((dx >= BIXI_HID_DEADZONE || dy >= BIXI_HID_DEADZONE) &&
+                elapsedMs >= BIXI_HID_MIN_INTERVAL_MS)
+            {
+                BixiSubmitHidReport(ctx, wantBtn, hx, hy);
+                ctx->LastHidX = hx;
+                ctx->LastHidY = hy;
+                ctx->LastHidTick = nowTick;
             }
-            BixiSubmitHidReport(ctx, 0x01U, hx, hy);
-            ctx->LeftDown = TRUE;
-            ctx->RightDown = FALSE;
         }
-        ctx->LastHidX = hx;
-        ctx->LastHidY = hy;
     } else if (ctx->PrevCount > 0U || ctx->LeftDown || ctx->RightDown) {
-        /* All fingers lifted -> release buttons at last position */
+        /* All fingers lifted -> release buttons at last stable position */
         BixiSubmitHidReport(ctx, 0x00U, ctx->LastHidX, ctx->LastHidY);
         ctx->LeftDown = FALSE;
         ctx->RightDown = FALSE;
+        ctx->LastButtons = 0x00U;
+        ctx->LastHidTick = nowTick;
     }
     ctx->PrevCount = cnt;
+}
+
+static BOOLEAN SynaSetDynamicConfig(BIXI_TOUCH_CTX *ctx, UCHAR id, USHORT val) {
+    UCHAR payload[3];
+    payload[0] = id;
+    payload[1] = (UCHAR)(val & 0xFFU);
+    payload[2] = (UCHAR)((val >> 8) & 0xFFU);
+    return SynaSendCommand(ctx, SYNA_CMD_SET_DYNAMIC_CFG, payload, sizeof(payload), NULL, 0, NULL);
 }
 
 static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
@@ -1115,15 +1301,8 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
     /* 1. Drain initial IDENTIFY report emitted after hardware reset */
     for (int i = 0; i < 40; i++) {
         int rc = SynaReadMessage(ctx, &code, &plen);
-        if (rc == 0 && code == SYNA_REPORT_IDENTIFY && plen >= 24U) {
-            const UCHAR *p = &ctx->InBuf[SYNA_HEADER_SIZE];
-            char part[17];
-            BixiMemCopy(part, &p[2], 16);
-            part[16] = '\0';
-            mode = p[1];
-            ULONG buildId = ReadLe32(&p[18]);
-            BixiLog("syna: IDENTIFY ver=%u mode=0x%02x part='%s' build=%u",
-                    p[0], mode, part, buildId);
+        if (rc == 0 && code == SYNA_REPORT_IDENTIFY && plen >= 22U) {
+            SynaRecordIdentify(ctx, plen, &mode);
             gotId = TRUE;
             break;
         }
@@ -1136,48 +1315,96 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
                 ctx->InBuf[4], ctx->InBuf[5], ctx->InBuf[6], ctx->InBuf[7]);
     }
 
-    /* 2. If in bootloader mode, ask firmware to enter Application mode */
+    /* 2. If not in Application mode, request RUN_APPLICATION_FIRMWARE (0x14) */
     if (!gotId || mode != 0x01U) {
         BixiLog("syna: sending RUN_APPLICATION_FIRMWARE (0x14)...");
         (void)SynaSendCommand(ctx, SYNA_CMD_RUN_APP_FW, NULL, 0, NULL, 0, NULL);
-        BixiSleepMs(50);
+        BixiSleepMs(80);
     }
 
-    /* 3. Query APPLICATION_INFO (0x20) for max_x / max_y / max_objects */
+    /* 3. Query APPLICATION_INFO (0x20) until app_status == OK (0) */
     UCHAR appInfo[64];
     ULONG appLen = 0;
-    BixiMemZero(appInfo, sizeof(appInfo));
-    if (SynaSendCommand(ctx, SYNA_CMD_GET_APP_INFO, NULL, 0, appInfo, sizeof(appInfo), &appLen) && appLen >= 38U) {
-        USHORT appVer = ReadLe16(&appInfo[0]);
-        USHORT appSt  = ReadLe16(&appInfo[2]);
-        USHORT maxX   = ReadLe16(&appInfo[32]);
-        USHORT maxY   = ReadLe16(&appInfo[34]);
-        USHORT maxObj = ReadLe16(&appInfo[36]);
-        USHORT imgR   = (appLen >= 42U) ? ReadLe16(&appInfo[40]) : 0;
-        USHORT imgC   = (appLen >= 44U) ? ReadLe16(&appInfo[42]) : 0;
-        BixiLog("syna: APP_INFO ver=%u st=%u max_x=%u max_y=%u max_obj=%u grid=%ux%u",
-                appVer, appSt, maxX, maxY, maxObj, imgR, imgC);
-        if (maxX > 100 && maxY > 100) {
-            ctx->MaxX = maxX;
-            ctx->MaxY = maxY;
+    BOOLEAN gotApp = FALSE;
+    for (int tries = 0; tries < 10; tries++) {
+        BixiMemZero(appInfo, sizeof(appInfo));
+        appLen = 0;
+        if (SynaSendCommand(ctx, SYNA_CMD_GET_APP_INFO, NULL, 0, appInfo, sizeof(appInfo), &appLen) && appLen >= 38U) {
+            USHORT appVer = ReadLe16(&appInfo[0]);
+            USHORT appSt  = ReadLe16(&appInfo[2]);
+            USHORT cfgMax = ReadLe16(&appInfo[12]);
+            USHORT payMax = ReadLe16(&appInfo[14]);
+            USHORT maxX   = ReadLe16(&appInfo[32]);
+            USHORT maxY   = ReadLe16(&appInfo[34]);
+            USHORT maxObj = ReadLe16(&appInfo[36]);
+            USHORT imgR   = (appLen >= 42U) ? ReadLe16(&appInfo[40]) : 0;
+            USHORT imgC   = (appLen >= 44U) ? ReadLe16(&appInfo[42]) : 0;
+
+            if (appSt == 1U || appSt == 2U) { /* BOOTING or UPDATING */
+                BixiSleepMs(100);
+                continue;
+            }
+            BixiLog("syna: APP_INFO ver=%u st=%u max=%ux%u obj=%u cfgMax=%u payMax=%u grid=%ux%u",
+                    appVer, appSt, maxX, maxY, maxObj, cfgMax, payMax, imgR, imgC);
+            if (maxX > 100 && maxY > 100) {
+                ctx->MaxX = maxX;
+                ctx->MaxY = maxY;
+            }
+            if (maxObj > 0 && maxObj <= SYNA_MAX_OBJECTS) {
+                ctx->MaxObjects = maxObj;
+            }
+            if (cfgMax >= 128U && cfgMax <= sizeof(ctx->TouchCfg)) {
+                ctx->MaxTouchCfgSize = cfgMax;
+            }
+            gotApp = TRUE;
+            break;
         }
-        if (maxObj > 0 && maxObj <= SYNA_MAX_OBJECTS) {
-            ctx->MaxObjects = maxObj;
-        }
-    } else {
-        BixiLog("syna: GET_APP_INFO unavailable, using fallback %ux%u", ctx->MaxX, ctx->MaxY);
+        BixiSleepMs(50);
+    }
+    if (!gotApp) {
+        BixiLog("syna: GET_APP_INFO unavailable, using verified bixi geometry %ux%u", ctx->MaxX, ctx->MaxY);
     }
 
-    /* 4. Query TOUCH_REPORT_CONFIG (0x25) for 0x11 report parsing */
+    /*
+     * 4. Explicitly install clean TouchComm touch report layout via SET_TOUCH_REPORT_CONFIG (0x26)
+     *    padded to max_touch_report_config_size (mainline requires >= 128 bytes).
+     *    Fall back to Xiaomi's gesture-prefixed layout if minimal layout is rejected.
+     */
+    ULONG setLen = (ctx->MaxTouchCfgSize >= 128U && ctx->MaxTouchCfgSize <= sizeof(ctx->TouchCfg))
+                 ? ctx->MaxTouchCfgSize : 128U;
+    UCHAR cfgBuf[256];
+    BixiMemZero(cfgBuf, sizeof(cfgBuf));
+    BixiMemCopy(cfgBuf, g_SynaTouchCfg, sizeof(g_SynaTouchCfg));
+    BOOLEAN setOk = SynaSendCommand(ctx, SYNA_CMD_SET_TOUCH_CFG, cfgBuf, setLen, NULL, 0, NULL);
+    if (!setOk) {
+        BixiMemZero(cfgBuf, sizeof(cfgBuf));
+        BixiMemCopy(cfgBuf, g_SynaGestureCfg, sizeof(g_SynaGestureCfg));
+        setOk = SynaSendCommand(ctx, SYNA_CMD_SET_TOUCH_CFG, cfgBuf, setLen, NULL, 0, NULL);
+        BixiLog("syna: SET_TOUCH_CFG(gesture_fallback, len=%u) -> %s", setLen, setOk ? "OK" : "FAIL");
+    } else {
+        BixiLog("syna: SET_TOUCH_CFG(minimal, len=%u) -> OK", setLen);
+    }
+
+    /* 5. Read back active layout via GET_TOUCH_REPORT_CONFIG (0x25) and log hex */
     ULONG cfgLen = 0;
     if (SynaSendCommand(ctx, SYNA_CMD_GET_TOUCH_CFG, NULL, 0, ctx->TouchCfg, sizeof(ctx->TouchCfg), &cfgLen)) {
         ctx->TouchCfgLen = (cfgLen <= sizeof(ctx->TouchCfg)) ? cfgLen : sizeof(ctx->TouchCfg);
-        BixiLog("syna: GET_TOUCH_REPORT_CONFIG ok (%u bytes)", ctx->TouchCfgLen);
+        char hexBuf[128];
+        BixiFormatHex(ctx->TouchCfg, ctx->TouchCfgLen, 32U, hexBuf, sizeof(hexBuf));
+        BixiLog("syna: GET_TOUCH_CFG (%uB): [%s]", ctx->TouchCfgLen, hexBuf);
     } else {
-        BixiLog("syna: GET_TOUCH_REPORT_CONFIG unavailable (will still handle 0xC0 raw frames)");
+        /* Fallback to the minimal layout we requested if readback fails */
+        BixiMemCopy(ctx->TouchCfg, g_SynaTouchCfg, sizeof(g_SynaTouchCfg));
+        ctx->TouchCfgLen = sizeof(g_SynaTouchCfg);
+        BixiLog("syna: GET_TOUCH_CFG failed, using built-in minimal layout");
     }
 
-    return gotId || (appLen >= 38U);
+    /* 6. Force screen-on normal touch mode (disable AOD/gesture mode) */
+    BOOLEAN dcGest = SynaSetDynamicConfig(ctx, SYNA_DC_GESTURE, 0U);
+    BOOLEAN dcHold = SynaSetDynamicConfig(ctx, SYNA_DC_TOUCH_HOLD, 2U);
+    BixiLog("syna: active-mode dc(gesture=0:%s hold=2:%s)", dcGest ? "OK" : "SKIP", dcHold ? "OK" : "SKIP");
+
+    return gotId || gotApp;
 }
 
 /* =========================================================================
@@ -1185,11 +1412,13 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6-r7 (SM8750 Pure-GPIO-SPI / S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.2.6-r8 (SM8750 Timed-GPIO-SPI / S3910) Starting ===");
 
-    ctx->MaxX = 1223U;
-    ctx->MaxY = 2911U;
+    ctx->MaxX = BIXI_S3910_DEFAULT_MAX_X;
+    ctx->MaxY = BIXI_S3910_DEFAULT_MAX_Y;
     ctx->MaxObjects = 10U;
+    ctx->WrChunkSize = 1024U;
+    ctx->MaxTouchCfgSize = 128U;
     ctx->ReadLen = SYNA_MIN_READ_LEN;
 
     ctx->InBuf  = (UCHAR *)ExAllocatePoolWithTag(NonPagedPool, SYNA_MAX_BUF, BIXI_POOL_TAG);
@@ -1210,18 +1439,23 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
         return;
     }
 
-    /* Power + Pure TLMM GPIO Bit-Bang SPI Mode 0 (0 QUPv3/GPI/SMMU dependency) */
+    /* Power + Precision-Timed TLMM GPIO Bit-Bang SPI Mode 0 (~960 kHz) */
     BixiEnableLdob12ViaRpmh();
     BixiConfigureTlmmGpioSpiAndReset(ctx);
 
     /* Park visible mouse pointer at screen center to confirm HID stack is live */
     BixiSleepMs(50);
     BixiSubmitHidReport(ctx, 0x00U, 16384U, 16384U);
+    ctx->LastHidX = 16384U;
+    ctx->LastHidY = 16384U;
+    ctx->LastButtons = 0x00U;
+    ctx->HaveLastHid = TRUE;
+    ctx->LastHidTick = BixiReadCntvct();
 
     BOOLEAN synaOk = BixiSynaHandshake(ctx);
     ctx->HwReady = synaOk;
-    BixiLog("=== Hardware Init Complete: S3910=%s (max=%ux%u) ===",
-            synaOk ? "ONLINE" : "PROBING", ctx->MaxX, ctx->MaxY);
+    BixiLog("=== Hardware Init Complete: S3910=%s (max=%ux%u, cfg=%uB) ===",
+            synaOk ? "ONLINE" : "PROBING", ctx->MaxX, ctx->MaxY, ctx->TouchCfgLen);
 
     ULONG reportCount = 0;
     ULONG idlePolls = 0;
@@ -1229,26 +1463,30 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
 
     while (!ctx->StopRequested) {
         BOOLEAN irqLow = BixiIrqAsserted(ctx);
-        /* Read whenever IRQ is low, or periodically retry if handshake hasn't seen reports yet */
+        /* Read whenever IRQ is low, or periodically retry if handshake hasn't succeeded yet */
         if (irqLow || (!ctx->HwReady && (idlePolls % 100U) == 0U)) {
             UCHAR code = 0;
             ULONG plen = 0;
             int rc = SynaReadMessage(ctx, &code, &plen);
             if (rc == 0) {
                 reportCount++;
-                if (reportCount <= 3U) {
-                    BixiLog("syna: rx packet #%u code=0x%02x plen=%u", reportCount, code, plen);
+                if (reportCount <= 4U) {
+                    char hexBuf[64];
+                    BixiFormatHex(&ctx->InBuf[SYNA_HEADER_SIZE], plen, 12U, hexBuf, sizeof(hexBuf));
+                    BixiLog("syna: rx #%u code=0x%02x plen=%u hex=[%s]", reportCount, code, plen, hexBuf);
                 }
                 if (code == SYNA_REPORT_TOUCH) {
                     ctx->HwReady = TRUE;
                     ULONG cnt = SynaParseTouchReport(ctx, plen, fingers, SYNA_MAX_OBJECTS);
-                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code);
+                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code, plen);
                 } else if (code == SYNA_REPORT_FRAME) {
                     ctx->HwReady = TRUE;
                     ULONG cnt = SynaParseRawFrame(ctx, plen, fingers, SYNA_MAX_OBJECTS);
-                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code);
-                } else if (code == SYNA_REPORT_IDENTIFY && !ctx->HwReady) {
-                    BixiLog("syna: late IDENTIFY received, re-running handshake");
+                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code, plen);
+                } else if (code == SYNA_REPORT_IDENTIFY) {
+                    /* Controller reset unexpectedly -> release contact and reinstall touch config */
+                    BixiEmitTouchAsMouse(ctx, fingers, 0U, code, 0U);
+                    BixiLog("syna: unexpected IDENTIFY received, re-running handshake");
                     ctx->HwReady = BixiSynaHandshake(ctx);
                 }
                 /* If IRQ is still low, drain next queued packet immediately */

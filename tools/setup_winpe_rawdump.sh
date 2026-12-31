@@ -53,13 +53,13 @@ SHA_GPT_BIN="817753ce30515fa8dce63c211e798d6d8334eafac0a2bbfc68835cb4ffacb090"
 SHA_MKFS_BIN="31d666cddcbcdb2a719e5cea0d20c772313e25f600c996a4731d8efab6ddff3a"
 SHA_MTOOLS_BIN="aa502e0754eedb9743dc2ba58f0eee4c7e30604091686e532dd8bd759031bdd4"
 
-# Stage 2C open-source touch driver + hive patcher assets
+# Stage 2C open-source touch driver + hive patcher assets (r8)
 SHA_HIVE_BIN="a90af851f4b98e6a9b321681ef465f8433f210fef2b4f461be3f634007993e5b"
-SHA_TOUCH_SYS="3c1739130699f896ac18b9cb7d92f17775449f1127fafeacb338b1e909f5b379"
+SHA_TOUCH_SYS="f076e34c2bb75e762c239d76b887d8728336dd44234c20bbcb057ead5eadc930"
 SHA_TOUCH_INF="4411783f94a5938515e90e619f537c1acbf33003252287f566098e2b102385d0"
-SHA_TOUCH_CAT="04689b1cdd80e9a3e5b5d621f39db573760d550bb396dde54f330218efb74381"
+SHA_TOUCH_CAT="144f25e1bee88ad4bbaa6d6446107040cbe7f6a21eca5a8c1a4d29fcbb5ce150"
 SHA_CERT_BLOB="125a2b99009b5decefd440449c85ab11f5717bf7a17e425473fe38c9e4c52b60"
-SHA_STARTNET="4b4a1c8cc8344e47436a25060e24ba7ea3534a23ad04aea6ad3eaaa69e07eccf"
+SHA_STARTNET="f55949178046e96dfa0dddbf35bd187cdc156217e8313982238bd6950df60fa7"
 CERT_THUMB="64C54C4D732627535B0985BBD264F7749BBACA82"
 
 SHA_BOOTMGFW="fae47d78487e781aa06466775cb461adeb7ff7f887fe2c15295bb2eb4f4954e1"
@@ -141,11 +141,11 @@ fetch_cached "${GH_BASE_PREV}/mkfs.fat-4.2-arm64-static"        "${MKFS_BIN}"   
 fetch_cached "${GH_BASE_PREV}/mtools-4.0.44-noiconv-arm64-static" "${MTOOLS_BIN}"       "${SHA_MTOOLS_BIN}"
 
 fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"           "${HIVE_BIN}"                             "${SHA_HIVE_BIN}"
-fetch_cached "${GH_BASE}/BixiTouchS3910_r7.sys"                 "${CACHE}/touch_v026/BixiTouchS3910_r7.sys" "${SHA_TOUCH_SYS}"
+fetch_cached "${GH_BASE}/BixiTouchS3910_r8.sys"                 "${CACHE}/touch_v026/BixiTouchS3910_r8.sys" "${SHA_TOUCH_SYS}"
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                    "${CACHE}/touch_v026/BixiTouchS3910.inf"  "${SHA_TOUCH_INF}"
-fetch_cached "${GH_BASE}/BixiTouchS3910_r7.cat"                 "${CACHE}/touch_v026/BixiTouchS3910_r7.cat" "${SHA_TOUCH_CAT}"
+fetch_cached "${GH_BASE}/BixiTouchS3910_r8.cat"                 "${CACHE}/touch_v026/BixiTouchS3910_r8.cat" "${SHA_TOUCH_CAT}"
 fetch_cached "${GH_BASE}/bixi_testsign.regblob"                 "${CACHE}/touch_v026/bixi_testsign.regblob" "${SHA_CERT_BLOB}"
-fetch_cached "${GH_BASE}/startnet_r7.cmd"                       "${CACHE}/touch_v026/startnet_r7.cmd"     "${SHA_STARTNET}"
+fetch_cached "${GH_BASE}/startnet_r8.cmd"                       "${CACHE}/touch_v026/startnet_r8.cmd"     "${SHA_STARTNET}"
 
 chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}" "${HIVE_BIN}"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mmd"
@@ -195,9 +195,9 @@ mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
 "${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
 "${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${CERT_THUMB}" "${CACHE}/touch_v026/bixi_testsign.regblob"
 
-cp -f "${CACHE}/touch_v026/BixiTouchS3910_r7.sys" "${STAGE}/touch/BixiTouchS3910.sys"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910_r8.sys" "${STAGE}/touch/BixiTouchS3910.sys"
 cp -f "${CACHE}/touch_v026/BixiTouchS3910.inf" "${STAGE}/touch/"
-cp -f "${CACHE}/touch_v026/BixiTouchS3910_r7.cat" "${STAGE}/touch/BixiTouchS3910.cat"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910_r8.cat" "${STAGE}/touch/BixiTouchS3910.cat"
 
 "${WIM_BIN}" dir "${WIM_WORK}" 1 | awk '
 {
@@ -222,7 +222,7 @@ cat >> "${STAGE}/wim_cmds.txt" <<EOF
 delete --force "/Windows/System32/config/SOFTWARE"
 add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
 delete --force "/Windows/System32/startnet.cmd"
-add "${CACHE}/touch_v026/startnet_r7.cmd" "/Windows/System32/startnet.cmd"
+add "${CACHE}/touch_v026/startnet_r8.cmd" "/Windows/System32/startnet.cmd"
 add "${STAGE}/touch" "/bixi/touch"
 EOF
 
@@ -286,6 +286,6 @@ sync
 
 rm -rf "${STAGE}"
 echo "=================================================================="
-echo " ALL DONE! Stage 2C (WinPE + S3910 Touch + TaskMgr) is READY!"
-echo " Next: svc power reboot pabl  ->  Reboot > UEFI ESP"
+echo " ALL DONE! Stage 2C r8 (WinPE + S3910 Touch + TaskMgr) is READY!"
+echo " Next: setprop sys.powerctl reboot,pabl  ->  Reboot > UEFI ESP"
 echo "=================================================================="
