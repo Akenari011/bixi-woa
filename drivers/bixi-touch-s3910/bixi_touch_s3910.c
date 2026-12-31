@@ -52,6 +52,9 @@
 #define GCC_OFF_QSPI_REF_CBCR       0x8BCU  /* 0x188BC */
 #define GCC_OFF_QSPI_RCG_CMD        0x8C0U  /* 0x188C0 */
 #define GCC_OFF_QSPI_RCG_CFG        0x8C4U  /* 0x188C4 */
+#define GCC_OFF_QSPI_DFSR_CMD       0x8D4U  /* 0x188C0 + 0x14 */
+#define GCC_OFF_QSPI_PERF0          0x8DCU  /* 0x188C0 + 0x1C */
+#define GCC_OFF_QSPI_PERF1          0x8E0U  /* 0x188C0 + 0x20 */
 
 #define GCC_OFF_M_AHB_CBCR          0x140U  /* 0x23140 */
 #define GCC_OFF_S_AHB_CBCR          0x144U  /* 0x23144 */
@@ -83,8 +86,12 @@
 #define SE_GENI_CGC_CTRL            0x028U
 #define SE_GENI_STATUS              0x040U
 #define GENI_SER_M_CLK_CFG          0x048U
+#define GENI_CLK_CTRL_RO            0x060U
+#define GENI_IF_DISABLE_RO          0x064U
 #define GENI_FW_REVISION_RO         0x068U
 #define SE_GENI_CLK_SEL             0x07CU
+#define SE_GENI_IOS                 0x908U
+#define SE_FIFO_IF_DISABLE          0x2008U
 
 #define SE_SPI_CPHA                 0x224U
 #define SE_SPI_LOOPBACK             0x22CU
@@ -483,29 +490,9 @@ static uint32_t BixiCmdDbLookup(const char *name) {
     return foundAddr;
 }
 
-static void BixiEnableLdob12ViaRpmh(void) {
-    uint32_t vrmAddr = BixiCmdDbLookup("ldob12");
-    (void)BixiCmdDbLookup("QUP1");
-    if (!vrmAddr) {
-        BixiLog("rpmh: ldob12 not found in cmd-db (assuming UEFI pre-enabled)");
-        return;
-    }
-
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)BIXI_RSC_DRV2_BASE;
-    volatile uint8_t *rsc = (volatile uint8_t *)MmMapIoSpace(pa, BIXI_RSC_DRV2_SIZE, MmNonCached);
-    if (!rsc) {
-        BixiLog("rpmh: MmMapIoSpace(0x16520000) failed");
-        return;
-    }
-
-    uint32_t rscId = BixiMmioRead32(rsc, 0x0);
-    uint32_t major = (rscId >> 16) & 0xFFU;
-    uint32_t minor = (rscId >> 8) & 0xFFU;
-    volatile uint8_t *tcsBase = rsc + BIXI_RSC_TCS_OFFSET;
-    BixiLog("rpmh: APPS RSC DRV2 id=0x%08x (v%u.%u)", rscId, major, minor);
-
-    /* Find an idle ACTIVE TCS among slots 0..2 */
+static BOOLEAN BixiRpmhSendActive(volatile uint8_t *tcsBase, const uint32_t *addrs,
+                                  const uint32_t *datas, uint32_t count, int *usedTcs)
+{
     int chosen = -1;
     for (int t = 0; t < 3; t++) {
         uint32_t st = BixiMmioRead32(tcsBase, (uint32_t)t * BIXI_RSC_V3_TCS_STRIDE + BIXI_RSC_STATUS);
@@ -514,30 +501,25 @@ static void BixiEnableLdob12ViaRpmh(void) {
             break;
         }
     }
-    if (chosen < 0) {
-        BixiLog("rpmh: no idle active TCS (0..2 busy); skipping");
-        MmUnmapIoSpace((PVOID)rsc, BIXI_RSC_DRV2_SIZE);
-        return;
-    }
+    if (chosen < 0) return FALSE;
+    if (usedTcs) *usedTcs = chosen;
 
     uint32_t tOff = (uint32_t)chosen * BIXI_RSC_V3_TCS_STRIDE;
-    const uint32_t addrs[3] = { vrmAddr + 0x0U, vrmAddr + 0x4U, vrmAddr + 0x8U };
-    const uint32_t datas[3] = { 1800U, 1U, 7U }; /* 1800 mV, Enable=1, PMIC5 HPM=7 */
+    uint32_t mask = (1U << count) - 1U;
 
     BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CONTROL, 0U);
     BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CMD_ENABLE, 0U);
     BixiMmioWrite32Barrier(tcsBase, BIXI_RSC_IRQ_CLEAR, (1U << chosen));
 
-    for (uint32_t c = 0; c < 3; c++) {
+    for (uint32_t c = 0; c < count; c++) {
         uint32_t cOff = tOff + c * BIXI_RSC_V3_CMD_STRIDE;
         BixiMmioWrite32(tcsBase, cOff + BIXI_RSC_CMD_MSGID, BIXI_RSC_MSGID_WRITE_RR);
         BixiMmioWrite32(tcsBase, cOff + BIXI_RSC_CMD_ADDR, addrs[c]);
         BixiMmioWrite32(tcsBase, cOff + BIXI_RSC_CMD_DATA, datas[c]);
     }
-    BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_WAIT_FOR_CMPL, 0x7U);
-    BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CMD_ENABLE, 0x7U);
+    BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_WAIT_FOR_CMPL, mask);
+    BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CMD_ENABLE, mask);
 
-    /* Enable AMC mode, wait for readback, then trigger */
     BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CONTROL, BIXI_RSC_AMC_ENABLE);
     for (int i = 0; i < 1000; i++) {
         if (BixiMmioRead32(tcsBase, tOff + BIXI_RSC_CONTROL) == BIXI_RSC_AMC_ENABLE) break;
@@ -559,8 +541,47 @@ static void BixiEnableLdob12ViaRpmh(void) {
     BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CONTROL, 0U);
     BixiMmioWrite32Barrier(tcsBase, tOff + BIXI_RSC_CMD_ENABLE, 0U);
     BixiMmioWrite32Barrier(tcsBase, BIXI_RSC_IRQ_CLEAR, (1U << chosen));
+    return done;
+}
 
-    BixiLog("rpmh: ldob12 (1800mV/EN/HPM) on TCS%d -> %s", chosen, done ? "OK" : "TIMEOUT");
+static void BixiEnableLdob12ViaRpmh(void) {
+    uint32_t vrmAddr = BixiCmdDbLookup("ldob12");
+    uint32_t qup1Addr = BixiCmdDbLookup("QUP1");
+    if (!vrmAddr && !qup1Addr) {
+        BixiLog("rpmh: cmd-db entries missing");
+        return;
+    }
+
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)BIXI_RSC_DRV2_BASE;
+    volatile uint8_t *rsc = (volatile uint8_t *)MmMapIoSpace(pa, BIXI_RSC_DRV2_SIZE, MmNonCached);
+    if (!rsc) {
+        BixiLog("rpmh: MmMapIoSpace(0x16520000) failed");
+        return;
+    }
+
+    uint32_t rscId = BixiMmioRead32(rsc, 0x0);
+    volatile uint8_t *tcsBase = rsc + BIXI_RSC_TCS_OFFSET;
+    BixiLog("rpmh: APPS RSC DRV2 id=0x%08x (v%u.%u)",
+            rscId, (rscId >> 16) & 0xFFU, (rscId >> 8) & 0xFFU);
+
+    if (vrmAddr) {
+        const uint32_t addrs[3] = { vrmAddr + 0x0U, vrmAddr + 0x4U, vrmAddr + 0x8U };
+        const uint32_t datas[3] = { 1800U, 1U, 7U }; /* 1800 mV, Enable=1, PMIC5 HPM=7 */
+        int tcs = -1;
+        BOOLEAN ok = BixiRpmhSendActive(tcsBase, addrs, datas, 3U, &tcs);
+        BixiLog("rpmh: ldob12 (1800mV/EN/HPM) on TCS%d -> %s", tcs, ok ? "OK" : "TIMEOUT");
+    }
+
+    if (qup1Addr) {
+        /* BCM_TCS_CMD(commit=1, valid=1, vote_x=100, vote_y=100) -> brings up qup1_core clock */
+        const uint32_t bcmVote = (1U << 30) | (1U << 29) | (100U << 14) | 100U;
+        int tcs = -1;
+        BOOLEAN ok = BixiRpmhSendActive(tcsBase, &qup1Addr, &bcmVote, 1U, &tcs);
+        BixiLog("rpmh: QUP1 BCM (0x%08x=0x%08x) on TCS%d -> %s",
+                qup1Addr, bcmVote, tcs, ok ? "OK" : "TIMEOUT");
+    }
+
     MmUnmapIoSpace((PVOID)rsc, BIXI_RSC_DRV2_SIZE);
 }
 
@@ -584,11 +605,14 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
         return FALSE;
     }
 
-    uint32_t oldCfg = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CFG);
     uint32_t oldCmd = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD);
+    uint32_t oldCfg = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CFG);
+    uint32_t dfsr   = BixiMmioRead32(p18, GCC_OFF_QSPI_DFSR_CMD);
+    uint32_t perf0  = BixiMmioRead32(p18, GCC_OFF_QSPI_PERF0);
+    uint32_t perf1  = BixiMmioRead32(p18, GCC_OFF_QSPI_PERF1);
     uint32_t s2Div  = BixiMmioRead32(p18, GCC_OFF_S2_DIV);
 
-    /* Vote on APPS clock branches first (preserves any UEFI/XBL DFS table if active) */
+    /* Vote on APPS clock branches */
     uint32_t v1 = BixiMmioRead32(p52, GCC_OFF_VOTE1);
     v1 |= (1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 24);
     BixiMmioWrite32Barrier(p52, GCC_OFF_VOTE1, v1);
@@ -601,12 +625,20 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
     BixiMmioWrite32Barrier(p23, GCC_OFF_M_AHB_CBCR, BixiMmioRead32(p23, GCC_OFF_M_AHB_CBCR) & ~(1U << 1));
     BixiMmioWrite32Barrier(p23, GCC_OFF_S_AHB_CBCR, BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR) & ~(1U << 1));
 
-    /* If qspi_ref root is still off after voting, configure 19.2 MHz BI_TCXO directly */
+    /*
+     * Critical fix from r4 hardware log: old_rcg=(80000000/00100000) -> ROOT_OFF=1 & HW_CLK_CTRL=1!
+     * If ROOT_OFF is still set after voting, force qspi_ref_clk_src onto 19.2 MHz BI_TCXO
+     * (clear DFS if needed, clear CFG=0, pulse CMD_UPDATE=1 | ROOT_EN=2).
+     */
     KeStallExecutionProcessor(100);
-    if (BixiMmioRead32(p18, GCC_OFF_QSPI_REF_CBCR) & (1U << 31)) {
+    if (BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & (1U << 31)) {
+        if (dfsr & 1U) {
+            /* Disable DFS so manual 19.2 MHz BI_TCXO config takes effect cleanly */
+            BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_DFSR_CMD, 0U);
+        }
         BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CFG, 0U);
-        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 1U);
-        for (int i = 0; i < 1000; i++) {
+        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 0x3U); /* UPDATE | ROOT_EN */
+        for (int i = 0; i < 2000; i++) {
             if ((BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & 1U) == 0U) break;
             KeStallExecutionProcessor(1);
         }
@@ -624,8 +656,13 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
         KeStallExecutionProcessor(2);
     }
 
-    BixiLog("gcc: old_rcg=(%08x/%08x) s2_div=%u cbcr[m=%08x s=%08x core=%08x 2x=%08x s2=%08x qref=%08x]",
-            oldCmd, oldCfg, s2Div & 0xFU, mCbcr, sCbcr, cCbcr, c2Cbcr, s2Cbcr, qrCbcr);
+    uint32_t newCmd = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD);
+    uint32_t newCfg = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CFG);
+
+    BixiLog("gcc: rcg old=(%08x/%08x) new=(%08x/%08x) dfsr=%08x p0=%08x p1=%08x div=%u",
+            oldCmd, oldCfg, newCmd, newCfg, dfsr, perf0, perf1, s2Div & 0xFU);
+    BixiLog("gcc: cbcr[m=%08x s=%08x core=%08x 2x=%08x s2=%08x qref=%08x]",
+            mCbcr, sCbcr, cCbcr, c2Cbcr, s2Cbcr, qrCbcr);
 
     MmUnmapIoSpace((PVOID)p18, BIXI_PAGE_SIZE);
     MmUnmapIoSpace((PVOID)p23, BIXI_PAGE_SIZE);
@@ -633,7 +670,7 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
 
     BOOLEAN clksOk = (((mCbcr | sCbcr | cCbcr | s2Cbcr) & (1U << 31)) == 0U);
     if (!clksOk) {
-        BixiLog("gcc: WARNING core/s2 clocks still gated - skipping SPI2 MMIO to prevent SError!");
+        BixiLog("gcc: WARNING core/s2 clocks still gated - skipping SPI2 MMIO!");
     }
     return clksOk;
 }
@@ -679,12 +716,20 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
     uint32_t fwRev = BixiMmioRead32(s, GENI_FW_REVISION_RO);
     uint32_t proto = (fwRev >> 8) & 0xFFU;
     uint32_t hw0   = BixiMmioRead32(s, SE_HW_PARAM_0);
+    uint32_t ifDis = BixiMmioRead32(s, GENI_IF_DISABLE_RO);
+    uint32_t clkRo = BixiMmioRead32(s, GENI_CLK_CTRL_RO);
     uint32_t txDep = (hw0 >> 16) & 0x3FU;
     if (txDep < 4 || txDep > 64) txDep = 16;
     ctx->TxFifoDepth = txDep;
 
-    BixiLog("geni-spi2: fw_rev=0x%08x (proto=%u) hw0=0x%08x tx_fifo_depth=%u status=0x%08x",
-            fwRev, proto, hw0, txDep, BixiMmioRead32(s, SE_GENI_STATUS));
+    /* If stock firmware had FIFO_IF_DISABLE=1 (GPI DMA default), re-enable FIFO mode */
+    if (ifDis & 1U) {
+        BixiMmioWrite32Barrier(s, SE_FIFO_IF_DISABLE, BixiMmioRead32(s, SE_FIFO_IF_DISABLE) & ~1U);
+    }
+    uint32_t ifDisAfter = BixiMmioRead32(s, GENI_IF_DISABLE_RO);
+
+    BixiLog("geni-spi2: fw=%08x(p=%u) if_dis=%08x->%08x clk_ro=%08x ios=%08x txdep=%u",
+            fwRev, proto, ifDis, ifDisAfter, clkRo, BixiMmioRead32(s, SE_GENI_IOS), txDep);
 
     /* Abort any stale command */
     if (BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) {
@@ -695,9 +740,8 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
         }
     }
 
-    /* geni_se_io_init + FIFO mode (keep GIC IRQ masked via SE_IRQ_EN=0 for clean polling) */
+    /* geni_se_io_init + FIFO mode (enable M_IRQ_EN for status visibility, keep SE_IRQ_EN=0 so GIC is quiet) */
     BixiMmioWrite32Barrier(s, SE_GSI_EVENT_EN, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_EN, 0U);
     BixiMmioWrite32Barrier(s, SE_IRQ_EN, 0U);
     BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     BixiMmioWrite32Barrier(s, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
@@ -709,8 +753,9 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
     BixiMmioWrite32Barrier(s, GENI_OUTPUT_CTRL, 0x7FU);
     BixiMmioWrite32Barrier(s, GENI_FORCE_DEFAULT_REG, 1U);
     BixiMmioWrite32Barrier(s, SE_GENI_DMA_MODE_EN, 0U);
+    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_EN, 0xFFFFFFFFU);
 
-    /* Watermarks (unused for IRQ, set sanely) */
+    /* Watermarks */
     BixiMmioWrite32Barrier(s, SE_GENI_TX_WATERMARK_REG, 0U);
     BixiMmioWrite32Barrier(s, SE_GENI_RX_WATERMARK_REG, 1U);
     BixiMmioWrite32Barrier(s, SE_GENI_RX_RFR_WATERMARK, txDep - 2U);
@@ -733,7 +778,7 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
     BixiMmioWrite32Barrier(s, SE_GENI_CLK_SEL, 0U);
     BixiMmioWrite32Barrier(s, GENI_SER_M_CLK_CFG, (4U << 4) | 1U);
 
-    return (proto == 1U) ? TRUE : TRUE; /* Proceed even if proto reads custom; log captured */
+    return TRUE;
 }
 
 static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, ULONG len) {
@@ -791,10 +836,15 @@ static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, 
         }
 
         if (++loops > maxLoops) {
-            BixiLog("geni-spi2: xfer timeout len=%u tx=%u rx=%u st=0x%08x irq=0x%08x",
-                    len, txOff, rxOff,
-                    BixiMmioRead32(s, SE_GENI_STATUS),
-                    BixiMmioRead32(s, SE_GENI_M_IRQ_STATUS));
+            static ULONG s_toLogs = 0;
+            if (s_toLogs++ < 3U) {
+                BixiLog("geni-spi2: timeout len=%u tx=%u rx=%u st=%08x irq=%08x txf=%08x rxf=%08x",
+                        len, txOff, rxOff,
+                        BixiMmioRead32(s, SE_GENI_STATUS),
+                        BixiMmioRead32(s, SE_GENI_M_IRQ_STATUS),
+                        BixiMmioRead32(s, SE_GENI_TX_FIFO_STATUS),
+                        BixiMmioRead32(s, SE_GENI_RX_FIFO_STATUS));
+            }
             BixiMmioWrite32Barrier(s, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
             for (int k = 0; k < 2000; k++) {
                 if ((BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) break;
@@ -1217,7 +1267,7 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6-r4 (SM8750 TLMM=0x0F100000 / S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.2.6-r5 (SM8750 QUP1+RCG+FIFO / S3910) Starting ===");
 
     ctx->MaxX = 1223U;
     ctx->MaxY = 2911U;
