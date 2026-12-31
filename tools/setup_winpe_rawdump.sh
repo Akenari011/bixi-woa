@@ -59,7 +59,7 @@ SHA_TOUCH_SYS="184063c7fef59df1a30de9eb8821e60194132720c5684fd36e0db39e58736c8e"
 SHA_TOUCH_INF="4411783f94a5938515e90e619f537c1acbf33003252287f566098e2b102385d0"
 SHA_TOUCH_CAT="56b681b531ac474558d6ee45e110542e3ab7eefb5296937e1c78fe2a40d5c55b"
 SHA_CERT_BLOB="125a2b99009b5decefd440449c85ab11f5717bf7a17e425473fe38c9e4c52b60"
-SHA_STARTNET="46742528ee8898727bc50d3256d07ce3172cfea78823f913a03e27c87fc42e09"
+SHA_STARTNET="75bb843cffebb9f0103669adfbbbcda8e0a3ffa8093238920c7e4186368d6f41"
 CERT_THUMB="64C54C4D732627535B0985BBD264F7749BBACA82"
 
 SHA_BOOTMGFW="fae47d78487e781aa06466775cb461adeb7ff7f887fe2c15295bb2eb4f4954e1"
@@ -145,7 +145,7 @@ fetch_cached "${GH_BASE}/BixiTouchS3910.sys"                    "${CACHE}/touch_
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                    "${CACHE}/touch_v026/BixiTouchS3910.inf"  "${SHA_TOUCH_INF}"
 fetch_cached "${GH_BASE}/BixiTouchS3910.cat"                    "${CACHE}/touch_v026/BixiTouchS3910.cat"  "${SHA_TOUCH_CAT}"
 fetch_cached "${GH_BASE}/bixi_testsign.regblob"                 "${CACHE}/touch_v026/bixi_testsign.regblob" "${SHA_CERT_BLOB}"
-fetch_cached "${GH_BASE}/startnet.cmd"                          "${CACHE}/touch_v026/startnet.cmd"        "${SHA_STARTNET}"
+fetch_cached "${GH_BASE}/startnet_r2.cmd"                       "${CACHE}/touch_v026/startnet_r2.cmd"     "${SHA_STARTNET}"
 
 chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}" "${HIVE_BIN}"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mmd"
@@ -222,7 +222,7 @@ cat >> "${STAGE}/wim_cmds.txt" <<EOF
 delete --force "/Windows/System32/config/SOFTWARE"
 add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
 delete --force "/Windows/System32/startnet.cmd"
-add "${CACHE}/touch_v026/startnet.cmd" "/Windows/System32/startnet.cmd"
+add "${CACHE}/touch_v026/startnet_r2.cmd" "/Windows/System32/startnet.cmd"
 add "${STAGE}/touch" "/bixi/touch"
 EOF
 
