@@ -626,18 +626,13 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
     BixiMmioWrite32Barrier(p23, GCC_OFF_S_AHB_CBCR, BixiMmioRead32(p23, GCC_OFF_S_AHB_CBCR) & ~(1U << 1));
 
     /*
-     * Critical fix from r4 hardware log: old_rcg=(80000000/00100000) -> ROOT_OFF=1 & HW_CLK_CTRL=1!
-     * If ROOT_OFF is still set after voting, force qspi_ref_clk_src onto 19.2 MHz BI_TCXO
-     * (clear DFS if needed, clear CFG=0, pulse CMD_UPDATE=1 | ROOT_EN=2).
+     * Read-only DFS check (NEVER write SE_CMD_DFSR 0x188D4 - TZ/XPU protected!).
+     * Only manually update RCG CFG/CMD if DFS is disabled (dfsr bit0 == 0).
      */
     KeStallExecutionProcessor(100);
-    if (BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & (1U << 31)) {
-        if (dfsr & 1U) {
-            /* Disable DFS so manual 19.2 MHz BI_TCXO config takes effect cleanly */
-            BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_DFSR_CMD, 0U);
-        }
+    if ((dfsr & 1U) == 0U && (BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & (1U << 31))) {
         BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CFG, 0U);
-        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 0x3U); /* UPDATE | ROOT_EN */
+        BixiMmioWrite32Barrier(p18, GCC_OFF_QSPI_RCG_CMD, 1U);
         for (int i = 0; i < 2000; i++) {
             if ((BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD) & 1U) == 0U) break;
             KeStallExecutionProcessor(1);
@@ -658,9 +653,12 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
 
     uint32_t newCmd = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CMD);
     uint32_t newCfg = BixiMmioRead32(p18, GCC_OFF_QSPI_RCG_CFG);
+    uint32_t perf2  = BixiMmioRead32(p18, GCC_OFF_QSPI_PERF1 + 4U);
+    uint32_t perf3  = BixiMmioRead32(p18, GCC_OFF_QSPI_PERF1 + 8U);
 
-    BixiLog("gcc: rcg old=(%08x/%08x) new=(%08x/%08x) dfsr=%08x p0=%08x p1=%08x div=%u",
-            oldCmd, oldCfg, newCmd, newCfg, dfsr, perf0, perf1, s2Div & 0xFU);
+    BixiLog("gcc: rcg old=(%08x/%08x) new=(%08x/%08x) dfsr=%08x div=%u",
+            oldCmd, oldCfg, newCmd, newCfg, dfsr, s2Div & 0xFU);
+    BixiLog("gcc: perf[0..3]=%08x %08x %08x %08x", perf0, perf1, perf2, perf3);
     BixiLog("gcc: cbcr[m=%08x s=%08x core=%08x 2x=%08x s2=%08x qref=%08x]",
             mCbcr, sCbcr, cCbcr, c2Cbcr, s2Cbcr, qrCbcr);
 
@@ -717,19 +715,15 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
     uint32_t proto = (fwRev >> 8) & 0xFFU;
     uint32_t hw0   = BixiMmioRead32(s, SE_HW_PARAM_0);
     uint32_t ifDis = BixiMmioRead32(s, GENI_IF_DISABLE_RO);
+    uint32_t dmaEn = BixiMmioRead32(s, 0xE20U); /* DMA_IF_EN_RO */
     uint32_t clkRo = BixiMmioRead32(s, GENI_CLK_CTRL_RO);
     uint32_t txDep = (hw0 >> 16) & 0x3FU;
     if (txDep < 4 || txDep > 64) txDep = 16;
     ctx->TxFifoDepth = txDep;
 
-    /* If stock firmware had FIFO_IF_DISABLE=1 (GPI DMA default), re-enable FIFO mode */
-    if (ifDis & 1U) {
-        BixiMmioWrite32Barrier(s, SE_FIFO_IF_DISABLE, BixiMmioRead32(s, SE_FIFO_IF_DISABLE) & ~1U);
-    }
-    uint32_t ifDisAfter = BixiMmioRead32(s, GENI_IF_DISABLE_RO);
-
-    BixiLog("geni-spi2: fw=%08x(p=%u) if_dis=%08x->%08x clk_ro=%08x ios=%08x txdep=%u",
-            fwRev, proto, ifDis, ifDisAfter, clkRo, BixiMmioRead32(s, SE_GENI_IOS), txDep);
+    /* NEVER write 0x2008 (SE_FIFO_IF_DISABLE is TZ/XPU protected on production SM8750!) */
+    BixiLog("geni-spi2: fw=%08x(p=%u) if_dis=%08x dma_en=%08x clk_ro=%08x ios=%08x",
+            fwRev, proto, ifDis, dmaEn, clkRo, BixiMmioRead32(s, SE_GENI_IOS));
 
     /* Abort any stale command */
     if (BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) {
@@ -778,7 +772,7 @@ static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
     BixiMmioWrite32Barrier(s, SE_GENI_CLK_SEL, 0U);
     BixiMmioWrite32Barrier(s, GENI_SER_M_CLK_CFG, (4U << 4) | 1U);
 
-    return TRUE;
+    return (ifDis & 1U) == 0U;
 }
 
 static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, ULONG len) {
@@ -1267,7 +1261,7 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6-r5 (SM8750 QUP1+RCG+FIFO / S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.2.6-r6 (SM8750 Safe-RO-DFS+QUP1 / S3910) Starting ===");
 
     ctx->MaxX = 1223U;
     ctx->MaxY = 2911U;
@@ -1310,7 +1304,10 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
         return;
     }
 
-    BixiGeniSpiInit(ctx);
+    BOOLEAN fifoOk = BixiGeniSpiInit(ctx);
+    if (!fifoOk) {
+        BixiLog("=== INFO: FIFO_IF_DISABLE=1 (stock FW forces DMA/GPI); trying FIFO anyway ===");
+    }
 
     BOOLEAN synaOk = BixiSynaHandshake(ctx);
     ctx->HwReady = synaOk;
