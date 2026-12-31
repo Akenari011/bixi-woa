@@ -101,3 +101,8 @@
   # Stage 2 Zero-Flash Windows ARM64 Chainloader (dynamic ACPI + USB/bootmgfw.efi)
   #
   bixiPkg/Applications/BixiWoaLoader/BixiWoaLoader.inf
+
+  #
+  # Read-Only SPMI v7 / PMIH0108 OTG Ownership & Register Probe
+  #
+  bixiPkg/Applications/BixiOtgProbe/BixiOtgProbe.inf

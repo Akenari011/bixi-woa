@@ -1,0 +1,39 @@
+## @file
+#  bixi-woa Read-Only UEFI SPMI v7 / PMIH0108 OTG Permission Probe
+#
+#  100% read-only diagnostic application invoked via PABL-FB "UEFI ESP".
+#  Inspects SM8750 SPMI Arbiter v7 APID/EE ownership tables and dumps SID=7
+#  SCPQ/OTG/TypeC/Haptics/eUSB2 registers via hardware Observer without issuing
+#  any PMIC or storage writes.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BixiOtgProbe
+  FILE_GUID                      = B1C10030-2505-4F12-9B1C-5849414F4D49
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  BixiOtgProbe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  PrintLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid

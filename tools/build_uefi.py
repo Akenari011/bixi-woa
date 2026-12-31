@@ -110,6 +110,7 @@ def main() -> int:
     for src_name, out_name in [
         ("BixiStage1Diag.efi", "BixiStage1Diag.efi"),
         ("BixiWoaLoader.efi", "BixiWoaLoader.efi"),
+        ("BixiOtgProbe.efi", "BixiOtgProbe.efi"),
     ]:
         efi_src = mu_root / f"Build/bixiPkg/{args.release}_CLANGPDB/AARCH64/{src_name}"
         if efi_src.is_file():
