@@ -673,7 +673,7 @@ static BOOLEAN BixiEnableGccSpi2Clocks(void) {
     return clksOk;
 }
 
-static void BixiConfigureTlmmAndReset(BIXI_TOUCH_CTX *ctx) {
+static void BixiConfigureTlmmGpioSpiAndReset(BIXI_TOUCH_CTX *ctx) {
     volatile uint8_t *t = ctx->TlmmBase;
 
     /* 1. AVDD 3.3V (GPIO 112) = Output HIGH */
@@ -681,11 +681,22 @@ static void BixiConfigureTlmmAndReset(BIXI_TOUCH_CTX *ctx) {
     BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_TS_AVDD), (1U << 9));
     BixiSleepMs(10);
 
-    /* 2. QUPv3_1 SE2 SPI2 pins (GPIO 40..43): func=1, drive=6mA (2), no-pull */
-    uint32_t spiCfg = (1U << 2) | (2U << 6);
-    for (uint32_t g = BIXI_GPIO_SPI2_MISO; g <= BIXI_GPIO_SPI2_CS0; g++) {
-        BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(g), spiCfg);
-    }
+    /*
+     * 2. Configure SPI2 pins (verified from sm8750.dtsi qup_spi2_data_clk/cs) as pure GPIO (func=0)
+     *    to bypass production TZ FIFO_IF_DISABLE=1 + apps_smmu SID 0xA3 without GPI DMA:
+     *      GPIO 40 = MISO (Input, no-pull)
+     *      GPIO 41 = MOSI (Output 6mA, idle HIGH)
+     *      GPIO 42 = SCLK (Output 6mA, idle LOW for SPI Mode 0)
+     *      GPIO 43 = CS0  (Output 6mA, active-low, idle HIGH)
+     */
+    const uint32_t outCfg6mA = (1U << 9) | (2U << 6); /* OE=1, drive=6mA, func=0, no-pull */
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_SPI2_MISO), 0x0U);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MOSI), 0x2U);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_SPI2_MOSI), outCfg6mA);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_SCLK), 0x0U);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_SPI2_SCLK), outCfg6mA);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_CS0),  0x2U);
+    BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_SPI2_CS0),  outCfg6mA);
 
     /* 3. IRQ pin (GPIO 162): Input with pull-up (active low) */
     BixiMmioWrite32Barrier(t, TLMM_GPIO_CFG(BIXI_GPIO_TS_IRQ), 0x3U);
@@ -697,8 +708,9 @@ static void BixiConfigureTlmmAndReset(BIXI_TOUCH_CTX *ctx) {
     BixiMmioWrite32Barrier(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_RST), 0x2U);
     BixiSleepMs(100);
 
-    uint32_t irqLevel = BixiMmioRead32(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_IRQ)) & 1U;
-    BixiLog("tlmm: AVDD(112)=HIGH RST(161)=pulsed SPI2(40..43)=func1 IRQ(162)=%u", irqLevel);
+    uint32_t irqLevel  = BixiMmioRead32(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_TS_IRQ)) & 1U;
+    uint32_t misoLevel = BixiMmioRead32(t, TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MISO)) & 1U;
+    BixiLog("tlmm-gpio-spi: AVDD=H RST=pulsed GPIO40..43=func0 IRQ=%u MISO=%u", irqLevel, misoLevel);
 }
 
 static BOOLEAN BixiIrqAsserted(BIXI_TOUCH_CTX *ctx) {
@@ -706,150 +718,62 @@ static BOOLEAN BixiIrqAsserted(BIXI_TOUCH_CTX *ctx) {
 }
 
 /* =========================================================================
- * Step D: GENI SPI2 Full-Duplex FIFO Engine
+ * Step D: Pure TLMM GPIO Bit-Bang SPI Mode 0 Engine (~2-3 MHz on Oryon V2)
+ * Zero QUPv3 FIFO_IF_DISABLE / GPI / SMMU / GCC dependencies.
  * ========================================================================= */
-static BOOLEAN BixiGeniSpiInit(BIXI_TOUCH_CTX *ctx) {
-    volatile uint8_t *s = ctx->SpiBase;
-
-    uint32_t fwRev = BixiMmioRead32(s, GENI_FW_REVISION_RO);
-    uint32_t proto = (fwRev >> 8) & 0xFFU;
-    uint32_t hw0   = BixiMmioRead32(s, SE_HW_PARAM_0);
-    uint32_t ifDis = BixiMmioRead32(s, GENI_IF_DISABLE_RO);
-    uint32_t dmaEn = BixiMmioRead32(s, 0xE20U); /* DMA_IF_EN_RO */
-    uint32_t clkRo = BixiMmioRead32(s, GENI_CLK_CTRL_RO);
-    uint32_t txDep = (hw0 >> 16) & 0x3FU;
-    if (txDep < 4 || txDep > 64) txDep = 16;
-    ctx->TxFifoDepth = txDep;
-
-    /* NEVER write 0x2008 (SE_FIFO_IF_DISABLE is TZ/XPU protected on production SM8750!) */
-    BixiLog("geni-spi2: fw=%08x(p=%u) if_dis=%08x dma_en=%08x clk_ro=%08x ios=%08x",
-            fwRev, proto, ifDis, dmaEn, clkRo, BixiMmioRead32(s, SE_GENI_IOS));
-
-    /* Abort any stale command */
-    if (BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) {
-        BixiMmioWrite32Barrier(s, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
-        for (int i = 0; i < 5000; i++) {
-            if ((BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) break;
-            KeStallExecutionProcessor(2);
-        }
+static inline void BixiSpiHalfCycleDelay(void) {
+    /* ~120-200ns pacing so SCLK stays safely around 2-4 MHz (S3910 max = 15 MHz) */
+    for (volatile int d = 0; d < 12; d++) {
+        __asm__ __volatile__("" ::: "memory");
     }
-
-    /* geni_se_io_init + FIFO mode (enable M_IRQ_EN for status visibility, keep SE_IRQ_EN=0 so GIC is quiet) */
-    BixiMmioWrite32Barrier(s, SE_GSI_EVENT_EN, 0U);
-    BixiMmioWrite32Barrier(s, SE_IRQ_EN, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-    BixiMmioWrite32Barrier(s, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-    BixiMmioWrite32Barrier(s, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-    BixiMmioWrite32Barrier(s, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-
-    BixiMmioWrite32Barrier(s, SE_GENI_CGC_CTRL, BixiMmioRead32(s, SE_GENI_CGC_CTRL) | 0x7FU);
-    BixiMmioWrite32Barrier(s, SE_DMA_GENERAL_CFG, BixiMmioRead32(s, SE_DMA_GENERAL_CFG) | 0x0FU);
-    BixiMmioWrite32Barrier(s, GENI_OUTPUT_CTRL, 0x7FU);
-    BixiMmioWrite32Barrier(s, GENI_FORCE_DEFAULT_REG, 1U);
-    BixiMmioWrite32Barrier(s, SE_GENI_DMA_MODE_EN, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_EN, 0xFFFFFFFFU);
-
-    /* Watermarks */
-    BixiMmioWrite32Barrier(s, SE_GENI_TX_WATERMARK_REG, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_RX_WATERMARK_REG, 1U);
-    BixiMmioWrite32Barrier(s, SE_GENI_RX_RFR_WATERMARK, txDep - 2U);
-
-    /* SPI Mode 0, CS0, 8-bit words, 4x8 MSB-first packing, ~4.8 MHz (19.2MHz / 4) */
-    BixiMmioWrite32Barrier(s, SE_SPI_LOOPBACK, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_DEMUX_SEL, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_DEMUX_OUTPUT_INV, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_CPHA, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_CPOL, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_TRANS_CFG, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_PRE_POST_CMD_DLY, 0U);
-    BixiMmioWrite32Barrier(s, SE_SPI_DELAY_COUNTERS, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_BYTE_GRAN, 0U);
-    BixiMmioWrite32Barrier(s, SE_GENI_TX_PACKING_CFG0, GENI_PACK_8X4_CFG0);
-    BixiMmioWrite32Barrier(s, SE_GENI_TX_PACKING_CFG1, GENI_PACK_8X4_CFG1);
-    BixiMmioWrite32Barrier(s, SE_GENI_RX_PACKING_CFG0, GENI_PACK_8X4_CFG0);
-    BixiMmioWrite32Barrier(s, SE_GENI_RX_PACKING_CFG1, GENI_PACK_8X4_CFG1);
-    BixiMmioWrite32Barrier(s, SE_SPI_WORD_LEN, 4U); /* 8 - MIN_WORD_LEN(4) */
-    BixiMmioWrite32Barrier(s, SE_GENI_CLK_SEL, 0U);
-    BixiMmioWrite32Barrier(s, GENI_SER_M_CLK_CFG, (4U << 4) | 1U);
-
-    return (ifDis & 1U) == 0U;
 }
 
 static BOOLEAN BixiGeniSpiXfer(BIXI_TOUCH_CTX *ctx, const UCHAR *tx, UCHAR *rx, ULONG len) {
     if (len == 0 || len > SYNA_MAX_BUF) return FALSE;
-    volatile uint8_t *s = ctx->SpiBase;
+    volatile uint32_t *misoReg = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MISO));
+    volatile uint32_t *mosiReg = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_MOSI));
+    volatile uint32_t *sclkReg = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_SCLK));
+    volatile uint32_t *csReg   = (volatile uint32_t *)(ctx->TlmmBase + TLMM_GPIO_IN_OUT(BIXI_GPIO_SPI2_CS0));
 
-    /* Flush any stray RX FIFO entries */
-    uint32_t stale = BixiMmioRead32(s, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU;
-    while (stale--) {
-        (void)BixiMmioRead32(s, SE_GENI_RX_FIFOn);
-    }
-    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    /* Assert CS0 (active low) with SCLK low */
+    *sclkReg = 0U;
+    *csReg   = 0U;
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    KeStallExecutionProcessor(2);
 
-    BixiMmioWrite32Barrier(s, SE_SPI_TX_TRANS_LEN, len);
-    BixiMmioWrite32Barrier(s, SE_SPI_RX_TRANS_LEN, len);
-    BixiMmioWrite32Barrier(s, SE_GENI_M_CMD0, (SPI_OP_TX_RX << 27));
+    for (ULONG i = 0; i < len; i++) {
+        UCHAR outByte = tx ? tx[i] : (UCHAR)SYNA_SPI_FILL;
+        UCHAR inByte  = 0;
 
-    ULONG txOff = 0;
-    ULONG rxOff = 0;
-    ULONG loops = 0;
-    const ULONG maxLoops = 200000U + len * 100U;
+        for (int bit = 7; bit >= 0; bit--) {
+            /* Drive MOSI while SCLK is LOW */
+            *mosiReg = (outByte & (1U << bit)) ? 2U : 0U;
+            __asm__ __volatile__("dsb st" ::: "memory");
+            BixiSpiHalfCycleDelay();
 
-    while (rxOff < len || (BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE)) {
-        /* Refill TX FIFO */
-        if (txOff < len) {
-            uint32_t txWc = BixiMmioRead32(s, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU;
-            while (txOff < len && txWc < (ctx->TxFifoDepth - 1U)) {
-                uint32_t w = 0;
-                ULONG n = len - txOff;
-                if (n > 4U) n = 4U;
-                for (ULONG j = 0; j < n; j++) {
-                    uint32_t b = tx ? (uint32_t)tx[txOff + j] : (uint32_t)SYNA_SPI_FILL;
-                    w |= (b << (j * 8U));
-                }
-                BixiMmioWrite32(s, SE_GENI_TX_FIFOn, w);
-                txOff += n;
-                txWc++;
+            /* Rising edge: S3910 samples MOSI; read stable MISO */
+            *sclkReg = 2U;
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            BixiSpiHalfCycleDelay();
+            if ((*misoReg) & 1U) {
+                inByte |= (UCHAR)(1U << bit);
             }
+
+            /* Falling edge: S3910 shifts next MISO bit */
+            *sclkReg = 0U;
+            __asm__ __volatile__("dsb st" ::: "memory");
         }
 
-        /* Drain RX FIFO */
-        uint32_t rxSt = BixiMmioRead32(s, SE_GENI_RX_FIFO_STATUS);
-        uint32_t rxWc = rxSt & 0x01FFFFFFU;
-        while (rxWc > 0 && rxOff < len) {
-            uint32_t w = BixiMmioRead32(s, SE_GENI_RX_FIFOn);
-            ULONG n = len - rxOff;
-            if (n > 4U) n = 4U;
-            if (rx) {
-                for (ULONG j = 0; j < n; j++) {
-                    rx[rxOff + j] = (UCHAR)((w >> (j * 8U)) & 0xFFU);
-                }
-            }
-            rxOff += n;
-            rxWc--;
-        }
-
-        if (++loops > maxLoops) {
-            static ULONG s_toLogs = 0;
-            if (s_toLogs++ < 3U) {
-                BixiLog("geni-spi2: timeout len=%u tx=%u rx=%u st=%08x irq=%08x txf=%08x rxf=%08x",
-                        len, txOff, rxOff,
-                        BixiMmioRead32(s, SE_GENI_STATUS),
-                        BixiMmioRead32(s, SE_GENI_M_IRQ_STATUS),
-                        BixiMmioRead32(s, SE_GENI_TX_FIFO_STATUS),
-                        BixiMmioRead32(s, SE_GENI_RX_FIFO_STATUS));
-            }
-            BixiMmioWrite32Barrier(s, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
-            for (int k = 0; k < 2000; k++) {
-                if ((BixiMmioRead32(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) break;
-                KeStallExecutionProcessor(2);
-            }
-            BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-            return FALSE;
-        }
+        if (rx) rx[i] = inByte;
     }
 
-    BixiMmioWrite32Barrier(s, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    /* Deassert CS0 (high) */
+    *sclkReg = 0U;
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    KeStallExecutionProcessor(2);
+    *csReg = 2U;
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    KeStallExecutionProcessor(5);
     return TRUE;
 }
 
@@ -1261,7 +1185,7 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6-r6 (SM8750 Safe-RO-DFS+QUP1 / S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.2.6-r7 (SM8750 Pure-GPIO-SPI / S3910) Starting ===");
 
     ctx->MaxX = 1223U;
     ctx->MaxY = 2911U;
@@ -1277,37 +1201,22 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
         return;
     }
 
-    PHYSICAL_ADDRESS paTlmm, paSpi;
+    PHYSICAL_ADDRESS paTlmm;
     paTlmm.QuadPart = (LONGLONG)BIXI_TLMM_BASE;
-    paSpi.QuadPart  = (LONGLONG)BIXI_SPI2_BASE;
-
     ctx->TlmmBase = (volatile uint8_t *)MmMapIoSpace(paTlmm, BIXI_TLMM_SIZE, MmNonCached);
-    ctx->SpiBase  = (volatile uint8_t *)MmMapIoSpace(paSpi, BIXI_SPI2_SIZE, MmNonCached);
-    if (!ctx->TlmmBase || !ctx->SpiBase) {
-        BixiLog("FATAL: MmMapIoSpace failed (tlmm=%p spi=%p)", ctx->TlmmBase, ctx->SpiBase);
+    if (!ctx->TlmmBase) {
+        BixiLog("FATAL: MmMapIoSpace(TLMM 0x0F100000) failed");
         PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
 
-    /* Hardware bring-up sequence with safe clock gate */
+    /* Power + Pure TLMM GPIO Bit-Bang SPI Mode 0 (0 QUPv3/GPI/SMMU dependency) */
     BixiEnableLdob12ViaRpmh();
-    BOOLEAN clksOk = BixiEnableGccSpi2Clocks();
-    BixiConfigureTlmmAndReset(ctx);
+    BixiConfigureTlmmGpioSpiAndReset(ctx);
 
     /* Park visible mouse pointer at screen center to confirm HID stack is live */
-    BixiSleepMs(100);
+    BixiSleepMs(50);
     BixiSubmitHidReport(ctx, 0x00U, 16384U, 16384U);
-
-    if (!clksOk) {
-        BixiLog("=== Hardware Init Paused: GCC clocks gated (S3910=PROBING, safe exit) ===");
-        PsTerminateSystemThread(STATUS_SUCCESS);
-        return;
-    }
-
-    BOOLEAN fifoOk = BixiGeniSpiInit(ctx);
-    if (!fifoOk) {
-        BixiLog("=== INFO: FIFO_IF_DISABLE=1 (stock FW forces DMA/GPI); trying FIFO anyway ===");
-    }
 
     BOOLEAN synaOk = BixiSynaHandshake(ctx);
     ctx->HwReady = synaOk;

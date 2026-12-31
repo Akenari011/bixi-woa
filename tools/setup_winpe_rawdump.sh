@@ -55,11 +55,11 @@ SHA_MTOOLS_BIN="aa502e0754eedb9743dc2ba58f0eee4c7e30604091686e532dd8bd759031bdd4
 
 # Stage 2C open-source touch driver + hive patcher assets
 SHA_HIVE_BIN="a90af851f4b98e6a9b321681ef465f8433f210fef2b4f461be3f634007993e5b"
-SHA_TOUCH_SYS="fcab862c1516049fcd33a9a22994c4142aed312d69381931e851e8254d3284fc"
+SHA_TOUCH_SYS="3c1739130699f896ac18b9cb7d92f17775449f1127fafeacb338b1e909f5b379"
 SHA_TOUCH_INF="4411783f94a5938515e90e619f537c1acbf33003252287f566098e2b102385d0"
-SHA_TOUCH_CAT="cfc87318f2470a5b42f278259989badf7624987feffc3adc84d8281cffeaeb7a"
+SHA_TOUCH_CAT="04689b1cdd80e9a3e5b5d621f39db573760d550bb396dde54f330218efb74381"
 SHA_CERT_BLOB="125a2b99009b5decefd440449c85ab11f5717bf7a17e425473fe38c9e4c52b60"
-SHA_STARTNET="75bb843cffebb9f0103669adfbbbcda8e0a3ffa8093238920c7e4186368d6f41"
+SHA_STARTNET="4b4a1c8cc8344e47436a25060e24ba7ea3534a23ad04aea6ad3eaaa69e07eccf"
 CERT_THUMB="64C54C4D732627535B0985BBD264F7749BBACA82"
 
 SHA_BOOTMGFW="fae47d78487e781aa06466775cb461adeb7ff7f887fe2c15295bb2eb4f4954e1"
@@ -141,11 +141,11 @@ fetch_cached "${GH_BASE_PREV}/mkfs.fat-4.2-arm64-static"        "${MKFS_BIN}"   
 fetch_cached "${GH_BASE_PREV}/mtools-4.0.44-noiconv-arm64-static" "${MTOOLS_BIN}"       "${SHA_MTOOLS_BIN}"
 
 fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"           "${HIVE_BIN}"                             "${SHA_HIVE_BIN}"
-fetch_cached "${GH_BASE}/BixiTouchS3910_r6.sys"                 "${CACHE}/touch_v026/BixiTouchS3910_r6.sys" "${SHA_TOUCH_SYS}"
+fetch_cached "${GH_BASE}/BixiTouchS3910_r7.sys"                 "${CACHE}/touch_v026/BixiTouchS3910_r7.sys" "${SHA_TOUCH_SYS}"
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                    "${CACHE}/touch_v026/BixiTouchS3910.inf"  "${SHA_TOUCH_INF}"
-fetch_cached "${GH_BASE}/BixiTouchS3910_r6.cat"                 "${CACHE}/touch_v026/BixiTouchS3910_r6.cat" "${SHA_TOUCH_CAT}"
+fetch_cached "${GH_BASE}/BixiTouchS3910_r7.cat"                 "${CACHE}/touch_v026/BixiTouchS3910_r7.cat" "${SHA_TOUCH_CAT}"
 fetch_cached "${GH_BASE}/bixi_testsign.regblob"                 "${CACHE}/touch_v026/bixi_testsign.regblob" "${SHA_CERT_BLOB}"
-fetch_cached "${GH_BASE}/startnet_r2.cmd"                       "${CACHE}/touch_v026/startnet_r2.cmd"     "${SHA_STARTNET}"
+fetch_cached "${GH_BASE}/startnet_r7.cmd"                       "${CACHE}/touch_v026/startnet_r7.cmd"     "${SHA_STARTNET}"
 
 chmod 0755 "${CAB_BIN}" "${WIM_BIN}" "${GPT_BIN}" "${MKFS_BIN}" "${MTOOLS_BIN}" "${HIVE_BIN}"
 ln -sf "${MTOOLS_BIN}" "${STAGE}/bin/mmd"
@@ -195,9 +195,9 @@ mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
 "${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
 "${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${CERT_THUMB}" "${CACHE}/touch_v026/bixi_testsign.regblob"
 
-cp -f "${CACHE}/touch_v026/BixiTouchS3910_r6.sys" "${STAGE}/touch/BixiTouchS3910.sys"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910_r7.sys" "${STAGE}/touch/BixiTouchS3910.sys"
 cp -f "${CACHE}/touch_v026/BixiTouchS3910.inf" "${STAGE}/touch/"
-cp -f "${CACHE}/touch_v026/BixiTouchS3910_r6.cat" "${STAGE}/touch/BixiTouchS3910.cat"
+cp -f "${CACHE}/touch_v026/BixiTouchS3910_r7.cat" "${STAGE}/touch/BixiTouchS3910.cat"
 
 "${WIM_BIN}" dir "${WIM_WORK}" 1 | awk '
 {
@@ -222,7 +222,7 @@ cat >> "${STAGE}/wim_cmds.txt" <<EOF
 delete --force "/Windows/System32/config/SOFTWARE"
 add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
 delete --force "/Windows/System32/startnet.cmd"
-add "${CACHE}/touch_v026/startnet_r2.cmd" "/Windows/System32/startnet.cmd"
+add "${CACHE}/touch_v026/startnet_r7.cmd" "/Windows/System32/startnet.cmd"
 add "${STAGE}/touch" "/bixi/touch"
 EOF
 
