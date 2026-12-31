@@ -50,4 +50,10 @@
        - 完全独立在 Linux 上基于 `clang --target=aarch64-pc-windows-msvc` + `lld-link` + `llvm-dlltool` + `openssl` + `osslsigncode` 建成零 WDK Windows ARM64 内核驱动交叉编译与自签名管线（`drivers/common/bixi_wdm_min.h` 含全量 `_Static_assert` LLP64 ABI 校验、`tools/make_cat.py` 产出规范 SHA-256 Security Catalog v2、测试证书有效期 `2018-01-01..2049-12-31` 免疫离线 RTC 偏差，且自动审计零 `x18` KPCR 误写）；
        - 独立完成 `drivers/bixi-touch-s3910/`（`BixiTouchS3910.sys` 17.7 KB WDM HID Minidriver，匹配 `ACPI\BIXI3910`）：依次实现 `cmd-db` + `APPS RSC DRV2` 开启 `ldob12 (1.8V)`、SM8750 GCC QUPv3_1/SPI2 三页无重叠时钟配置、TLMM `GPIO 112` (AVDD 3.3V) / `GPIO 40..43` (SPI2) / `GPIO 161` (RST) / `GPIO 162` (IRQ)、GENI SPI2 全双工 FIFO 引擎及 Synaptics TouchComm v1（同时支持 `0x11` 标准报告与 `0xC0` 互电容原始矩阵质心解算），以标准 Absolute HID Mouse 接入 `mouhid.sys` 实现 WinPE 指针显形与指哪点哪/拖拽/双指右键；
        - 静态交叉编译零 `iconv` 依赖的 `bixi-hivepatch-arm64-static`（基于开源 `libhivex` LGPL-2.1），支持在手机端原地给微软官方 `BCD` 写入 `testsigning`/`nointegritychecks` 并向 WinPE `SOFTWARE` 离线注入测试根证书，复用缓存 ~15 秒完成热更新。
+       - **真机实测迭代 `r1` → `r8` 全面通关（2026-12-31 历史性里程碑）**：
+         - `r1`→`r3`：清除 WinPE 缺失的 `findstr` 与管道依赖；强制产出 ARM64 `.reloc`（修复 `Code 39 / 0xC0000018`）并启用 `NOT_PAGED(ERP/RP/RWP)` 审计，实现 `DrvLoad: Successfully loaded (exit code = 0)` + 屏中央鼠标指针点亮；
+         - `r4`→`r6`：修正 SM8750 TLMM 精确物理基址为 `0x0F100000`（原误用 `0x0F000000` 触发 XPU SError），通过 RPMh `cmd-db` + `APPS RSC DRV2 (v3.8)` 一次成功点亮 `ldob12 (1800mV/EN/HPM)` 与 `QUP1 BCM`，同时真机读出生产机 TZ 将 `QUPv3_1 SE2` 硬锁在 `FIFO_IF_DISABLE=1` + `DMA_MODE_EN=1`（强制经 `apps_smmu SID 0xA3` 走 GPI DMA）；
+         - `r7`→`r8`：改用 **纯 TLMM `GPIO 40..43 (func=0)` 19.2 MHz `cntvct_el0` 精确定时 ~960 kHz Bit-Bang SPI Mode 0** 彻底绕过 TZ/GPI/SMMU 限制，主动下发标准 128B `SET_TOUCH_REPORT_CONFIG (0x26)` + `SET_DYNAMIC_CONFIG (gesture=0, hold=2)`，并加入 1.8 px 死区去重与 60 Hz 节流消除 WinPE SimpleFB 软光标闪烁；
+         - **真机实拍成果**：完整握手 `IDENTIFY ver=1 mode=0x01 part='S3910VA0A0-15.20' build=4522410 wr_chunk=1024`、`APP_INFO max=19583x46591 obj=10 grid=17x40`、`SET_TOUCH_CFG(minimal, len=128) -> OK`、`S3910=ONLINE`，实机流畅精准拖拽 **Windows Task Manager** 并点击打开 **Performance** 标签页，亲眼确认 **8 核 Oryon V2（L1 1.68 MB / L2 24.0 MB）+ 10510 MB RAM（仅占 774 MB / 7%）** 在小米 MIX Flip 2 原生 Windows 11 24H2 ARM64 下满血运行！
+
 
