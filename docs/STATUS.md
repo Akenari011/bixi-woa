@@ -1,6 +1,6 @@
 # Xiaomi MIX Flip 2 (`bixi`) Windows 11 ARM64 移植进度表
 
-> 最后更新：2026-12-31（**全球首亮通关**：零拓展坞 `/dev/logfs` 实机点亮 Win11 ARM64 `bootmgfw.efi` 微软蓝图形界面；`v0.2.5` `rawdump +1 MiB` 零改分区 WinPE `26100` 方案就绪）
+> 最后更新：2026-12-31（**历史性首飞 0 蓝屏通关**：零电脑/零拓展坞/零改分区，经 `rawdump +1 MiB` 虚拟盘实机首进 **Windows 11 24H2 `Build 26100` ARM64 WinPE 桌面**！）
 >
 > 图例：✅ 已真机验证通过 · 🔧 开发/已编译待真机测试 · 🟡 部分可用/有限制 · ⏳ 计划中 · ❌ 硬件不支持
 
@@ -14,8 +14,9 @@
 | **Stage 1** | 免刷机免切槽跑通 `bixi` UEFI 诊断（`PABL-FB` → `UEFI ESP`）：内屏 GOP、EL1、12 GB RAM、6× UFS LUN 与原厂 ACPI 探明 | **零（不改 GPT）** | ✅ **真机实测通过！** |
 | **Stage 2A** | 零切槽备份原厂 10 张 QCOM ACPI 表、校准 GTDT (`flags=0x4`)、`<4 GiB` 动态注入干净 `bixi` ACPI、验证 XHCI Host | **零（不改 GPT）** | ✅ **真机实测通过！** |
 | **Stage 2B-1** | 零拓展坞 `/dev/logfs` 实机点亮微软官方 ARM64 `bootmgfw.efi (10.0.28000.367)` 图形界面（验证 GOP/字体/BCD/ACPI/无 MemoryAttr 陷阱） | **零（不改 GPT）** | ✅ **真机首亮通过！** |
-| **Stage 2B-2** | 借用现成 `rawdump (+1 MiB)` 虚拟盘零拓展坞零改分区拉起 `Build 26100` ARM64 WinPE (`ntoskrnl.exe` 8 核) + `Synaptics S3910` 内屏触控 | **零（不改 GPT）** | 🔧 **`v0.2.5` 就绪待首飞** |
-| **Stage 3** | 备份并安全分区安装完整 Win11 ARM64：UFS 全速 → Adreno 830 3D 加速 → WCN7860 Wi-Fi/BT → 电池/充电/温控保护 | ⚠️ 需全备份后操作 | ⏳ 计划中 |
+| **Stage 2B-2** | 借用现成 `rawdump (+1 MiB)` 虚拟盘零拓展坞零改分区拉起 `Build 26100` ARM64 WinPE（`ntoskrnl.exe` 8 核 + `wpeinit` 进图形桌面） | **零（不改 GPT）** | ✅ **首次进核 0 蓝屏通关！** |
+| **Stage 2C** | 移植并实机验证 `Synaptics S3910` 内屏多点触控驱动（`bixi-touch-s3910`），实现脱离外设手触操作 Win11 ARM64 | **零（不改 GPT）** | ⏳ 下一阶段 |
+| **Stage 3** | 备份并安全分区（或供电外设）安装完整 Win11 ARM64：UFS 全速 → Adreno 830 3D 加速 → WCN7860 Wi-Fi/BT → 电池/充电/温控保护 | ⚠️ 需全备份后操作 | ⏳ 计划中 |
 | **Stage 4** | 3× `cs35l43` 音频、休眠唤醒、外屏 (`1208×1392`) 与双屏合盖状态、指纹与进阶打磨 | 低 | ⏳ 计划中 |
 
 ---
@@ -25,9 +26,9 @@
 | 类别 | 组件 / 功能 | 硬件规格 | 当前状态 | 备注 |
 | --- | --- | --- | --- | --- |
 | **引导** | `PABL-FB` 零切槽单次链式引导 (`BOOTAA64.EFI`) | `UEFI 2.70` / `EL1` / `MIDR 0x514F0014` | ✅ 真机通过 | `SecureBoot=0`, `MemoryAttributeProto=ABSENT` |
-| **引导** | `BixiWoaLoader.efi` (`v0.2.5`) 零切槽 Windows 链式引导器 | 动态 ACPI + `rawdump (+1 MiB)` 虚拟盘 + 本地/USB 回退 | ✅ 实机点亮 `bootmgfw.efi` | `v0.2.4` 已点亮微软蓝 GUI；`v0.2.5` 新增虚拟盘直启 WinPE `26100` |
+| **引导** | `BixiWoaLoader.efi` (`v0.2.5`) 零切槽 Windows 链式引导器 | 动态 ACPI + `rawdump (+1 MiB)` 虚拟盘 + 本地/USB 回退 | ✅ **实机进 WinPE 桌面** | 原厂 `PartitionDxe`+`FatDxe` 挂出 `FS[10]` (298 MiB)，一次拉通 `winload` → `ntoskrnl` → `wpeinit` |
 | **引导** | `Mu-Silicium` `bixiPkg` 独立 UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出 | 53 PE 全验证通过，供非 PABL-FB 解锁设备使用 |
-| **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 (去 ITS, GTDT `0x4`, 含 `_OSC`) | ✅ 已实机校准 | `Dsdt.asl` 已加 `_OSC` 并隔离未上电 `USB0` 防 inbox 驱动蓝屏 |
+| **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT`) | 8 核 Oryon V2 + GICv3 (去 ITS, GTDT `0x4`, 含 `_OSC`) | ✅ **实机进核验证通过** | 首次启动 `ntoskrnl.exe` (`Build 26100`) 0 蓝屏直进桌面 |
 | **显示** | 内屏基础显示（SimpleFB / GOP） | `1224×2912` (`0xFC800000`, `13923 KiB`) | ✅ 真机通过 | PixelFormat=1 (BGRX), Stride=1224 |
 | **内存** | 12 GB LPDDR5X 全量探测 | `Usable 10510 MiB` + `Resv 764 MiB` | ✅ 真机通过 | `Max RAM End = 0x0B00000000` |
 | **存储** | UFS 4.0（UEFI 阶段 6× LUN 全挂载） | `LUN0 ~250 GB` + `LUN1..5`, 135 分区 | ✅ 真机通过 | 10 个 FAT 卷原生读写正常，无需 `UFSDxe` 唤醒补丁 |
