@@ -1,0 +1,66 @@
+/** @file
+  Multiple APIC Description Table (MADT) for Xiaomi MIX Flip 2 (bixi / SM8750-AB).
+
+  8-core Oryon V2 (6x Oryon-M Cluster 0 + 2x Oryon-L Prime Cluster 1), GICv3.
+  GIC ITS subtable intentionally omitted because Gunyah/QHEE traps EL1 ITS access.
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include "BixiAcpi.h"
+
+#pragma pack(1)
+typedef struct {
+  EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  Header;
+  EFI_ACPI_6_4_GIC_STRUCTURE                           Cpu[8];
+  EFI_ACPI_6_4_GIC_DISTRIBUTOR_STRUCTURE               Distributor;
+} BIXI_MADT;
+#pragma pack()
+
+#define BIXI_GICC(Uid, Mpidr, EffClass)                                    \
+  {                                                                        \
+    .Type                      = EFI_ACPI_6_4_GIC,                         \
+    .Length                    = sizeof (EFI_ACPI_6_4_GIC_STRUCTURE),      \
+    .CPUInterfaceNumber        = (Uid),                                    \
+    .AcpiProcessorUid          = (Uid),                                    \
+    .Flags                     = EFI_ACPI_6_4_GIC_ENABLED,                 \
+    .PerformanceInterruptGsiv  = 23,                                       \
+    .VGICMaintenanceInterrupt  = 25,                                       \
+    .GICRBaseAddress           = 0x16080000ULL + 0x40000ULL * (Uid),       \
+    .MPIDR                     = (Mpidr),                                  \
+    .ProcessorPowerEfficiencyClass = (EffClass)                            \
+  }
+
+STATIC BIXI_MADT mMadt = {
+  .Header = {
+    .Header = BIXI_ACPI_HEADER (
+                EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
+                BIXI_MADT,
+                EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_REVISION)
+  },
+  .Cpu = {
+    BIXI_GICC (0, 0x00000, 0),
+    BIXI_GICC (1, 0x00100, 0),
+    BIXI_GICC (2, 0x00200, 0),
+    BIXI_GICC (3, 0x00300, 0),
+    BIXI_GICC (4, 0x00400, 0),
+    BIXI_GICC (5, 0x00500, 0),
+    BIXI_GICC (6, 0x10000, 1),
+    BIXI_GICC (7, 0x10100, 1)
+  },
+  .Distributor = {
+    .Type                = EFI_ACPI_6_4_GICD,
+    .Length              = sizeof (EFI_ACPI_6_4_GIC_DISTRIBUTOR_STRUCTURE),
+    .PhysicalBaseAddress = 0x16000000ULL,
+    .GicVersion          = EFI_ACPI_6_4_GIC_V3
+  }
+};
+
+VOID *
+EFIAPI
+ReferenceAcpiTable (
+  VOID
+  )
+{
+  return &mMadt;
+}

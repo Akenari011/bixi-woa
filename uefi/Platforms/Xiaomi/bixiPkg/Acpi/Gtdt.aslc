@@ -1,0 +1,41 @@
+/** @file
+  Generic Timer Description Table (GTDT) for Xiaomi MIX Flip 2 (bixi / SM8750-AB).
+
+  Interrupt polarity verified against live mainline sm8750.dtsi:
+    arm,armv8-timer: PPI 13/14/11/10 (GSIV 29/30/27/26) are IRQ_TYPE_LEVEL_LOW.
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include "BixiAcpi.h"
+
+#define BIXI_TIMER_FLAGS  (EFI_ACPI_6_4_GTDT_TIMER_FLAG_TIMER_INTERRUPT_POLARITY | \
+                           EFI_ACPI_6_4_GTDT_TIMER_FLAG_ALWAYS_ON_CAPABILITY)
+
+STATIC EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE mGtdt = {
+  .Header = BIXI_ACPI_HEADER (
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE_SIGNATURE,
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE,
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE_REVISION),
+  .CntControlBasePhysicalAddress = MAX_UINT64,
+  .SecurePL1TimerGSIV            = 29,
+  .SecurePL1TimerFlags           = BIXI_TIMER_FLAGS,
+  .NonSecurePL1TimerGSIV         = 30,
+  .NonSecurePL1TimerFlags        = BIXI_TIMER_FLAGS,
+  .VirtualTimerGSIV              = 27,
+  .VirtualTimerFlags             = BIXI_TIMER_FLAGS,
+  .NonSecurePL2TimerGSIV         = 26,
+  .NonSecurePL2TimerFlags        = BIXI_TIMER_FLAGS,
+  .CntReadBasePhysicalAddress    = MAX_UINT64,
+  .PlatformTimerCount            = 0,
+  .PlatformTimerOffset           = 0
+};
+
+VOID *
+EFIAPI
+ReferenceAcpiTable (
+  VOID
+  )
+{
+  return &mGtdt;
+}

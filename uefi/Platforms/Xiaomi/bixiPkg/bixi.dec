@@ -1,0 +1,11 @@
+##
+#  Copyright (c) 2026, Akenari011 / bixi-woa Project. All rights reserved.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = bixiPkg
+  PACKAGE_GUID                   = B1C10000-2505-4F12-9B1C-5849414F4D49
+  PACKAGE_VERSION                = 0.1

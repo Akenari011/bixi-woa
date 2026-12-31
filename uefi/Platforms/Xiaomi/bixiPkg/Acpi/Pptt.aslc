@@ -1,0 +1,194 @@
+/** @file
+  Processor Properties Topology Table (PPTT) for Xiaomi MIX Flip 2 (bixi / SM8750-AB).
+
+  Topology:
+    - Package (UID 0x200 -> \_SB.SYSM)
+      - Cluster 0 (UID 0x100 -> \_SB.SYSM.CLS0): 6x Oryon-M (C000..C005), 12 MiB shared L2
+      - Cluster 1 (UID 0x101 -> \_SB.SYSM.CLS1): 2x Oryon-L Prime (C006..C007), 12 MiB shared L2
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include "BixiAcpi.h"
+
+#define BIXI_CACHE_ENTRY(NextOff, SizeBytes, Sets, Ways, Alloc, CType, WPolicy, Id) \
+  {                                                                                  \
+    .Type   = EFI_ACPI_6_4_PPTT_TYPE_CACHE,                                          \
+    .Length = sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE),                            \
+    .Flags  = {                                                                      \
+      .SizePropertyValid      = 1,                                                   \
+      .NumberOfSetsValid      = 1,                                                   \
+      .AssociativityValid     = 1,                                                   \
+      .AllocationTypeValid    = 1,                                                   \
+      .CacheTypeValid         = 1,                                                   \
+      .WritePolicyValid       = 1,                                                   \
+      .LineSizeValid          = 1,                                                   \
+      .CacheIdValid           = 1                                                    \
+    },                                                                               \
+    .NextLevelOfCache = (NextOff),                                                   \
+    .Size             = (SizeBytes),                                                 \
+    .NumberOfSets     = (Sets),                                                      \
+    .Associativity    = (Ways),                                                      \
+    .Attributes       = {                                                            \
+      .AllocationType = (Alloc),                                                     \
+      .CacheType      = (CType),                                                     \
+      .WritePolicy    = (WPolicy)                                                    \
+    },                                                                               \
+    .LineSize         = 64,                                                          \
+    .CacheId          = (Id)                                                         \
+  }
+
+#pragma pack(1)
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Proc;
+  UINT32                                 Resources[1];
+} BIXI_PPTT_CLUSTER_NODE;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Proc;
+  UINT32                                 Resources[2];
+} BIXI_PPTT_CORE_NODE;
+
+typedef struct {
+  EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_HEADER  Header;
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE                        ClusterL2[2];
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE                        CoreL1I[8];
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE                        CoreL1D[8];
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR                    Package;
+  BIXI_PPTT_CLUSTER_NODE                                   Cluster0;
+  BIXI_PPTT_CLUSTER_NODE                                   Cluster1;
+  BIXI_PPTT_CORE_NODE                                      Core[8];
+} BIXI_PPTT;
+#pragma pack()
+
+STATIC_ASSERT (sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE) == 28, "ACPI 6.4 PPTT cache node size");
+
+#define BIXI_L1I_M(Uid)                                                            \
+  BIXI_CACHE_ENTRY (                                                               \
+    0, 0x00020000, 256, 8,                                                         \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_ALLOCATION_READ,                                 \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_CACHE_TYPE_INSTRUCTION,                          \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_WRITE_POLICY_WRITE_BACK,                         \
+    (0x00000100U + (Uid)))
+
+#define BIXI_L1I_L(Uid)                                                            \
+  BIXI_CACHE_ENTRY (                                                               \
+    0, 0x00030000, 512, 6,                                                         \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_ALLOCATION_READ,                                 \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_CACHE_TYPE_INSTRUCTION,                          \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_WRITE_POLICY_WRITE_BACK,                         \
+    (0x00000100U + (Uid)))
+
+#define BIXI_L1D_M(Uid)                                                            \
+  BIXI_CACHE_ENTRY (                                                               \
+    0, 0x00010000, 128, 8,                                                         \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_ALLOCATION_READ_WRITE,                           \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_CACHE_TYPE_DATA,                                 \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_WRITE_POLICY_WRITE_BACK,                         \
+    (0x00000200U + (Uid)))
+
+#define BIXI_L1D_L(Uid)                                                            \
+  BIXI_CACHE_ENTRY (                                                               \
+    0, 0x00018000, 256, 6,                                                         \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_ALLOCATION_READ_WRITE,                           \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_CACHE_TYPE_DATA,                                 \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_WRITE_POLICY_WRITE_BACK,                         \
+    (0x00000200U + (Uid)))
+
+#define BIXI_L2_CLUSTER(Idx)                                                       \
+  BIXI_CACHE_ENTRY (                                                               \
+    0, 0x00C00000, 16384, 12,                                                      \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_ALLOCATION_READ_WRITE,                           \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_CACHE_TYPE_UNIFIED,                              \
+    EFI_ACPI_6_4_CACHE_ATTRIBUTES_WRITE_POLICY_WRITE_BACK,                         \
+    (0x00000020U + (Idx)))
+
+#define BIXI_PPTT_CORE(ClusterField, Uid)                                          \
+  {                                                                                \
+    .Proc = {                                                                      \
+      .Type = EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR,                                    \
+      .Length = sizeof (BIXI_PPTT_CORE_NODE),                                      \
+      .Flags = {                                                                   \
+        .AcpiProcessorIdValid    = 1,                                              \
+        .NodeIsALeaf             = 1,                                              \
+        .IdenticalImplementation = 0                                               \
+      },                                                                           \
+      .Parent = OFFSET_OF (BIXI_PPTT, ClusterField),                               \
+      .AcpiProcessorId = (Uid),                                                    \
+      .NumberOfPrivateResources = 2                                                \
+    },                                                                             \
+    .Resources = {                                                                 \
+      OFFSET_OF (BIXI_PPTT, CoreL1I[Uid]),                                         \
+      OFFSET_OF (BIXI_PPTT, CoreL1D[Uid])                                          \
+    }                                                                              \
+  }
+
+STATIC BIXI_PPTT mPptt = {
+  .Header = {
+    .Header = BIXI_ACPI_HEADER (
+                EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_STRUCTURE_SIGNATURE,
+                BIXI_PPTT,
+                EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_REVISION)
+  },
+  .ClusterL2 = {
+    BIXI_L2_CLUSTER (0),
+    BIXI_L2_CLUSTER (1)
+  },
+  .CoreL1I = {
+    BIXI_L1I_M (0), BIXI_L1I_M (1), BIXI_L1I_M (2), BIXI_L1I_M (3),
+    BIXI_L1I_M (4), BIXI_L1I_M (5), BIXI_L1I_L (6), BIXI_L1I_L (7)
+  },
+  .CoreL1D = {
+    BIXI_L1D_M (0), BIXI_L1D_M (1), BIXI_L1D_M (2), BIXI_L1D_M (3),
+    BIXI_L1D_M (4), BIXI_L1D_M (5), BIXI_L1D_L (6), BIXI_L1D_L (7)
+  },
+  .Package = {
+    .Type                     = EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR,
+    .Length                   = sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR),
+    .Flags                    = { .PhysicalPackage = 1, .AcpiProcessorIdValid = 1 },
+    .Parent                   = 0,
+    .AcpiProcessorId          = 0x200,
+    .NumberOfPrivateResources = 0
+  },
+  .Cluster0 = {
+    .Proc = {
+      .Type                     = EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR,
+      .Length                   = sizeof (BIXI_PPTT_CLUSTER_NODE),
+      .Flags                    = { .AcpiProcessorIdValid = 1, .IdenticalImplementation = 1 },
+      .Parent                   = OFFSET_OF (BIXI_PPTT, Package),
+      .AcpiProcessorId          = 0x100,
+      .NumberOfPrivateResources = 1
+    },
+    .Resources = { OFFSET_OF (BIXI_PPTT, ClusterL2[0]) }
+  },
+  .Cluster1 = {
+    .Proc = {
+      .Type                     = EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR,
+      .Length                   = sizeof (BIXI_PPTT_CLUSTER_NODE),
+      .Flags                    = { .AcpiProcessorIdValid = 1, .IdenticalImplementation = 1 },
+      .Parent                   = OFFSET_OF (BIXI_PPTT, Package),
+      .AcpiProcessorId          = 0x101,
+      .NumberOfPrivateResources = 1
+    },
+    .Resources = { OFFSET_OF (BIXI_PPTT, ClusterL2[1]) }
+  },
+  .Core = {
+    BIXI_PPTT_CORE (Cluster0, 0),
+    BIXI_PPTT_CORE (Cluster0, 1),
+    BIXI_PPTT_CORE (Cluster0, 2),
+    BIXI_PPTT_CORE (Cluster0, 3),
+    BIXI_PPTT_CORE (Cluster0, 4),
+    BIXI_PPTT_CORE (Cluster0, 5),
+    BIXI_PPTT_CORE (Cluster1, 6),
+    BIXI_PPTT_CORE (Cluster1, 7)
+  }
+};
+
+VOID *
+EFIAPI
+ReferenceAcpiTable (
+  VOID
+  )
+{
+  return &mPptt;
+}

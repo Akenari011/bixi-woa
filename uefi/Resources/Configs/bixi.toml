@@ -1,0 +1,16 @@
+# Xiaomi MIX Flip 2 (bixi / O8, SM8750-AB) Mu-Silicium boot-shim & Android boot v4 config
+# Verified against live bixi OS4.0.4.0 stock boot header and memory map.
+
+[boot_shim]
+requires_kernel_header = true
+
+[uefi_fd]
+base = 0xA7100000
+size = 0x300000
+
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+[boot_image]
+header_version = 4

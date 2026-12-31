@@ -1,0 +1,45 @@
+# Local build trees & upstream checkouts (never commit)
+.work/
+Build/
+out/
+dist/
+*.img
+*.fd
+*.fv
+*.efi
+*.bin
+*.mbn
+*.mdt
+*.elf
+*.sys
+*.dll
+*.cat
+*.cer
+*.pfx
+*.pvk
+*.key
+*.pem
+*.wim
+*.esd
+*.vhdx
+*.vhd
+*.iso
+*.zip
+*.tar.gz
+*.tar.zst
+
+# Extracted proprietary Qualcomm / Xiaomi UEFI DXE binaries (STRICTLY NEVER COMMIT TO PUBLIC REPO)
+Binaries/
+uefi/Binaries/
+firmware/
+fw/
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+.vscode/
+*.log
+*.tmp

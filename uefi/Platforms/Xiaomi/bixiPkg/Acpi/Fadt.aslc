@@ -1,0 +1,31 @@
+/** @file
+  Fixed ACPI Description Table (FADT) for Xiaomi MIX Flip 2 (bixi / SM8750-AB).
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include "BixiAcpi.h"
+
+STATIC EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE mFadt = {
+  .Header = BIXI_ACPI_HEADER (
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE,
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_REVISION),
+  .PreferredPmProfile       = EFI_ACPI_6_4_PM_PROFILE_TABLET,
+  .IaPcBootArch             = EFI_ACPI_6_4_CMOS_RTC_NOT_PRESENT,
+  .Flags                    = (EFI_ACPI_6_4_PWR_BUTTON |
+                               EFI_ACPI_6_4_HW_REDUCED_ACPI |
+                               EFI_ACPI_6_4_LOW_POWER_S0_IDLE_CAPABLE),
+  .ArmBootArch              = EFI_ACPI_6_4_ARM_PSCI_COMPLIANT,
+  .MinorVersion             = EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_MINOR_REVISION,
+  .HypervisorVendorIdentity = SIGNATURE_64 ('Q', 'C', 'O', 'M', 0, 0, 0, 0)
+};
+
+VOID *
+EFIAPI
+ReferenceAcpiTable (
+  VOID
+  )
+{
+  return &mFadt;
+}

@@ -1,0 +1,30 @@
+## @file
+#  Xiaomi MIX Flip 2 (bixi) ResetSystemLib using PSCI SYSTEM_RESET2 warm reset
+#  to preserve ramoops DDR (0xA3500000) for PC-free debugging and crash capture.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BixiResetSystemLib
+  FILE_GUID                      = B1C10003-2505-4F12-9B1C-5849414F4D49
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = ResetSystemLib
+  LIBRARY_CLASS                  = HwResetSystemLib
+  CONSTRUCTOR                    = BixiResetSystemLibConstructor
+
+[Sources]
+  BixiResetSystemLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmMonitorLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
