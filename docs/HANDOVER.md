@@ -2,8 +2,9 @@
 
 > **交接日期**：2027-01-01  
 > **目标设备**：Xiaomi MIX Flip 2（代号 `bixi` / `O8`，型号 `2505APX7BC`，SoC `SM8750-AB` / 骁龙 8 至尊版，12 GB LPDDR5X，256 GB UFS 4.0，HyperOS `OS4.0.4.0.XOHCNXM`，KernelSU root，三绿伪回锁，双槽 TWRP，`PABL-FB v3.1.0`）  
-> **主仓库（公开）**：`https://github.com/Akenari011/bixi-woa`（基线 `6ece5a1`）  
+> **主仓库（公开）**：`https://github.com/Akenari011/bixi-woa`  
 > **私有产物仓**：`https://github.com/Akenari011/bixi-woa-builds`（仅存放含原厂 DXE 闭源二进制的镜像，严禁推公开仓）  
+> **跨会话私有协作枢纽**：`https://github.com/Akenari011/bixi-collab`（`private: true` —— 与 `bixi-ios` 会话双向互通硬件情报、共享真机原厂 `bixi_live.dts` / 10 张 QCOM ACPI 表 / OTG 探针日志、维护 `win_esp` 共享契约及 `inbox/` 异步留言板，**开工前先 pull，有突破写入 `inbox/woa-to-ios/` 并 push**）  
 > **姊妹工程参考**：
 > - `https://github.com/Akenari011/bixi-ios`（同机 iOS 26.6.2 移植，已完成四系统分区切分、`BixiBootMenu.efi` 总菜单，并实机跑通双电芯电量计、3× CS35L43 功放、WCN7860 蓝牙/电源轨、S3910 触控与 120 Hz DPU，硬件寄存器可直接横向复用）
 > - 主线 Linux 参考树：`denial-xiaomi-bixi` / `linux-perpetua`（`sm8750-xiaomi-bixi.dts`）
