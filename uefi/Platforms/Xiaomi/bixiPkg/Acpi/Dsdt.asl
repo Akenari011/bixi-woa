@@ -129,11 +129,18 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
         }
 
         /* =====================================================================
-         * UFS 4.0 Storage Controller (ufs_mem_hc @ 0x01D84000, SPI 265 -> GSI 297)
+         * UFS 4.0 Storage Controller (ufshc@1d84000, SPI 265 -> GSI 297)
+         * Verified from live bixi_live.dts:
+         *   ufs_mem  0x01D84000..0x01D87000
+         *   ice      0x01D88000..0x01DA0000
+         *   mcq_vs   0x01DA4000..0x01DA4010
+         *   mcq_sqd  0x01DA5000..0x01DA7000
+         * Exposed as contiguous 0x23000 BAR under QCOM24A5 for Windows inbox
+         * storufs.sys (apps_smmu SID 0x60 CB0 1:1 HLOS RAM identity preserved).
          * ===================================================================== */
         Device (UFS0)
         {
-            Name (_HID, "BIXI8750")
+            Name (_HID, "QCOM24A5")
             Name (_UID, 0)
             Name (_CCA, 1)
             Name (_S0W, 3)
@@ -141,8 +148,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
 
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x01D84000, 0x00003000)
-                Memory32Fixed (ReadWrite, 0x01DA0000, 0x00015000)
+                Memory32Fixed (ReadWrite, 0x01D84000, 0x00023000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
                 {
                     297
@@ -151,8 +157,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
 
             Device (DEV0)
             {
-                Name (_ADR, 0)
-                Name (_RMV, 0)
+                Name (_ADR, 0x08)
+                Method (_RMV, 0, NotSerialized) { Return (0) }
             }
         }
 

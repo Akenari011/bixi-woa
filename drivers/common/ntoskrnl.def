@@ -12,6 +12,7 @@ EXPORTS
     KeDelayExecutionThread
     KeInitializeEvent
     KeInitializeSpinLock
+    KeIpiGenericCall
     KeQuerySystemTimePrecise
     KeReleaseSpinLock
     KeSetEvent

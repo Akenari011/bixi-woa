@@ -159,6 +159,202 @@ static int cmd_inject_cert(const char *sw_path, const char *thumb, const char *b
     return rc ? 1 : 0;
 }
 
+static int parse_hex16(const char *s, uint8_t out[16]) {
+    if (!s || strlen(s) != 32) return -1;
+    for (int i = 0; i < 16; i++) {
+        unsigned v = 0;
+        if (sscanf(s + i * 2, "%2x", &v) != 1) return -1;
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static int set_utf16_str(hive_h *h, hive_node_h node, const char *key, hive_type t, const char *ascii) {
+    size_t n = strlen(ascii);
+    uint8_t *buf = (uint8_t *)calloc(n + 1, 2);
+    if (!buf) return -1;
+    for (size_t i = 0; i < n; i++) {
+        buf[i * 2] = (uint8_t)ascii[i];
+    }
+    hive_set_value v;
+    v.key = (char *)key;
+    v.t = t;
+    v.len = (n + 1) * 2;
+    v.value = (char *)buf;
+    int rc = hivex_node_set_value(h, node, &v, 0);
+    free(buf);
+    return rc == 0 ? 0 : -1;
+}
+
+static int set_dword(hive_h *h, hive_node_h node, const char *key, uint32_t val) {
+    uint8_t le[4] = {
+        (uint8_t)(val & 0xFFU),
+        (uint8_t)((val >> 8) & 0xFFU),
+        (uint8_t)((val >> 16) & 0xFFU),
+        (uint8_t)((val >> 24) & 0xFFU)
+    };
+    hive_set_value v = { (char *)key, hive_t_REG_DWORD, 4, (char *)le };
+    return hivex_node_set_value(h, node, &v, 0) == 0 ? 0 : -1;
+}
+
+static int set_bcd_elem_bin(hive_h *h, hive_node_h elems, const char *elem, const uint8_t *data, size_t len) {
+    hive_node_h el = ensure_child(h, elems, elem);
+    if (!el) return -1;
+    return set_binary_value(h, el, "Element", data, len);
+}
+
+static int set_bcd_elem_sz(hive_h *h, hive_node_h elems, const char *elem, const char *ascii) {
+    hive_node_h el = ensure_child(h, elems, elem);
+    if (!el) return -1;
+    return set_utf16_str(h, el, "Element", hive_t_REG_SZ, ascii);
+}
+
+static void delete_child_if_present(hive_h *h, hive_node_h parent, const char *name) {
+    hive_node_h c = hivex_node_get_child(h, parent, name);
+    if (c != 0) {
+        (void)hivex_node_delete_child(h, c);
+    }
+}
+
+static void build_gpt_part_dev(uint8_t out[88], const uint8_t disk_guid[16], const uint8_t part_guid[16]) {
+    memset(out, 0, 88);
+    out[0x10] = 0x06; /* QUALIFIED_PARTITION_DEVICE */
+    out[0x18] = 0x48; /* Payload size = 72 bytes */
+    memcpy(out + 0x20, part_guid, 16);
+    /* +0x34 PartitionStyle = 0 (GPT) */
+    memcpy(out + 0x38, disk_guid, 16);
+}
+
+static int cmd_make_os_bcd(const char *bcd_path, const char *disk_hex,
+                           const char *os_hex, const char *esp_hex, const char *locale)
+{
+    uint8_t disk_g[16], os_g[16], esp_g[16];
+    if (parse_hex16(disk_hex, disk_g) != 0 ||
+        parse_hex16(os_hex, os_g) != 0 ||
+        parse_hex16(esp_hex, esp_g) != 0) {
+        fprintf(stderr, "[ERROR] GUID arguments must be 32-char raw hex\n");
+        return 1;
+    }
+
+    uint8_t os_dev[88], esp_dev[88];
+    build_gpt_part_dev(os_dev, disk_g, os_g);
+    build_gpt_part_dev(esp_dev, disk_g, esp_g);
+
+    hive_h *h = hivex_open(bcd_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", bcd_path, strerror(errno));
+        return 1;
+    }
+
+    hive_node_h objects = hivex_node_get_child(h, hivex_root(h), "Objects");
+    if (!objects) {
+        hivex_close(h);
+        return 1;
+    }
+
+    const uint8_t one = 1, zero = 0;
+    const uint8_t u64_zero[8] = {0};
+    const uint8_t u64_one[8]  = {1, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t u64_two[8]  = {2, 0, 0, 0, 0, 0, 0, 0};
+    int rc = 0;
+
+    /* 1. Configure {bootmgr} */
+    hive_node_h mgr = hivex_node_get_child(h, objects, "{9dea862c-5cdd-4e70-acc1-f32b344d4795}");
+    hive_node_h mgr_el = mgr ? ensure_child(h, mgr, "Elements") : 0;
+    if (!mgr_el) {
+        rc = 1;
+    } else {
+        rc |= set_bcd_elem_bin(h, mgr_el, "11000001", esp_dev, sizeof(esp_dev));
+        rc |= set_bcd_elem_sz(h, mgr_el, "12000002", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+        rc |= set_bcd_elem_sz(h, mgr_el, "12000005", locale);
+        rc |= set_bcd_elem_bin(h, mgr_el, "16000048", &one, 1);
+        rc |= set_bcd_elem_bin(h, mgr_el, "16000049", &one, 1);
+        rc |= set_bcd_elem_bin(h, mgr_el, "25000004", u64_two, 8);
+    }
+
+    /* 2. Configure default OS Loader {7619dcc9-fafe-11d9-b411-000476eba25f} for win_os */
+    hive_node_h ldr = hivex_node_get_child(h, objects, "{7619dcc9-fafe-11d9-b411-000476eba25f}");
+    hive_node_h ldr_el = ldr ? ensure_child(h, ldr, "Elements") : 0;
+    if (!ldr_el) {
+        rc = 1;
+    } else {
+        /* Remove WinPE-specific flags from template BCD */
+        delete_child_if_present(h, ldr_el, "26000022"); /* WinPEMode */
+        delete_child_if_present(h, ldr_el, "26000010"); /* DetectHal */
+        delete_child_if_present(h, ldr_el, "250000c2");
+        delete_child_if_present(h, ldr_el, "260000b0");
+
+        rc |= set_bcd_elem_bin(h, ldr_el, "11000001", os_dev, sizeof(os_dev));
+        rc |= set_bcd_elem_bin(h, ldr_el, "21000001", os_dev, sizeof(os_dev));
+        rc |= set_bcd_elem_sz(h, ldr_el, "12000002", "\\Windows\\system32\\winload.efi");
+        rc |= set_bcd_elem_sz(h, ldr_el, "12000004", "Windows 11 ARM64 (MIX Flip 2)");
+        rc |= set_bcd_elem_sz(h, ldr_el, "12000005", locale);
+        rc |= set_bcd_elem_sz(h, ldr_el, "22000002", "\\Windows");
+        rc |= set_bcd_elem_bin(h, ldr_el, "16000048", &one, 1);
+        rc |= set_bcd_elem_bin(h, ldr_el, "16000049", &one, 1);
+        rc |= set_bcd_elem_bin(h, ldr_el, "16000009", &zero, 1);     /* recoveryenabled = No */
+        rc |= set_bcd_elem_bin(h, ldr_el, "25000020", u64_zero, 8);  /* nx = OptIn */
+        rc |= set_bcd_elem_bin(h, ldr_el, "250000e0", u64_one, 8);   /* bootstatuspolicy = IgnoreAllFailures */
+        rc |= set_bcd_elem_bin(h, ldr_el, "250000f0", u64_zero, 8);  /* hypervisorlaunchtype = Off */
+    }
+
+    delete_child_if_present(h, objects, "{7619dcc8-fafe-11d9-b411-000476eba25f}");
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", bcd_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        printf("  [OK] Configured UEFI GPT OS BCD (%s, locale=%s)\n", bcd_path, locale);
+    }
+    return rc ? 1 : 0;
+}
+
+static int cmd_prep_system(const char *sys_path) {
+    hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+    hive_node_h root = hivex_root(h);
+    hive_node_h cs = hivex_node_get_child(h, root, "ControlSet001");
+    if (!cs) cs = ensure_child(h, root, "ControlSet001");
+
+    int rc = 0;
+    hive_node_h ctrl = cs ? ensure_child(h, cs, "Control") : 0;
+    hive_node_h pwr  = ctrl ? ensure_child(h, ctrl, "Power") : 0;
+    hive_node_h crsh = ctrl ? ensure_child(h, ctrl, "CrashControl") : 0;
+    hive_node_h svcs = cs ? ensure_child(h, cs, "Services") : 0;
+    hive_node_h ufs  = svcs ? ensure_child(h, svcs, "BixiUfsAdapt") : 0;
+
+    if (!pwr || !crsh || !ufs) {
+        rc = 1;
+    } else {
+        rc |= set_dword(h, pwr, "HibernateEnabled", 0);
+        rc |= set_dword(h, pwr, "HibernateEnabledDefault", 0);
+        rc |= set_dword(h, crsh, "AutoReboot", 0);
+        rc |= set_dword(h, crsh, "DisplayParameters", 1);
+        rc |= set_dword(h, crsh, "CrashDumpEnabled", 3);
+
+        rc |= set_dword(h, ufs, "Type", 1);          /* SERVICE_KERNEL_DRIVER */
+        rc |= set_dword(h, ufs, "Start", 1);         /* SERVICE_SYSTEM_START */
+        rc |= set_dword(h, ufs, "ErrorControl", 0);  /* SERVICE_ERROR_IGNORE */
+        rc |= set_utf16_str(h, ufs, "ImagePath", hive_t_REG_EXPAND_SZ, "System32\\drivers\\BixiUfsAdapt.sys");
+        rc |= set_utf16_str(h, ufs, "DisplayName", hive_t_REG_SZ, "bixi-woa UFS 4.0 HS-Gear5 Link Equalization");
+    }
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", sys_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        printf("  [OK] Configured SYSTEM hive (Hibernate=0, CrashControl, BixiUfsAdapt=SYSTEM_START)\n");
+    }
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "patch-bcd") == 0) {
         return cmd_patch_bcd(argv[2]);
@@ -166,10 +362,19 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "inject-cert") == 0) {
         return cmd_inject_cert(argv[2], argv[3], argv[4]);
     }
+    if ((argc == 6 || argc == 7) && strcmp(argv[1], "make-os-bcd") == 0) {
+        const char *loc = (argc == 7) ? argv[6] : "en-US";
+        return cmd_make_os_bcd(argv[2], argv[3], argv[4], argv[5], loc);
+    }
+    if (argc == 3 && strcmp(argv[1], "prep-system") == 0) {
+        return cmd_prep_system(argv[2]);
+    }
     fprintf(stderr,
             "Usage:\n"
             "  %s patch-bcd <BCD>\n"
-            "  %s inject-cert <SOFTWARE> <SHA1_THUMB> <regblob>\n",
-            argv[0], argv[0]);
+            "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
+            "  %s inject-cert <SOFTWARE> <SHA1_THUMB> <regblob>\n"
+            "  %s prep-system <SYSTEM>\n",
+            argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

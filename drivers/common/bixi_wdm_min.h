@@ -517,9 +517,12 @@ static inline VOID InitializeObjectAttributes(
     p->SecurityQualityOfService = NULL;
 }
 
+typedef ULONG_PTR (*PKIPI_BROADCAST_WORKER)(ULONG_PTR Argument);
+
 /* Kernel imports from ntoskrnl.exe */
 DECLSPEC_IMPORT PVOID NTAPI MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes, MEMORY_CACHING_TYPE CacheType);
 DECLSPEC_IMPORT VOID NTAPI MmUnmapIoSpace(PVOID BaseAddress, SIZE_T NumberOfBytes);
+DECLSPEC_IMPORT ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER BroadcastFunction, ULONG_PTR Context);
 DECLSPEC_IMPORT NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 DECLSPEC_IMPORT VOID NTAPI KeStallExecutionProcessor(ULONG MicroSeconds);
 DECLSPEC_IMPORT VOID NTAPI KeInitializeSpinLock(PKSPIN_LOCK SpinLock);

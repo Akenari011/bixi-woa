@@ -1,0 +1,446 @@
+#!/system/bin/sh
+# bixi-woa Stage 3A: Pure On-Phone Zero-OTG Windows 11 ARM64 Direct Installer
+#
+# Installs full Windows 11 ARM64 directly from a local .iso / install.wim / install.esd
+# on the phone (/sdcard/Download/) onto sda38 (win_os, NTFS 4K) and configures UEFI boot
+# under sda35 (win_esp:\EFI\Microsoft\ + win_esp:\EFI\bixi-woa\BixiWoaLoader.efi).
+#
+# Safety & Bootloader Lock Guarantees:
+#   - Designed for BL-locked (三绿伪回锁) MIX Flip 2 with existing PABL-FB v3.1.0 + BixiBootMenu.efi.
+#   - ZERO modifications to UFS GPT partition table, PABL/boot/uefi/LUN4, /dev/logfs,
+#     or Android / iOS / macOS partitions (sda34, sda36, sda37, sda39, sda40).
+#   - NEVER touches /dev/logfs/EFI/BOOT/BOOTAA64.EFI, win_esp:\EFI\BOOT\BOOTAA64.EFI,
+#     or win_esp:\EFI\bixi-ios\*, and verifies BOOTAA64.EFI SHA-256 before and after.
+#   - 100% userspace NTFS formatting, WIM deployment (full Security Descriptors/ACLs/Reparse Points),
+#     offline registry hive configuration, and UEFI GPT BCD generation — no kernel NTFS driver,
+#     no loop mount, no Termux, no PC, and no OTG peripherals required.
+#
+# Usage:
+#   sh install_win11_phone.sh [/sdcard/Download/Win11_Arm64.iso|install.wim|install.esd] [--index N] [--locale zh-CN|en-US]
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+set -eu
+
+if [ "$(id -u)" != "0" ]; then
+  echo "[ERROR] 请在手机端使用 root 权限运行本脚本 (su -c ...)"
+  exit 1
+fi
+
+IMG_PATH=""
+REQ_INDEX=""
+REQ_LOCALE=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --index)
+      REQ_INDEX="$2"
+      shift 2
+      ;;
+    --locale)
+      REQ_LOCALE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "用法: sh $0 [/sdcard/Download/Win11_Arm64.iso|install.wim|install.esd] [--index N] [--locale zh-CN|en-US]"
+      exit 0
+      ;;
+    *)
+      if [ -z "${IMG_PATH}" ]; then
+        IMG_PATH="$1"
+        shift
+      else
+        echo "[ERROR] 未知参数: $1"
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+if [ -z "${IMG_PATH}" ]; then
+  FOUND_CNT=0
+  FOUND_LAST=""
+  for cand in /sdcard/Download/*.iso /sdcard/Download/*.ISO /sdcard/Download/install.wim /sdcard/Download/install.esd; do
+    if [ -f "$cand" ]; then
+      FOUND_CNT=$((FOUND_CNT + 1))
+      FOUND_LAST="$cand"
+    fi
+  done
+  if [ "${FOUND_CNT}" -eq 1 ]; then
+    IMG_PATH="${FOUND_LAST}"
+    echo "[自动发现镜像] ${IMG_PATH}"
+  else
+    echo "[ERROR] 请指定手机上的 Windows 11 ARM64 .iso / install.wim / install.esd 文件路径。"
+    echo "示例: sh $0 /sdcard/Download/Win11_24H2_Chinese_Simplified_Arm64.iso"
+    if [ "${FOUND_CNT}" -gt 1 ]; then
+      echo "当前 /sdcard/Download 下检测到多个候选镜像："
+      ls -lh /sdcard/Download/*.iso /sdcard/Download/*.ISO /sdcard/Download/install.* 2>/dev/null || true
+    fi
+    exit 1
+  fi
+fi
+
+if [ ! -f "${IMG_PATH}" ]; then
+  echo "[ERROR] 找不到镜像文件: ${IMG_PATH}"
+  exit 1
+fi
+
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.0-stage3a-ufs}"
+GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
+GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
+MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
+
+LUN0_DEV="${BIXI_TEST_LUN0_DEV:-/dev/block/sda}"
+WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
+WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
+
+MS_CACHE="${BIXI_MS_CACHE:-/data/local/tmp/bixi_ms_cache}"
+WOA_CACHE="${BIXI_WOA_CACHE:-/data/local/tmp/bixi_woa_cache/${RELEASE_TAG}}"
+STAGE="${BIXI_STAGE_DIR:-/data/local/tmp/bixi_win11_install_stage}"
+ESP_MNT="${BIXI_ESP_MNT:-/data/local/tmp/bixi_esp_mnt}"
+
+CAB_BIN="${MS_CACHE}/cabextract"
+WINGPT_BIN="${WOA_CACHE}/bixi-wingpt-arm64-static"
+HIVE_BIN="${WOA_CACHE}/bixi-hivepatch-arm64-static"
+BSDTAR_BIN="${WOA_CACHE}/bsdtar-arm64-static"
+MKNTFS_BIN="${WOA_CACHE}/mkntfs-arm64-static"
+NTFSCP_BIN="${WOA_CACHE}/ntfscp-arm64-static"
+NTFSLS_BIN="${WOA_CACHE}/ntfsls-arm64-static"
+WIM_NTFS_BIN="${WOA_CACHE}/wimlib-imagex-ntfs-arm64-static"
+
+SHA_CAB_BIN="d5a7d0e30f073a5a6a534e0fce323f491f09cf2c7482e9f9aa0dcb4e5ba1ef5e"
+CAB_BCD="13334584cdbf659a8dd105fc34851ea3.cab"
+SHA_CAB_BCD="9373cdbf85d192437b2b7f8fd003ba5e97c9c4265b568d26ef63a2d94034abfb"
+SHA_BCD_FILE="18582af647e3d089ff560500fa90ac8bf3cd55ba56011ed9707647f73bfa6e6c"
+
+CI_PINNED_CERT_THUMB="__CI_CERT_THUMB__"
+SHA_MANIFEST_FILE="${WOA_CACHE}/SHA256SUMS.txt"
+
+TEMP_WIM=""
+cleanup() {
+  if awk -v m="${ESP_MNT}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+    sync
+    umount "${ESP_MNT}" 2>/dev/null || true
+  fi
+  if [ -n "${TEMP_WIM}" ] && [ -f "${TEMP_WIM}" ]; then
+    rm -f "${TEMP_WIM}" 2>/dev/null || true
+  fi
+  rm -rf "${STAGE}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+sha256_of() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+verify_sha() {
+  file="$1"
+  expect="$2"
+  got="$(sha256_of "$file")"
+  if [ "$got" != "$expect" ]; then
+    echo "[ERROR] SHA-256 校验失败: $file"
+    echo "  预期: $expect"
+    echo "  实际: $got"
+    exit 1
+  fi
+}
+
+load_release_manifest() {
+  if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/SHA256SUMS.txt" ]; then
+    cp -f "${BIXI_LOCAL_ASSET_DIR}/SHA256SUMS.txt" "${SHA_MANIFEST_FILE}"
+  else
+    curl -fsSL "${GH_BASE}/SHA256SUMS.txt" -o "${SHA_MANIFEST_FILE}"
+  fi
+  case "${CI_PINNED_CERT_THUMB}" in
+    __CI_*|"")
+      if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/bixi_testsign.sha1" ]; then
+        CERT_THUMB="$(tr -d ' \r\n' < "${BIXI_LOCAL_ASSET_DIR}/bixi_testsign.sha1")"
+      else
+        CERT_THUMB="$(curl -fsSL "${GH_BASE}/bixi_testsign.sha1" | tr -d ' \r\n')"
+      fi
+      ;;
+    *)
+      CERT_THUMB="${CI_PINNED_CERT_THUMB}"
+      ;;
+  esac
+  if [ "${#CERT_THUMB}" -ne 40 ]; then
+    echo "[ERROR] 无效的驱动签名证书指纹: ${CERT_THUMB}"
+    exit 1
+  fi
+}
+
+manifest_sha() {
+  asset="$1"
+  val="$(awk -v a="${asset}" '$2==a || $2==("*"a) {print $1; exit}' "${SHA_MANIFEST_FILE}")"
+  if [ "${#val}" -ne 64 ]; then
+    echo "[ERROR] SHA256SUMS.txt 中未找到资产校验值: ${asset}" >&2
+    exit 1
+  fi
+  printf '%s' "${val}"
+}
+
+fetch_cached() {
+  url="$1"
+  dest="$2"
+  expect="$3"
+  base="$(basename "$dest")"
+  if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$expect" ]; then
+    echo "  [缓存命中] ${base}"
+    return 0
+  fi
+  if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/${base}" ]; then
+    cp -f "${BIXI_LOCAL_ASSET_DIR}/${base}" "${dest}.tmp"
+    verify_sha "${dest}.tmp" "$expect"
+    mv -f "${dest}.tmp" "$dest"
+    echo "  [本地载入] ${base}"
+    return 0
+  fi
+  echo "  [下载] ${base}..."
+  curl -fL --progress-bar "$url" -o "${dest}.tmp"
+  verify_sha "${dest}.tmp" "$expect"
+  mv -f "${dest}.tmp" "$dest"
+}
+
+echo "=================================================================="
+echo " bixi-woa Stage 3A: 纯手机端零 OTG Windows 11 ARM64 全自动安装器"
+echo "=================================================================="
+echo " 输入镜像: ${IMG_PATH}"
+
+mkdir -p "${MS_CACHE}" "${WOA_CACHE}" "${ESP_MNT}"
+rm -rf "${STAGE}"
+mkdir -p "${STAGE}/boot_extract" "${STAGE}/bcd_ext"
+
+echo "[1/8] 获取并校验 GitHub Actions 构建的 Stage 3A 静态部署工具与驱动资产..."
+load_release_manifest
+SHA_LOADER="$(manifest_sha BixiWoaLoader.efi)"
+
+fetch_cached "${GH_BASE_V025}/cabextract-1.11-arm64-static" "${CAB_BIN}"                         "${SHA_CAB_BIN}"
+fetch_cached "${MS_BASE}/${CAB_BCD}"                        "${MS_CACHE}/${CAB_BCD}"             "${SHA_CAB_BCD}"
+fetch_cached "${GH_BASE}/BixiWoaLoader.efi"                 "${WOA_CACHE}/BixiWoaLoader.efi"     "${SHA_LOADER}"
+fetch_cached "${GH_BASE}/bixi-wingpt-arm64-static"          "${WINGPT_BIN}"                      "$(manifest_sha bixi-wingpt-arm64-static)"
+fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"       "${HIVE_BIN}"                        "$(manifest_sha bixi-hivepatch-arm64-static)"
+fetch_cached "${GH_BASE}/bsdtar-arm64-static"               "${BSDTAR_BIN}"                      "$(manifest_sha bsdtar-arm64-static)"
+fetch_cached "${GH_BASE}/mkntfs-arm64-static"               "${MKNTFS_BIN}"                      "$(manifest_sha mkntfs-arm64-static)"
+fetch_cached "${GH_BASE}/ntfscp-arm64-static"               "${NTFSCP_BIN}"                      "$(manifest_sha ntfscp-arm64-static)"
+fetch_cached "${GH_BASE}/ntfsls-arm64-static"               "${NTFSLS_BIN}"                      "$(manifest_sha ntfsls-arm64-static)"
+fetch_cached "${GH_BASE}/wimlib-imagex-ntfs-arm64-static"   "${WIM_NTFS_BIN}"                    "$(manifest_sha wimlib-imagex-ntfs-arm64-static)"
+fetch_cached "${GH_BASE}/BixiUfsAdapt.sys"                  "${WOA_CACHE}/BixiUfsAdapt.sys"      "$(manifest_sha BixiUfsAdapt.sys)"
+fetch_cached "${GH_BASE}/BixiTouchS3910.sys"                "${WOA_CACHE}/BixiTouchS3910.sys"    "$(manifest_sha BixiTouchS3910.sys)"
+fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                "${WOA_CACHE}/BixiTouchS3910.inf"    "$(manifest_sha BixiTouchS3910.inf)"
+fetch_cached "${GH_BASE}/BixiTouchS3910.cat"                "${WOA_CACHE}/BixiTouchS3910.cat"    "$(manifest_sha BixiTouchS3910.cat)"
+fetch_cached "${GH_BASE}/bixi_testsign.cer"                 "${WOA_CACHE}/bixi_testsign.cer"     "$(manifest_sha bixi_testsign.cer)"
+fetch_cached "${GH_BASE}/bixi_testsign.regblob"             "${WOA_CACHE}/bixi_testsign.regblob" "$(manifest_sha bixi_testsign.regblob)"
+fetch_cached "${GH_BASE}/SetupComplete.cmd"                 "${WOA_CACHE}/SetupComplete.cmd"     "$(manifest_sha SetupComplete.cmd)"
+fetch_cached "${GH_BASE}/unattend_template.xml"             "${WOA_CACHE}/unattend_template.xml" "$(manifest_sha unattend_template.xml)"
+
+chmod 0755 "${CAB_BIN}" "${WINGPT_BIN}" "${HIVE_BIN}" "${BSDTAR_BIN}" "${MKNTFS_BIN}" "${NTFSCP_BIN}" "${NTFSLS_BIN}" "${WIM_NTFS_BIN}"
+
+echo "[2/8] 严格校验 LUN0 GPT 分区归属与现网四系统引导安全边界..."
+if [ ! -e "${WIN_ESP_LINK}" ] || [ ! -e "${WIN_OS_LINK}" ]; then
+  echo "[ERROR] 未检测到 ${WIN_ESP_LINK} 或 ${WIN_OS_LINK}，请确认已完成分区。"
+  exit 1
+fi
+
+GPT_INFO="$("${WINGPT_BIN}" inspect "${LUN0_DEV}")"
+eval "${GPT_INFO}"
+
+WIN_ESP_DEV="$(readlink -f "${WIN_ESP_LINK}")"
+WIN_OS_DEV="$(readlink -f "${WIN_OS_LINK}")"
+EXPECT_ESP_DEV="${BIXI_EXPECT_ESP_DEV:-/dev/block/sda${WIN_ESP_INDEX}}"
+EXPECT_OS_DEV="${BIXI_EXPECT_OS_DEV:-/dev/block/sda${WIN_OS_INDEX}}"
+
+if [ "${WIN_ESP_DEV}" != "${EXPECT_ESP_DEV}" ]; then
+  echo "[ERROR] win_esp 软链接 (${WIN_ESP_DEV}) 与 GPT 分区号 (${EXPECT_ESP_DEV}) 不一致，中止！"
+  exit 1
+fi
+if [ "${WIN_OS_DEV}" != "${EXPECT_OS_DEV}" ]; then
+  echo "[ERROR] win_os 软链接 (${WIN_OS_DEV}) 与 GPT 分区号 (${EXPECT_OS_DEV}) 不一致，中止！"
+  exit 1
+fi
+if awk -v d="${WIN_OS_DEV}" '$1==d {found=1} END{exit !found}' /proc/mounts; then
+  echo "[ERROR] ${WIN_OS_DEV} 当前处于挂载状态，请先卸载后重试！"
+  exit 1
+fi
+if awk -v d="${WIN_ESP_DEV}" '$1==d {found=1} END{exit !found}' /proc/mounts; then
+  echo "[ERROR] ${WIN_ESP_DEV} 当前处于挂载状态，请先卸载后重试！"
+  exit 1
+fi
+
+# Verify win_esp contains existing quad-boot master menu BixiBootMenu.efi before doing any work
+mount -t vfat "${WIN_ESP_DEV}" "${ESP_MNT}"
+if [ ! -f "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" ]; then
+  echo "[ERROR] 未检测到 win_esp:\EFI\BOOT\BOOTAA64.EFI (BixiBootMenu.efi)，拒绝继续以保护引导！"
+  exit 1
+fi
+BOOTMENU_SHA_INIT="$(sha256_of "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI")"
+umount "${ESP_MNT}"
+
+echo "  [安全通过] win_esp=${WIN_ESP_DEV} (idx=${WIN_ESP_INDEX}, $((WIN_ESP_BYTES / 1048576)) MiB)"
+echo "  [安全通过] win_os =${WIN_OS_DEV} (idx=${WIN_OS_INDEX}, $((WIN_OS_BYTES / 1073741824)) GiB)"
+echo "  [安全通过] BixiBootMenu.efi sha256=${BOOTMENU_SHA_INIT} (全程只读保护)"
+
+echo "[3/8] 解析安装源镜像 (免 loop 挂载支持 >4 GiB UDF ISO / WIM / ESD)..."
+WIM_SRC="${IMG_PATH}"
+case "${IMG_PATH}" in
+  *.iso|*.ISO)
+    ISO_ENTRY="$("${BSDTAR_BIN}" -tf "${IMG_PATH}" | grep -iE '^sources/install\.(wim|esd)$' | head -n 1 || true)"
+    if [ -z "${ISO_ENTRY}" ]; then
+      echo "[ERROR] 在 ISO (${IMG_PATH}) 中未找到 sources/install.wim 或 sources/install.esd！"
+      exit 1
+    fi
+    STAGE_PARENT="$(dirname "${STAGE}")"
+    FREE_KB="$(df -Pk "${STAGE_PARENT}" | awk 'NR==2 {print $4}')"
+    if [ -n "${FREE_KB}" ] && [ "${FREE_KB}" -lt 6291456 ]; then
+      echo "[ERROR] ${STAGE_PARENT} 剩余空间不足 6 GiB ($((FREE_KB / 1048576)) GiB)，无法解包 ISO 内的 ${ISO_ENTRY}。"
+      echo "        建议清理空间，或直接提供解包后的 install.wim / install.esd。"
+      exit 1
+    fi
+    TEMP_WIM="${STAGE_PARENT}/bixi_extracted_install.wim"
+    echo "  正在从 UDF ISO 流式提取 ${ISO_ENTRY} -> ${TEMP_WIM} (耗时约 20~45 秒)..."
+    "${BSDTAR_BIN}" -xOf "${IMG_PATH}" "${ISO_ENTRY}" > "${TEMP_WIM}"
+    WIM_SRC="${TEMP_WIM}"
+    ;;
+esac
+
+WIM_INFO_ALL="$("${WIM_NTFS_BIN}" info "${WIM_SRC}")"
+if [ -n "${REQ_INDEX}" ]; then
+  WIM_INDEX="${REQ_INDEX}"
+else
+  # Prefer Windows 11 Pro / 专业版 when present; otherwise default to index 1
+  WIM_INDEX="$(printf '%s\n' "${WIM_INFO_ALL}" | awk '
+    /^Index:[ \t]+/ { idx = $2 }
+    /^(Name|Display Name):[ \t]+/ {
+      line = tolower($0)
+      if ((index(line, "pro") > 0 && index(line, "education") == 0 && index(line, "workstation") == 0) ||
+          index($0, "专业版") > 0) {
+        if (best == "") best = idx
+      }
+    }
+    END { if (best != "") print best; else print "1" }
+  ')"
+fi
+
+WIM_INFO_ONE="$("${WIM_NTFS_BIN}" info "${WIM_SRC}" "${WIM_INDEX}")"
+WIM_ARCH="$(printf '%s\n' "${WIM_INFO_ONE}" | awk -F: '/^Architecture:/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+WIM_NAME="$(printf '%s\n' "${WIM_INFO_ONE}" | awk -F: '/^Name:/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+DET_LOCALE="$(printf '%s\n' "${WIM_INFO_ONE}" | awk -F: '/^Default Language:/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+
+if [ -n "${WIM_ARCH}" ] && [ "${WIM_ARCH}" != "ARM64" ] && [ "${WIM_ARCH}" != "arm64" ]; then
+  echo "[ERROR] 所选镜像架构为 ${WIM_ARCH}，并非 ARM64！请使用 Windows 11 ARM64 镜像。"
+  exit 1
+fi
+
+if [ -n "${REQ_LOCALE}" ]; then
+  WIN_LOCALE="${REQ_LOCALE}"
+elif [ -n "${DET_LOCALE}" ]; then
+  WIN_LOCALE="${DET_LOCALE}"
+else
+  WIN_LOCALE="zh-CN"
+fi
+
+echo "  [选定版本] Index=${WIM_INDEX} (${WIM_NAME:-Windows 11 ARM64}), Arch=${WIM_ARCH:-ARM64}, Locale=${WIN_LOCALE}"
+
+echo "[4/8] 预提取 UEFI BootMgr 与离线注册表配置单元 (SOFTWARE / SYSTEM)..."
+"${WIM_NTFS_BIN}" extract "${WIM_SRC}" "${WIM_INDEX}" \
+  /Windows/Boot/EFI \
+  /Windows/Boot/Fonts \
+  /Windows/Boot/Resources \
+  /Windows/System32/config/SOFTWARE \
+  /Windows/System32/config/SYSTEM \
+  --dest-dir="${STAGE}/boot_extract" \
+  --preserve-dir-structure \
+  --no-acls --no-attributes --nullglob >/dev/null
+
+if [ ! -f "${STAGE}/boot_extract/Windows/Boot/EFI/bootmgfw.efi" ] || \
+   [ ! -f "${STAGE}/boot_extract/Windows/System32/config/SOFTWARE" ] || \
+   [ ! -f "${STAGE}/boot_extract/Windows/System32/config/SYSTEM" ]; then
+  echo "[ERROR] 从 WIM 提取 bootmgfw.efi 或 SOFTWARE/SYSTEM 注册表失败！"
+  exit 1
+fi
+
+echo "[5/8] 快速格式化 ${WIN_OS_DEV} (NTFS, 扇区=${SECTOR_SIZE}B, 簇=4096B, 卷标=BIXI_WIN)..."
+"${MKNTFS_BIN}" -F -Q -s "${SECTOR_SIZE}" -c 4096 -L BIXI_WIN "${WIN_OS_DEV}" >/dev/null
+
+echo "[6/8] 直接通过 libntfs-3g 展开 Windows 11 ARM64 至 ${WIN_OS_DEV} (完整保留 NTFS 权限/ACL/符号链接)..."
+"${WIM_NTFS_BIN}" apply "${WIM_SRC}" "${WIM_INDEX}" "${WIN_OS_DEV}"
+
+if [ -n "${TEMP_WIM}" ] && [ -f "${TEMP_WIM}" ]; then
+  rm -f "${TEMP_WIM}"
+  TEMP_WIM=""
+  echo "  [清理] 已释放临时提取的 ISO WIM 缓存文件"
+fi
+
+echo "[7/8] 离线配置注册表并注入 BixiUfsAdapt (HS-Gear5) + S3910 触控 + 零 OTG 自动应答..."
+SW_HIVE="${STAGE}/boot_extract/Windows/System32/config/SOFTWARE"
+SYS_HIVE="${STAGE}/boot_extract/Windows/System32/config/SYSTEM"
+
+"${HIVE_BIN}" inject-cert "${SW_HIVE}" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
+"${HIVE_BIN}" prep-system "${SYS_HIVE}"
+
+sed "s/__BIXI_LOCALE__/${WIN_LOCALE}/g" "${WOA_CACHE}/unattend_template.xml" > "${STAGE}/unattend.xml"
+
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SW_HIVE}"                         /Windows/System32/config/SOFTWARE
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SYS_HIVE}"                        /Windows/System32/config/SYSTEM
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiUfsAdapt.sys"      /Windows/System32/drivers/BixiUfsAdapt.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/bixi_testsign.cer"     /Windows/Temp/bixi_testsign.cer
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/Temp/BixiTouchS3910.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.inf"    /Windows/Temp/BixiTouchS3910.inf
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.cat"    /Windows/Temp/BixiTouchS3910.cat
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/SetupComplete.cmd"     /Windows/Temp/BixiFirstBoot.cmd
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/unattend.xml"              /Windows/System32/Sysprep/unattend.xml
+if "${NTFSLS_BIN}" -f -p /Windows/Panther "${WIN_OS_DEV}" >/dev/null 2>&1; then
+  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/unattend.xml"            /Windows/Panther/unattend.xml
+fi
+blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
+
+echo "[8/8] 配置 win_esp:\EFI\Microsoft\Boot\BCD 与 win_esp:\EFI\bixi-woa\BixiWoaLoader.efi..."
+"${CAB_BIN}" -q -d "${STAGE}/bcd_ext" -F filf6356703147169a9a35ca5b2c66bd584 "${MS_CACHE}/${CAB_BCD}"
+verify_sha "${STAGE}/bcd_ext/filf6356703147169a9a35ca5b2c66bd584" "${SHA_BCD_FILE}"
+cp -f "${STAGE}/bcd_ext/filf6356703147169a9a35ca5b2c66bd584" "${STAGE}/BCD"
+"${HIVE_BIN}" make-os-bcd "${STAGE}/BCD" "${DISK_GUID_RAW}" "${WIN_OS_GUID_RAW}" "${WIN_ESP_GUID_RAW}" "${WIN_LOCALE}"
+
+mount -t vfat "${WIN_ESP_DEV}" "${ESP_MNT}"
+BOOTMENU_SHA_BEFORE="$(sha256_of "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI")"
+if [ "${BOOTMENU_SHA_BEFORE}" != "${BOOTMENU_SHA_INIT}" ]; then
+  echo "[ERROR] BOOTAA64.EFI 校验异常变化，已中止！"
+  exit 1
+fi
+
+mkdir -p "${ESP_MNT}/EFI/bixi-woa" \
+         "${ESP_MNT}/EFI/Microsoft/Boot/Fonts" \
+         "${ESP_MNT}/EFI/Microsoft/Boot/Resources" \
+         "${ESP_MNT}/EFI/Microsoft/Recovery"
+
+cp -rf "${STAGE}/boot_extract/Windows/Boot/EFI/"* "${ESP_MNT}/EFI/Microsoft/Boot/"
+if [ -d "${STAGE}/boot_extract/Windows/Boot/Fonts" ]; then
+  cp -rf "${STAGE}/boot_extract/Windows/Boot/Fonts/"* "${ESP_MNT}/EFI/Microsoft/Boot/Fonts/" 2>/dev/null || true
+fi
+if [ -d "${STAGE}/boot_extract/Windows/Boot/Resources" ]; then
+  cp -rf "${STAGE}/boot_extract/Windows/Boot/Resources/"* "${ESP_MNT}/EFI/Microsoft/Boot/Resources/" 2>/dev/null || true
+fi
+cp -f "${STAGE}/BCD" "${ESP_MNT}/EFI/Microsoft/Boot/BCD"
+cp -f "${WOA_CACHE}/BixiWoaLoader.efi" "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi"
+verify_sha "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" "${SHA_LOADER}"
+
+BOOTMENU_SHA_AFTER="$(sha256_of "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI")"
+if [ "${BOOTMENU_SHA_AFTER}" != "${BOOTMENU_SHA_INIT}" ]; then
+  echo "[ERROR] 安装后 BOOTAA64.EFI 校验和不一致！已报警退出"
+  exit 1
+fi
+
+sync
+umount "${ESP_MNT}"
+
+echo "=================================================================="
+echo " Windows 11 ARM64 已成功部署至 ${WIN_OS_DEV} (win_os)！"
+echo "   • 四系统主菜单 win_esp:\\EFI\\BOOT\\BOOTAA64.EFI 零改动 (${BOOTMENU_SHA_AFTER})"
+echo "   • ACPI 注入加载器: win_esp:\\EFI\\bixi-woa\\BixiWoaLoader.efi (${RELEASE_TAG})"
+echo "   • 原生 UFS 4.0 存储: storufs.sys (ACPI\\QCOM24A5) + BixiUfsAdapt.sys (HS-Gear5)"
+echo "   • 零 OTG 触控与免联网登录: S3910 内屏触控已在 specialize 阶段预装，自动登录管理员账户 bixi"
+echo ""
+echo " 启动步骤："
+echo "   1. 重启手机，黑屏瞬间同时按住「音量上 + 音量下」进入 PABL-FB v3.1.0"
+echo "   2. 选「重启 > UEFI ESP」进入 BixiBootMenu.efi 四系统总菜单"
+echo "   3. 选「[2] Windows 11 ARM64」启动（首次启动在 specialize 配置完成后会自动重启 1 次，"
+echo "      黑屏瞬间再次按住「音量上 + 音量下」进 UEFI ESP -> [2] Windows 11 ARM64 即可直达桌面）"
+echo "=================================================================="

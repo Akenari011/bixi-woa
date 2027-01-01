@@ -1,0 +1,75 @@
+#!/system/bin/sh
+# bixi-woa Stage 3A: Pure On-Phone Single-File Plain-Text Log Collector
+#
+# Mounts win_esp (sda35) read-only and merges all Stage 3A UEFI loader, WinPE UFS 4.0 probe,
+# and Windows 11 first-boot logs into a SINGLE plain .txt file:
+#   /sdcard/Download/bixi_woa_stage3a_report.txt
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+set -eu
+
+if [ "$(id -u)" != "0" ]; then
+  echo "[ERROR] 请在手机端使用 root 权限运行本脚本 (su -c ...)"
+  exit 1
+fi
+
+WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
+ESP_MNT="/data/local/tmp/bixi_esp_ro_mnt"
+OUT_TXT="${1:-/sdcard/Download/bixi_woa_stage3a_report.txt}"
+
+cleanup() {
+  if awk -v m="${ESP_MNT}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+    umount "${ESP_MNT}" 2>/dev/null || true
+  fi
+  rmdir "${ESP_MNT}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+if [ ! -e "${WIN_ESP_LINK}" ]; then
+  echo "[ERROR] 未找到 ${WIN_ESP_LINK}"
+  exit 1
+fi
+WIN_ESP_DEV="$(readlink -f "${WIN_ESP_LINK}")"
+mkdir -p "${ESP_MNT}" "$(dirname "${OUT_TXT}")"
+mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
+
+{
+  echo "===================================================================="
+  echo " bixi-woa Stage 3A Combined Diagnostic Report (Single .txt Export)"
+  echo " Generated: $(date '+%Y-%m-%d %H:%M:%S %z')"
+  echo " Device   : $(getprop ro.product.device 2>/dev/null || echo bixi) / $(getprop ro.product.model 2>/dev/null || echo 2505APX7BC)"
+  echo "===================================================================="
+  echo ""
+  echo "=== [1] win_esp Directory Layout & Boot Chain Integrity ==="
+  ls -la "${ESP_MNT}/EFI" "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/bixi-woa" 2>&1 || true
+  if [ -f "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" ]; then
+    echo "BOOTAA64.EFI sha256=$(sha256sum "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+  fi
+  if [ -f "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" ]; then
+    echo "BixiWoaLoader.efi sha256=$(sha256sum "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" | awk '{print $1}')"
+  fi
+  if [ -f "${ESP_MNT}/EFI/Microsoft/Boot/bootmgfw.efi" ]; then
+    echo "Microsoft bootmgfw.efi present: $(stat -c %s "${ESP_MNT}/EFI/Microsoft/Boot/bootmgfw.efi") bytes"
+  fi
+
+  for f in \
+    "${ESP_MNT}/EFI/bixi-woa/bixi_woa_loader.txt" \
+    "${ESP_MNT}/EFI/bixi-woa/bixi_ufs_winpe_report.txt" \
+    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt" \
+    "/dev/logfs/bixi_stage2a_log.txt"
+  do
+    echo ""
+    echo "===================================================================="
+    echo " FILE: ${f}"
+    echo "===================================================================="
+    if [ -f "$f" ]; then
+      tr -d '\r' < "$f"
+    else
+      echo "(not present)"
+    fi
+  done
+} > "${OUT_TXT}"
+
+umount "${ESP_MNT}"
+echo "[OK] 已合并导出单文件纯文本报告: ${OUT_TXT} ($(stat -c %s "${OUT_TXT}") 字节)"

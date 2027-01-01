@@ -62,4 +62,17 @@
          3. **板级双路升压拓扑与 ADSP 硬锁铁证**：真机 DT 与插拔 U 盘 `dmesg` 证实——无线反充 (`rev_boost_src=0`, 5.5V–9.0V) 复用 `PMIH0108 HAP_BOOST (0xF200)`；**Type-C 有线 5V OTG (`otg_boost_src=2`) 走独立外置 5V Boost + 外置 OTG OVP 管**（插 U 盘时 HyperOS 收到 `recv enable boost notify: 1` 后调用 `enable_ovpgate: 0` 关断双 `sc8541` 主充通道防倒灌）。该外置 5V Boost 与 OTG OVP 由 `vdd_boost_gpio = 0x709` (`PMIH0108 GPIO 10 / 0x9100`) 与 `ovp_en_gpio = 0x70a` (`PMIH0108 GPIO 11 / 0x9200`) 控制，CID 检测脚为 `0x708` (`GPIO 9 / 0x9000`)；而 SPMI v7 实机权限表显示 **`0x9100` (`APID 570 & 729`) 与 `0x9200` (`APID 571 & 730`) 全部写通道均被 TZ/XBL 硬锁在 `EE=3 (ADSP)`，APPS (`EE=0`) 零写权限**，且 ADSP 固件在 Android 启动 `5.1s` 后才由 `qcom_q6v5_pas` 加载（UEFI 阶段离线）。
          4. **工程定案**：严禁盲写高压 `HAP_BOOST (0xF200)` 试探；**MIX Flip 2 (`bixi`) 与红魔 10 Pro (`nx789j`) 等 SM8750 机型一致，UEFI 阶段无法安全纯软件输出 5V VBUS，外接无源 U 盘/键鼠需配合纯 5V 辅助供电 USB 2.0 HUB（非 USB-PD 抢 Host 角色型）**。同时本次只读扫描顺带摸清全机 I2C 电源链（双 `bq27z561` `@3-0055/@4-0055`、`hl7603 @3-0077`、`sc7601 @4-0053`、双 `sc8541 @7-006a/@7-006c`、`sc96281 @7-0033`、`fsa4480 @2-0042`），为下一阶段洁净室电池与电源驱动铺平道路。
 
+---
 
+## 2027-01-01 — Stage 3A：四系统引导契约适配、原生 UFS 4.0 存储与纯手机端零 OTG 直装工具链 (`v0.3.0-stage3a-ufs`)
+
+1. **兼容 BL 锁定（三绿伪回锁）与现网四系统引导总菜单 `BixiBootMenu.efi`**：
+   - 全程不触碰任何 PABL / boot / uefi / LUN4 分区，亦绝不改动 `/dev/logfs/EFI/BOOT/BOOTAA64.EFI` 与 `win_esp:\EFI\BOOT\BOOTAA64.EFI`（现网 `BixiBootMenu.efi` 镜像，所有手机端脚本挂载 `win_esp` 前后均强制核验 `BOOTAA64.EFI` SHA-256 一致）；
+   - `BixiWoaLoader.efi` (`v0.3.0-stage3a-ufs`) 部署于契约路径 `win_esp:\EFI\bixi-woa\BixiWoaLoader.efi`（单文件纯文本日志写于 `\EFI\bixi-woa\bixi_woa_loader.txt`），优先链式启动 `win_esp:\EFI\Microsoft\Boot\bootmgfw.efi` 引导 `sda38 (win_os, 47.50 GiB)` 中的完整 Windows 11 ARM64，同时支持 3 秒倒计时内按「音量上」切回 `rawdump (+1 MiB)` 救援 WinPE，并在 `StartImage` 前解除 UEFI 5 分钟硬件看门狗。
+2. **SM8750 UFS 4.0 原生存储 (`ACPI\QCOM24A5`) 与 HS-Gear5 链路均衡 (`BixiUfsAdapt.sys`)**：
+   - 对照真机 `bixi_live.dts` (`ufshc@1d84000`) 升级 `Dsdt.asl` 中 `Device (UFS0)`：`_HID = "QCOM24A5"`（匹配 Windows 11 ARM64 内置 `BOOT_START` `storufs.sys`），合并连续 MMIO BAR `0x01D84000`（长度 `0x00023000`，完整覆盖 `ufs_mem` + `ice` + `mcq_vs` + `mcq_sqd`），`Interrupt = 297`，`_CCA = 1`，子节点 `DEV0._ADR = 0x08`；
+   - `BixiWoaLoader` 在 `<4 GiB` XSDT 中安全透传原厂 `MCFG`，**显式剔除原厂 `APIC (GIC_ITS)`、`CSRT` 与 `IORT`**，防止 `ntoskrnl` 重置 `apps_smmu (0x15000000)` 从而完整保留原厂 UEFI 为 UFS (`SID 0x60 -> CB0`) 与 MDSS SimpleFB (`CB2`) 建立的 1:1 DMA 恒等映射；
+   - 新增洁净室 BSD-2-Clause `SYSTEM_START` 内核驱动 `drivers/bixi-ufs-adapt/` (`BixiUfsAdapt.sys`)：针对 `bixi` 256 GB UFS 4.0 运行于 **HS-Gear5 Rate-B** 时 `storufs.sys` 未配置 `PA_TxHsAdaptType (0x15D4)` 的问题，在 `UTRLDBR == 0` 空闲窗口通过 `KeIpiGenericCall` 全核屏障执行一次 UniPro `PA_INITIAL_ADAPT (1)` + `DL_AFC0CreditThreshold` 重协商（耗时约 300 µs），避免持续大块读写温升后的链路失锁。
+3. **纯手机端、零电脑、零 OTG、零 Termux 全自动构建与部署管线**：
+   - 建立 `.github/workflows/build-bixi-woa.yml` 与 `tools/build_phone_tools.sh`，所有二进制资产（`BixiWoaLoader.efi`、`BixiUfsAdapt.sys`、`BixiTouchS3910.sys` 以及静态链接 `libntfs-3g` 的 `wimlib-imagex-ntfs-arm64-static`、`bsdtar-arm64-static`、`mkntfs`/`ntfscp`/`ntfscat`/`ntfsls`、`bixi-wingpt-arm64-static`、`bixi-hivepatch-arm64-static`）统一由 GitHub Actions (`ubuntu-24.04`) 自动交叉编译、PE32+ 审计并签名发布；
+   - 提供 `tools/probe_ufs_winpe_phone.sh`（零改动 `win_os` 的 UFS 4.0 WinPE 先行探针）、`tools/install_win11_phone.sh`（手机端直接解包 >4 GiB UDF `.iso` / `install.wim` / `install.esd` 格式化并写入 `sda38 win_os`、离线配置 UEFI GPT `BCD` 与注册表、在 `specialize` 阶段预装 S3910 内屏触控并免联网自动进入桌面）以及 `tools/collect_woa_logs_phone.sh`（单文件 `.txt` 报告导出）。

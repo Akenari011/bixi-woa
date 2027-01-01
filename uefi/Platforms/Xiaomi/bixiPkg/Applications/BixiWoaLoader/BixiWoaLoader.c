@@ -40,9 +40,10 @@
 
 #include "BixiAcpiBlobs.h"
 
-#define BIXI_LOADER_VER        "v0.2.5-stage2-winpe"
+#define BIXI_LOADER_VER        "v0.3.0-stage3a-ufs"
 #define LOG_BUF_CAP            (64 * 1024)
-#define ACPI_POOL_PAGES        4
+#define ACPI_POOL_PAGES        8
+#define BIXI_XSDT_MAX_ENTRIES  8
 #define VIRT_DISK_SECTOR_SZ    512U
 #define VIRT_DISK_OFFSET_BYTES (1024ULL * 1024ULL)  // Preserve stock 1 MiB Raw_Dmp! header
 #define VIRT_BOUNCE_PAGES      16                   // 64 KiB 4K-aligned bounce buffer
@@ -97,7 +98,7 @@ typedef EFI_STATUS (EFIAPI *QCOM_USB_CONFIG_GET_MODES_FN) (
 #pragma pack(1)
 typedef struct {
   EFI_ACPI_DESCRIPTION_HEADER  Header;
-  UINT64                       Entry[4];
+  UINT64                       Entry[BIXI_XSDT_MAX_ENTRIES];
 } BIXI_XSDT;
 
 typedef struct {
@@ -279,13 +280,21 @@ SaveLogToOwnVolume (
   IN EFI_HANDLE  ImageHandle
   )
 {
-  EFI_FILE_PROTOCOL  *Root = NULL;
+  EFI_FILE_PROTOCOL  *Root   = NULL;
+  EFI_FILE_PROTOCOL  *WoaDir = NULL;
 
   if ((mLogBuf == NULL) || (mLogUsed == 0)) {
     return;
   }
   if (!EFI_ERROR (OpenOwnRoot (ImageHandle, &Root)) && (Root != NULL)) {
-    WriteFileBuffer (Root, L"bixi_woa_loader.log", mLogBuf, mLogUsed);
+    if (!EFI_ERROR (Root->Open (Root, &WoaDir, L"EFI\\bixi-woa", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+        (WoaDir != NULL))
+    {
+      WriteFileBuffer (WoaDir, L"bixi_woa_loader.txt", mLogBuf, mLogUsed);
+      WoaDir->Close (WoaDir);
+    } else {
+      WriteFileBuffer (Root, L"bixi_woa_loader.txt", mLogBuf, mLogUsed);
+    }
     Root->Close (Root);
   }
 }
@@ -301,6 +310,7 @@ BackupStockAcpiOnce (
   EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
   EFI_ACPI_DESCRIPTION_HEADER                   *Xsdt;
   EFI_FILE_PROTOCOL                             *Root     = NULL;
+  EFI_FILE_PROTOCOL                             *WoaDir   = NULL;
   EFI_FILE_PROTOCOL                             *AcpiDir  = NULL;
   EFI_FILE_PROTOCOL                             *Marker   = NULL;
   UINT64                                        *Entries;
@@ -322,23 +332,37 @@ BackupStockAcpiOnce (
     return;
   }
 
-  Status = Root->Open (
-                   Root,
-                   &AcpiDir,
-                   L"bixi_stock_acpi",
-                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
-                   EFI_FILE_DIRECTORY
-                   );
-  if (EFI_ERROR (Status) || (AcpiDir == NULL)) {
-    LogPrint ("  Cannot open/create \\bixi_stock_acpi (%r)\r\n", Status);
+  if ((!EFI_ERROR (Root->Open (Root, &Marker, L"bixi_stock_acpi\\DONE.TXT", EFI_FILE_MODE_READ, 0)) && (Marker != NULL)) ||
+      (!EFI_ERROR (Root->Open (Root, &Marker, L"EFI\\bixi-woa\\stock_acpi\\DONE.TXT", EFI_FILE_MODE_READ, 0)) && (Marker != NULL)))
+  {
+    Marker->Close (Marker);
+    LogPrint ("  Stock ACPI already backed up (DONE.TXT present).\r\n");
     Root->Close (Root);
     return;
   }
 
-  if (!EFI_ERROR (AcpiDir->Open (AcpiDir, &Marker, L"DONE.TXT", EFI_FILE_MODE_READ, 0)) && (Marker != NULL)) {
-    Marker->Close (Marker);
-    LogPrint ("  Stock ACPI already backed up in \\bixi_stock_acpi\\ (DONE.TXT present).\r\n");
-    AcpiDir->Close (AcpiDir);
+  if (!EFI_ERROR (Root->Open (Root, &WoaDir, L"EFI\\bixi-woa", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+      (WoaDir != NULL))
+  {
+    Status = WoaDir->Open (
+                       WoaDir,
+                       &AcpiDir,
+                       L"stock_acpi",
+                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                       EFI_FILE_DIRECTORY
+                       );
+    WoaDir->Close (WoaDir);
+  } else {
+    Status = Root->Open (
+                     Root,
+                     &AcpiDir,
+                     L"bixi_stock_acpi",
+                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                     EFI_FILE_DIRECTORY
+                     );
+  }
+  if (EFI_ERROR (Status) || (AcpiDir == NULL)) {
+    LogPrint ("  Cannot open/create stock_acpi backup dir (%r)\r\n", Status);
     Root->Close (Root);
     return;
   }
@@ -750,6 +774,54 @@ RestoreOriginalTables (
 }
 
 STATIC
+CONST EFI_ACPI_DESCRIPTION_HEADER *
+FindStockAcpiTable (
+  IN VOID    *Acpi20Rsdp,
+  IN UINT32  WantSig
+  )
+{
+  EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Xsdt;
+  UINT64                                        *Entries;
+  UINTN                                         Count;
+  UINTN                                         Idx;
+
+  if (Acpi20Rsdp == NULL) {
+    return NULL;
+  }
+
+  Rsdp = (EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER *)Acpi20Rsdp;
+  if (Rsdp->XsdtAddress == 0) {
+    return NULL;
+  }
+
+  Xsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Rsdp->XsdtAddress;
+  if (Xsdt->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) {
+    return NULL;
+  }
+
+  Count   = (Xsdt->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) / sizeof (UINT64);
+  Entries = (UINT64 *)((UINT8 *)Xsdt + sizeof (EFI_ACPI_DESCRIPTION_HEADER));
+  for (Idx = 0; Idx < Count && Idx < 32; Idx++) {
+    UINT64                       Addr = 0;
+    EFI_ACPI_DESCRIPTION_HEADER  *Tbl;
+
+    CopyMem (&Addr, &Entries[Idx], sizeof (UINT64));
+    if (Addr == 0) {
+      continue;
+    }
+    Tbl = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Addr;
+    if ((Tbl->Signature == WantSig) &&
+        (Tbl->Length >= sizeof (EFI_ACPI_DESCRIPTION_HEADER)) &&
+        (Tbl->Length <= 4096))
+    {
+      return Tbl;
+    }
+  }
+  return NULL;
+}
+
+STATIC
 EFI_STATUS
 InstallBixiAcpiTables (
   VOID
@@ -763,8 +835,11 @@ InstallBixiAcpiTables (
   EFI_ACPI_DESCRIPTION_HEADER                   *Madt;
   EFI_ACPI_DESCRIPTION_HEADER                   *Gtdt;
   EFI_ACPI_DESCRIPTION_HEADER                   *Pptt;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Mcfg      = NULL;
+  CONST EFI_ACPI_DESCRIPTION_HEADER             *StockMcfg = NULL;
   BIXI_XSDT                                     *Xsdt;
   EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
+  UINTN                                         EntryCount = 0;
 
   LogPrint ("\r\n=== [2] Installing Clean SM8750 / bixi Windows ACPI ===\r\n");
 
@@ -782,7 +857,7 @@ InstallBixiAcpiTables (
   ZeroMem ((VOID *)(UINTN)PoolPhys, ACPI_POOL_PAGES * 4096);
   Cursor = (UINT8 *)(UINTN)PoolPhys;
 
-  // 1. DSDT (with platform _OSC + ACPI000C + isolated USB0 _HID)
+  // 1. DSDT (with platform _OSC + ACPI000C + UFS0 QCOM24A5 + TP00 BIXI3910)
   Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
   CopyMem (Dsdt, gBixiDsdtAml, sizeof (gBixiDsdtAml));
   FixAcpiHeaderChecksum (Dsdt);
@@ -816,20 +891,34 @@ InstallBixiAcpiTables (
   FixAcpiHeaderChecksum (Pptt);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiPpttAcpi), 64);
 
+  // 5b. Safe stock MCFG passthrough (156 B, 7 PCIe ECAM segments incl. Seg0 0x700000000).
+  //     NOTE: Stock APIC (GIC_ITS) and CSRT/IORT are intentionally EXCLUDED so ntoskrnl
+  //     does not trap on ITS or disturb apps_smmu CB0 (UFS SID 0x60) & CB2 (SimpleFB).
+  StockMcfg = FindStockAcpiTable (mOrigAcpi20, SIGNATURE_32 ('M', 'C', 'F', 'G'));
+  if ((StockMcfg != NULL) && (StockMcfg->Length >= 44) && (StockMcfg->Length <= 1024)) {
+    Mcfg = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
+    CopyMem (Mcfg, StockMcfg, StockMcfg->Length);
+    FixAcpiHeaderChecksum (Mcfg);
+    Cursor = (UINT8 *)ALIGN_POINTER (Cursor + StockMcfg->Length, 64);
+  }
+
   // 6. XSDT
   Xsdt = (BIXI_XSDT *)Cursor;
   Xsdt->Header.Signature       = EFI_ACPI_6_4_EXTENDED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE;
-  Xsdt->Header.Length          = sizeof (BIXI_XSDT);
   Xsdt->Header.Revision        = EFI_ACPI_6_4_EXTENDED_SYSTEM_DESCRIPTION_TABLE_REVISION;
   CopyMem (Xsdt->Header.OemId, "XIAOMI", 6);
   Xsdt->Header.OemTableId      = SIGNATURE_64 ('B', 'I', 'X', 'I', '8', '7', '5', '0');
-  Xsdt->Header.OemRevision     = 0x20261231;
+  Xsdt->Header.OemRevision     = 0x20270101;
   Xsdt->Header.CreatorId       = SIGNATURE_32 ('B', 'I', 'X', 'I');
-  Xsdt->Header.CreatorRevision = 1;
-  Xsdt->Entry[0]               = (UINT64)(UINTN)Fadt;
-  Xsdt->Entry[1]               = (UINT64)(UINTN)Madt;
-  Xsdt->Entry[2]               = (UINT64)(UINTN)Gtdt;
-  Xsdt->Entry[3]               = (UINT64)(UINTN)Pptt;
+  Xsdt->Header.CreatorRevision = 2;
+  Xsdt->Entry[EntryCount++]    = (UINT64)(UINTN)Fadt;
+  Xsdt->Entry[EntryCount++]    = (UINT64)(UINTN)Madt;
+  Xsdt->Entry[EntryCount++]    = (UINT64)(UINTN)Gtdt;
+  Xsdt->Entry[EntryCount++]    = (UINT64)(UINTN)Pptt;
+  if (Mcfg != NULL) {
+    Xsdt->Entry[EntryCount++]  = (UINT64)(UINTN)Mcfg;
+  }
+  Xsdt->Header.Length          = (UINT32)(sizeof (EFI_ACPI_DESCRIPTION_HEADER) + EntryCount * sizeof (UINT64));
   FixAcpiHeaderChecksum (&Xsdt->Header);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (BIXI_XSDT), 64);
 
@@ -851,6 +940,7 @@ InstallBixiAcpiTables (
       (CalculateSum8 ((UINT8 *)Madt, Madt->Length) != 0) ||
       (CalculateSum8 ((UINT8 *)Gtdt, Gtdt->Length) != 0) ||
       (CalculateSum8 ((UINT8 *)Pptt, Pptt->Length) != 0) ||
+      ((Mcfg != NULL) && (CalculateSum8 ((UINT8 *)Mcfg, Mcfg->Length) != 0)) ||
       (CalculateSum8 ((UINT8 *)Xsdt, Xsdt->Header.Length) != 0) ||
       (CalculateSum8 ((UINT8 *)Rsdp, 20) != 0) ||
       (CalculateSum8 ((UINT8 *)Rsdp, Rsdp->Length) != 0))
@@ -871,11 +961,12 @@ InstallBixiAcpiTables (
   gBS->InstallConfigurationTable (&mBixiFdtTableGuid, NULL);
   mAcpiReplaced = TRUE;
 
-  LogPrint ("  [OK] Installed clean RSDP @0x%08lx -> XSDT @0x%08lx\r\n",
-            (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt);
-  LogPrint ("       DSDT=%u B @0x%08lx | FACP=%u B | APIC=%u B (no ITS) | GTDT=%u B (flags=0x4) | PPTT=%u B\r\n",
-            Dsdt->Length, (UINT64)(UINTN)Dsdt,
-            Fadt->Header.Length, Madt->Length, Gtdt->Length, Pptt->Length);
+  LogPrint ("  [OK] Installed clean RSDP @0x%08lx -> XSDT @0x%08lx (%u entries)\r\n",
+            (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt, (UINT32)EntryCount);
+  LogPrint ("       DSDT=%u B (UFS0=QCOM24A5) | FACP=%u B | APIC=%u B (no ITS) | GTDT=%u B (0x4) | PPTT=%u B | MCFG=%u B\r\n",
+            Dsdt->Length, Fadt->Header.Length, Madt->Length, Gtdt->Length, Pptt->Length,
+            (Mcfg != NULL) ? Mcfg->Length : 0U);
+  LogPrint ("       SMMU Guard: CSRT/IORT omitted -> apps_smmu SID 0x60 (UFS) & MDSS 1:1 DMA preserved\r\n");
   return EFI_SUCCESS;
 }
 
@@ -1020,25 +1111,34 @@ FileExistsOnRoot (
 
 STATIC
 BOOLEAN
-FindWindowsBootManager (
+FindWindowsBootTargets (
   IN  EFI_HANDLE  ImageHandle,
-  OUT EFI_HANDLE  *OutVolumeHandle,
-  OUT CHAR16      *OutPathBuf,
-  IN  UINTN       OutPathBufBytes,
+  OUT EFI_HANDLE  *OutPrimaryVol,
+  OUT CHAR16      *OutPrimaryPath,
+  IN  UINTN       OutPrimaryPathBytes,
+  OUT BOOLEAN     *OutPrimaryIsWinPe,
+  OUT EFI_HANDLE  *OutRescuePeVol,
+  OUT CHAR16      *OutRescuePePath,
+  IN  UINTN       OutRescuePePathBytes,
   IN  BOOLEAN     VerboseList
   )
 {
-  EFI_STATUS                   Status;
-  EFI_LOADED_IMAGE_PROTOCOL    *LoadedImage = NULL;
-  EFI_HANDLE                   SelfDev      = NULL;
-  EFI_HANDLE                   *Handles     = NULL;
-  UINTN                        Count        = 0;
-  UINTN                        Idx;
-  CONST CHAR16                 *Candidates[2];
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage = NULL;
+  EFI_HANDLE                 SelfDev      = NULL;
+  EFI_HANDLE                 *Handles     = NULL;
+  UINTN                      Count        = 0;
+  UINTN                      Idx;
+  CONST CHAR16               *Candidates[2];
 
-  *OutVolumeHandle = NULL;
-  Candidates[0]    = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
-  Candidates[1]    = L"\\EFI\\bixi\\bootmgfw.efi";
+  *OutPrimaryVol     = NULL;
+  *OutPrimaryIsWinPe = FALSE;
+  *OutRescuePeVol    = NULL;
+  OutPrimaryPath[0]  = L'\0';
+  OutRescuePePath[0] = L'\0';
+
+  Candidates[0] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+  Candidates[1] = L"\\EFI\\bixi\\bootmgfw.efi";
 
   if (!EFI_ERROR (gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&LoadedImage)) &&
       (LoadedImage != NULL))
@@ -1085,28 +1185,62 @@ FindWindowsBootManager (
     }
   }
 
-  // Three priority passes:
-  //   Pass 0: Removable USB drives with bootmgfw.efi
-  //   Pass 1: Internal/Virtual volumes containing BOTH bootmgfw.efi AND \sources\boot.wim (WinPE)
-  //   Pass 2: Fallback internal volume with bootmgfw.efi only (e.g. logfs standalone test)
+  // First record any internal/virtual WinPE rescue volume (contains both bootmgfw.efi and \sources\boot.wim)
+  for (Idx = 0; Idx < Count; Idx++) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs   = NULL;
+    EFI_FILE_PROTOCOL                *Root = NULL;
+
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || (Fs == NULL)) {
+      continue;
+    }
+    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root)) || (Root == NULL)) {
+      continue;
+    }
+    if (FileExistsOnRoot (Root, L"\\sources\\boot.wim")) {
+      for (UINTN c = 0; c < 2; c++) {
+        if (FileExistsOnRoot (Root, Candidates[c])) {
+          *OutRescuePeVol = Handles[Idx];
+          UnicodeSPrint (OutRescuePePath, OutRescuePePathBytes, L"%s", Candidates[c]);
+          LogPrint ("  [RESCUE-PE] Found WinPE volume on FS[%02u]: %s\r\n", (UINT32)Idx, Candidates[c]);
+          break;
+        }
+      }
+    }
+    Root->Close (Root);
+    if (*OutRescuePeVol != NULL) {
+      break;
+    }
+  }
+
+  // Primary boot priority passes for Stage 3 Quad-Boot:
+  //   Pass 0: Launching win_esp [SELF] containing Full Windows 11 (bootmgfw.efi without \sources\boot.wim)
+  //   Pass 1: Other internal UFS FAT volume containing Full Windows 11 (bootmgfw.efi without \sources\boot.wim)
+  //   Pass 2: External Removable USB volume with bootmgfw.efi
   for (UINTN Pass = 0; Pass < 3; Pass++) {
     for (Idx = 0; Idx < Count; Idx++) {
       EFI_BLOCK_IO_PROTOCOL            *Blk   = NULL;
       EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs    = NULL;
       EFI_FILE_PROTOCOL                *Root  = NULL;
       BOOLEAN                          Remov  = FALSE;
+      BOOLEAN                          IsSelf = (Handles[Idx] == SelfDev);
+      BOOLEAN                          HasWim = FALSE;
 
       if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
           (Blk != NULL) && (Blk->Media != NULL))
       {
         Remov = Blk->Media->RemovableMedia;
       }
-      if ((Pass == 0) && !Remov) {
+
+      if ((Pass == 0) && (!IsSelf || Remov)) {
         continue;
       }
-      if ((Pass > 0) && Remov) {
+      if ((Pass == 1) && (IsSelf || Remov)) {
         continue;
       }
+      if ((Pass == 2) && !Remov) {
+        continue;
+      }
+
       if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || (Fs == NULL)) {
         continue;
       }
@@ -1114,26 +1248,36 @@ FindWindowsBootManager (
         continue;
       }
 
-      if ((Pass == 1) && !FileExistsOnRoot (Root, L"\\sources\\boot.wim")) {
+      HasWim = FileExistsOnRoot (Root, L"\\sources\\boot.wim");
+      if ((Pass < 2) && HasWim) {
         Root->Close (Root);
         continue;
       }
 
       for (UINTN c = 0; c < 2; c++) {
         if (FileExistsOnRoot (Root, Candidates[c])) {
-          BOOLEAN  HasWim = FileExistsOnRoot (Root, L"\\sources\\boot.wim");
           Root->Close (Root);
-          *OutVolumeHandle = Handles[Idx];
-          UnicodeSPrint (OutPathBuf, OutPathBufBytes, L"%s", Candidates[c]);
-          LogPrint ("  [FOUND] Windows Boot Manager on FS[%02u]%a (Remov=%u, WinPE=%u): %s\r\n",
-                    (UINT32)Idx, (Handles[Idx] == SelfDev) ? " [SELF]" : "",
-                    Remov ? 1 : 0, HasWim ? 1 : 0, Candidates[c]);
+          *OutPrimaryVol     = Handles[Idx];
+          *OutPrimaryIsWinPe = HasWim;
+          UnicodeSPrint (OutPrimaryPath, OutPrimaryPathBytes, L"%s", Candidates[c]);
+          LogPrint ("  [PRIMARY] Selected Windows Boot Manager on FS[%02u]%a (Remov=%u, WinPE=%u): %s\r\n",
+                    (UINT32)Idx, IsSelf ? " [SELF]" : "", Remov ? 1 : 0, HasWim ? 1 : 0, Candidates[c]);
           FreePool (Handles);
           return TRUE;
         }
       }
       Root->Close (Root);
     }
+  }
+
+  // Fallback: if Full Windows 11 is not installed on win_esp yet, boot WinPE rescue/probe directly
+  if (*OutRescuePeVol != NULL) {
+    *OutPrimaryVol     = *OutRescuePeVol;
+    *OutPrimaryIsWinPe = TRUE;
+    UnicodeSPrint (OutPrimaryPath, OutPrimaryPathBytes, L"%s", OutRescuePePath);
+    LogPrint ("  [FALLBACK] No Full Win11 on win_esp yet -> defaulting to WinPE Rescue volume.\r\n");
+    FreePool (Handles);
+    return TRUE;
   }
 
   FreePool (Handles);
@@ -1218,6 +1362,7 @@ DiagnoseWinBootEnv (
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\segoe_slboot.ttf");
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\Fonts\\wgl4_boot.ttf");
     LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\en-us\\bootmgfw.efi.mui");
+    LogFileSizeCheck (Root, L"\\EFI\\Microsoft\\Boot\\zh-cn\\bootmgfw.efi.mui");
     LogFileSizeCheck (Root, L"\\boot\\boot.sdi");
     LogFileSizeCheck (Root, L"\\sources\\boot.wim");
     Root->Close (Root);
@@ -1232,11 +1377,15 @@ UefiMain (
   )
 {
   EFI_STATUS                 Status;
-  EFI_HANDLE                 WinVol       = NULL;
+  EFI_HANDLE                 WinVol         = NULL;
   CHAR16                     WinPath[128];
-  EFI_DEVICE_PATH_PROTOCOL   *WinDp       = NULL;
-  EFI_HANDLE                 WinImage     = NULL;
-  EFI_LOADED_IMAGE_PROTOCOL  *WinLoaded   = NULL;
+  BOOLEAN                    PrimaryIsWinPe = FALSE;
+  EFI_HANDLE                 RescuePeVol    = NULL;
+  CHAR16                     RescuePePath[128];
+  BOOLEAN                    HasDualTarget  = FALSE;
+  EFI_DEVICE_PATH_PROTOCOL   *WinDp         = NULL;
+  EFI_HANDLE                 WinImage       = NULL;
+  EFI_LOADED_IMAGE_PROTOCOL  *WinLoaded     = NULL;
   EFI_INPUT_KEY              Key;
 
   mLogBuf = AllocateZeroPool (LOG_BUF_CAP);
@@ -1245,7 +1394,7 @@ UefiMain (
   }
 
   LogPrint ("=========================================================\r\n");
-  LogPrint (" bixi-woa Stage 2 Zero-Flash Loader %a (SM8750/O8)\r\n", BIXI_LOADER_VER);
+  LogPrint (" bixi-woa Stage 3 Zero-Flash Loader %a (SM8750/O8)\r\n", BIXI_LOADER_VER);
   LogPrint ("=========================================================\r\n");
 
   // 1. Backup stock QCOM ACPI tables once
@@ -1266,20 +1415,42 @@ UefiMain (
   // 3A. Attach virtual WinPE disk inside rawdump (+1 MiB) if staged
   AttachRawdumpVirtualDisk ();
 
-  // 3B. Fast-path: check already-mounted volumes (including virtual WinPE disk & logfs)
-  LogPrint ("\r\n=== [3B] Fast-Path Volume Scan (Virtual WinPE / Local FAT) ===\r\n");
-  if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
+  // 3B. Fast-path: scan win_esp (Full Win11) + rawdump virtual WinPE rescue
+  LogPrint ("\r\n=== [3B] Fast-Path Volume Scan (win_esp Full Win11 / Rescue WinPE) ===\r\n");
+  if (FindWindowsBootTargets (
+        ImageHandle,
+        &WinVol,
+        WinPath,
+        sizeof (WinPath),
+        &PrimaryIsWinPe,
+        &RescuePeVol,
+        RescuePePath,
+        sizeof (RescuePePath),
+        TRUE
+        ))
+  {
     LogPrint ("  [FAST-PATH] Skipping USB-C Host switch to keep stock UEFI state clean.\r\n");
   } else {
     // 3C. Fallback: switch USB-C to Host for powered hub / external USB drives
     for (;;) {
       ReconnectUsbAndStorage (ImageHandle);
-      if (FindWindowsBootManager (ImageHandle, &WinVol, WinPath, sizeof (WinPath), TRUE)) {
+      if (FindWindowsBootTargets (
+            ImageHandle,
+            &WinVol,
+            WinPath,
+            sizeof (WinPath),
+            &PrimaryIsWinPe,
+            &RescuePeVol,
+            RescuePePath,
+            sizeof (RescuePePath),
+            TRUE
+            ))
+      {
         break;
       }
 
       SaveLogToOwnVolume (ImageHandle);
-      Print (L"\r\n[Vol+] Rescan USB drive   |   [Vol-] or 15s timeout -> Return to PABL-FB\r\n");
+      Print (L"\r\n[Vol+] Rescan USB drive   |   [Vol-] or 15s timeout -> Return to Boot Menu\r\n");
 
       if (gST->ConIn != NULL) {
         gST->ConIn->Reset (gST->ConIn, FALSE);
@@ -1300,7 +1471,7 @@ UefiMain (
       }
 
       if (!Rescan) {
-        LogPrint ("  Restoring stock UEFI tables and returning to PABL-FB...\r\n");
+        LogPrint ("  Restoring stock UEFI tables and returning to Boot Menu...\r\n");
         SaveLogToOwnVolume (ImageHandle);
         RestoreOriginalTables ();
         if (mLogBuf != NULL) {
@@ -1312,11 +1483,18 @@ UefiMain (
     }
   }
 
+  HasDualTarget = (!PrimaryIsWinPe && (RescuePeVol != NULL) && (RescuePeVol != WinVol));
+
   // 4. Diagnose SecureBoot, MemoryAttributeProtocol, GOP, and Windows boot files
   DiagnoseWinBootEnv (WinVol);
 
-  // 5. Countdown 3 seconds (Vol+ launch now, Vol- cancel back to PABL-FB)
-  LogPrint ("\r\n=== [5] Launching bootmgfw.efi in 3s (Vol+ now | Vol- cancel) ===\r\n");
+  // 5. Countdown 3 seconds
+  if (HasDualTarget) {
+    LogPrint ("\r\n=== [5] Booting Full Win11 in 3s (Power=Now | Vol+=Rescue WinPE | Vol-=Cancel) ===\r\n");
+  } else {
+    LogPrint ("\r\n=== [5] Booting %a in 3s (Vol+/Power=Now | Vol-=Cancel) ===\r\n",
+              PrimaryIsWinPe ? "WinPE (UFS Probe/Rescue)" : "Full Win11");
+  }
   SaveLogToOwnVolume (ImageHandle);
 
   if (gST->ConIn != NULL) {
@@ -1325,11 +1503,21 @@ UefiMain (
   for (UINTN i = 0; i < 30; i++) {
     if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
       if (Key.ScanCode == SCAN_UP) {
-        LogPrint ("  Vol+ pressed -> launching immediately.\r\n");
+        if (HasDualTarget) {
+          LogPrint ("  Vol+ pressed -> switching target to Rescue WinPE volume!\r\n");
+          WinVol = RescuePeVol;
+          UnicodeSPrint (WinPath, sizeof (WinPath), L"%s", RescuePePath);
+        } else {
+          LogPrint ("  Vol+ pressed -> launching immediately.\r\n");
+        }
+        break;
+      }
+      if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
+        LogPrint ("  Power/Enter pressed -> launching primary target immediately.\r\n");
         break;
       }
       if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_ESC)) {
-        LogPrint ("  Launch canceled by user. Restoring stock tables & returning to PABL-FB.\r\n");
+        LogPrint ("  Launch canceled by user. Restoring stock tables & returning to Boot Menu.\r\n");
         SaveLogToOwnVolume (ImageHandle);
         RestoreOriginalTables ();
         if (mLogBuf != NULL) {
@@ -1377,12 +1565,15 @@ UefiMain (
     LogPrint ("  LoadImage OK\r\n");
   }
 
+  // Disarm UEFI 5-minute BDS watchdog so first-boot Windows Setup specialize never gets interrupted
+  gBS->SetWatchdogTimer (0, 0, 0, NULL);
+
   LogPrint ("  Flushing log & calling StartImage(bootmgfw.efi)...\r\n");
   SaveLogToOwnVolume (ImageHandle);
 
   Status = gBS->StartImage (WinImage, NULL, NULL);
   LogPrint ("\r\n  bootmgfw.efi returned: %r\r\n", Status);
-  LogPrint ("  Restoring stock QCOM UEFI tables -> returning to PABL-FB in 5s...\r\n");
+  LogPrint ("  Restoring stock QCOM UEFI tables -> returning to Boot Menu in 5s...\r\n");
   SaveLogToOwnVolume (ImageHandle);
   RestoreOriginalTables ();
   gBS->Stall (5000000);

@@ -1,0 +1,52 @@
+;
+; Xiaomi MIX Flip 2 (bixi / SM8750-AB) UFS 4.0 HS-Gear5 Link Equalization Keep-Alive
+; Clean-room open-source Windows 11 ARM64 kernel service driver
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = BixiUfsAdapt.cat
+DriverVer   = 01/01/2027,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+BixiUfsAdapt.sys = 1,,
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = BixiUfsAdapt_Install, Root\BixiUfsAdapt
+
+[BixiUfsAdapt_Install.NTARM64]
+CopyFiles = BixiUfsAdapt_CopyFiles
+
+[BixiUfsAdapt_CopyFiles]
+BixiUfsAdapt.sys
+
+[BixiUfsAdapt_Install.NTARM64.Services]
+AddService = BixiUfsAdapt, 0x00000002, BixiUfsAdapt_Service_Inst
+
+[BixiUfsAdapt_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 1
+ServiceBinary  = %12%\BixiUfsAdapt.sys
+
+[Strings]
+ProviderName = "bixi-woa Open Source Project"
+MfgName      = "bixi-woa (SM8750)"
+DiskName     = "bixi-woa UFS 4.0 Link Adaptation Driver Disk"
+DeviceDesc   = "Xiaomi MIX Flip 2 UFS 4.0 HS-Gear5 Link Equalization Service"
+ServiceDesc  = "bixi-woa UFS 4.0 HS-Gear5 Link Equalization Service"
