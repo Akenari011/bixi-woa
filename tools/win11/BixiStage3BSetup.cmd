@@ -10,14 +10,14 @@ sc delete BixiStage3B >nul 2>&1
 
 set LOG=C:\Windows\Temp\bixi_stage3b_report.txt
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 3B v0.4.3: 10-Point Touch ^& Dual-Cell Battery Setup >> %LOG%
+echo  bixi-woa Stage 3B v0.4.4: 10-Point Touch ^& Dual-Cell Battery Setup >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
 time /t >> %LOG%
 ver >> %LOG%
 
 echo. >> %LOG%
-echo [1/5] Importing v0.4.3 Root CA / TrustedPublisher certs (no SCM wait)... >> %LOG%
+echo [1/5] Importing v0.4.4 Root CA / TrustedPublisher certs (no SCM wait)... >> %LOG%
 if exist C:\Windows\Temp\bixi_root_ca.cer (
     certutil -addstore -f Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
     certutil -f -enterprise -addstore Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
@@ -28,7 +28,7 @@ if exist C:\Windows\Temp\bixi_testsign.cer (
 )
 
 echo. >> %LOG%
-echo [2/5] Installing S3910 v0.4.3 Stack-Safe 10-Point Multi-Touch ^& purging stale mouhid PDO... >> %LOG%
+echo [2/5] Installing S3910 v0.4.4 Stack-Safe 10-Point Multi-Touch ^& purging stale mouhid PDO... >> %LOG%
 if exist C:\Windows\Temp\BixiTouchS3910.inf (
     del /f /q C:\Windows\Temp\bixi_pnp_touch.flg >nul 2>&1
     del /f /q C:\Windows\Temp\bixi_pnp_touch.log >nul 2>&1
@@ -59,7 +59,7 @@ if exist S:\EFI\bixi-woa\ (
 mountvol S: /d >nul 2>&1
 
 echo. >> %LOG%
-echo [3/5] Installing Dual-Cell TI BQ27Z561 Battery Driver v0.4.3 (ACPI\BIXI2756)... >> %LOG%
+echo [3/5] Installing Dual-Cell TI BQ27Z561 Battery Driver v0.4.4 (ACPI\BIXI2756)... >> %LOG%
 if exist C:\Windows\Temp\BixiBattery.inf (
     del /f /q C:\Windows\Temp\bixi_pnp_bat.flg >nul 2>&1
     del /f /q C:\Windows\Temp\bixi_pnp_bat.log >nul 2>&1

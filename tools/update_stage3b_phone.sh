@@ -27,12 +27,13 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.3-stage3b-touch-battery}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.4-stage3b-touch-battery}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
 WOA_CACHE="${BIXI_WOA_CACHE:-/data/local/tmp/bixi_woa_cache/${RELEASE_TAG}}"
+BACKUP_ROOT="/data/local/tmp/bixi_hive_backups"
 STAGE="/data/local/tmp/bixi_stage3b_upgrade"
 ESP_MNT="/data/local/tmp/bixi_esp_stage3b_mnt"
 
@@ -98,7 +99,7 @@ fetch_cached() {
 }
 
 echo "=================================================================="
-echo " bixi-woa ${RELEASE_TAG}: 3 秒免重装升级 (10 指多点手势 + 双电芯电量计)"
+echo " bixi-woa ${RELEASE_TAG}: 3 秒免重装升级 + 0x74 注册表无损自愈"
 echo "=================================================================="
 
 if [ ! -e "${WIN_ESP_LINK}" ] || [ ! -e "${WIN_OS_LINK}" ]; then
@@ -109,9 +110,9 @@ WIN_ESP_DEV="$(readlink -f "${WIN_ESP_LINK}")"
 WIN_OS_DEV="$(readlink -f "${WIN_OS_LINK}")"
 
 rm -rf "${STAGE}"
-mkdir -p "${WOA_CACHE}" "${STAGE}" "${ESP_MNT}"
+mkdir -p "${WOA_CACHE}" "${STAGE}" "${ESP_MNT}" "${BACKUP_ROOT}"
 
-echo "[1/4] 拉取并校验 ${RELEASE_TAG} 加载器、10 指多点触控驱动与双电芯电量驱动..."
+echo "[1/4] 拉取并校验 ${RELEASE_TAG} 加载器、注册表体检修复器、10 指触控与双电芯电量驱动..."
 curl -fsSL "${GH_BASE}/SHA256SUMS.txt" -o "${SHA_MANIFEST_FILE}"
 
 case "${CI_PINNED_ROOT_THUMB}" in
@@ -151,7 +152,7 @@ fetch_cached "${GH_BASE}/ntfscp-arm64-static"         "${NTFSCP_BIN}"           
 
 chmod 0755 "${HIVE_BIN}" "${NTFSFIX_BIN}" "${NTFSCAT_BIN}" "${NTFSCP_BIN}"
 
-echo "[2/4] 升级 win_esp:\EFI\bixi-woa\BixiWoaLoader.efi (新增 ACPI\BIXI2756 + 保持外屏息屏) 并守护 BixiBootMenu.efi..."
+echo "[2/4] 升级 win_esp:\EFI\bixi-woa\BixiWoaLoader.efi (保持外屏息屏) 并守护 BixiBootMenu.efi..."
 mount -t vfat "${WIN_ESP_DEV}" "${ESP_MNT}"
 mkdir -p "${ESP_MNT}/EFI/bixi-woa" "${ESP_MNT}/EFI/BOOT"
 
@@ -178,8 +179,16 @@ echo "  [安全通过] BixiBootMenu.efi 零改动 (sha256=${MENU_SHA_AFTER})"
 sync
 umount "${ESP_MNT}"
 
-echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.3 签名链并挂载无死锁 SetupType=2 安装钩子..."
+echo "[3/4] 强制备份注册表、全量 HvCheckHive 体检自愈 SYSTEM/SOFTWARE 并挂载 SetupType=2 钩子..."
+BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d_%H%M%S)"
+mkdir -p "${BACKUP_DIR}"
+# Keep only the 2 most recent backup folders to save /data space
+ls -1dt "${BACKUP_ROOT}"/2* 2>/dev/null | tail -n +3 | while IFS= read -r oldb; do
+  rm -rf "$oldb" 2>/dev/null || true
+done
+
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/SYSTEM"
+cp -f "${STAGE}/SYSTEM" "${BACKUP_DIR}/SYSTEM"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG1 > "${STAGE}/SYSTEM.LOG1" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG1"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG2 > "${STAGE}/SYSTEM.LOG2" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG2"
 
@@ -189,22 +198,35 @@ echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.3 �
   "${STAGE}/SYSTEM.LOG1" \
   "${STAGE}/SYSTEM.LOG2"
 
-SW_PATCHED=0
+# Check SOFTWARE: NEVER modify SOFTWARE offline unless LOG1=0 & LOG2=0 left its
+# header dirty (seq1 != seq2 -> BSOD 0x74 BAD_SYSTEM_CONFIG_INFO). Certificates
+# are installed cleanly online by BixiStage3BSetup.cmd via certutil.
+SW_REPAIRED=0
 if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE > "${STAGE}/SOFTWARE" 2>/dev/null; then
-  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE.LOG1 > "${STAGE}/SOFTWARE.LOG1" 2>/dev/null || rm -f "${STAGE}/SOFTWARE.LOG1"
-  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE.LOG2 > "${STAGE}/SOFTWARE.LOG2" 2>/dev/null || rm -f "${STAGE}/SOFTWARE.LOG2"
-  if "${HIVE_BIN}" inject-cert-recover \
-      "${STAGE}/SOFTWARE" \
-      "${ROOT_THUMB}" "${WOA_CACHE}/bixi_root_ca.regblob" \
-      "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob" \
-      "${STAGE}/SOFTWARE.LOG1" "${STAGE}/SOFTWARE.LOG2"; then
-    SW_PATCHED=1
+  SW_L1=0
+  SW_L2=0
+  if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE.LOG1 > "${STAGE}/SOFTWARE.LOG1" 2>/dev/null; then
+    SW_L1="$(stat -c %s "${STAGE}/SOFTWARE.LOG1")"
+  fi
+  if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE.LOG2 > "${STAGE}/SOFTWARE.LOG2" 2>/dev/null; then
+    SW_L2="$(stat -c %s "${STAGE}/SOFTWARE.LOG2")"
+  fi
+  if [ "${SW_L1}" -eq 0 ] && [ "${SW_L2}" -eq 0 ]; then
+    SW_SHA_BEFORE="$(sha256_of "${STAGE}/SOFTWARE")"
+    cp -f "${STAGE}/SOFTWARE" "${BACKUP_DIR}/SOFTWARE"
+    echo "  [体检] 检测到 SOFTWARE.LOG1/LOG2 为空，正在全量扫描 SOFTWARE 结构完整性 (HvCheckHive)..."
+    "${HIVE_BIN}" verify-repair-hive "${STAGE}/SOFTWARE" --allow-dirty-sync
+    SW_SHA_AFTER="$(sha256_of "${STAGE}/SOFTWARE")"
+    if [ "${SW_SHA_BEFORE}" != "${SW_SHA_AFTER}" ]; then
+      SW_REPAIRED=1
+      echo "  [自愈] SOFTWARE 内部结构 0 损坏，已对齐 seq1=seq2 & 清除残留标志 (修复 0x74)"
+    fi
   else
-    echo "  [提示] SOFTWARE 离线证书注入跳过（将由开机 BixiStage3BSetup.cmd 以 SYSTEM 自动导入）"
+    echo "  [安全] SOFTWARE 存在原生事务日志 (LOG1=${SW_L1}B, LOG2=${SW_L2}B)，离线零修改交由 Windows 原生回放"
   fi
 fi
 
-echo "[4/4] 清理 NTFS 日志、直写栈安全版 10 指触控与双电芯电池驱动并做 SHA-256 读回校验..."
+echo "[4/4] 清理 NTFS 脏标记、直写栈安全版 10 指触控与双电芯电池驱动并做 SHA-256 读回校验..."
 "${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
 
 # Immediately upgrade live S3910 & BixiBattery binaries so boot NEVER loads an older .sys
@@ -222,15 +244,11 @@ echo "[4/4] 清理 NTFS 日志、直写栈安全版 10 指触控与双电芯电�
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/bixi_testsign.cer"    /Windows/Temp/bixi_testsign.cer
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiStage3BSetup.cmd" /Windows/Temp/BixiStage3BSetup.cmd
 
-: > "${STAGE}/empty.log"
+# Write verified SYSTEM (NEVER truncate .LOG1/.LOG2 to 0 bytes; seq1==seq2 makes Windows ignore stale logs)
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SYSTEM" /Windows/System32/config/SYSTEM
-"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/empty.log" /Windows/System32/config/SYSTEM.LOG1 2>/dev/null || true
-"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/empty.log" /Windows/System32/config/SYSTEM.LOG2 2>/dev/null || true
 
-if [ "${SW_PATCHED}" -eq 1 ]; then
+if [ "${SW_REPAIRED}" -eq 1 ]; then
   "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SOFTWARE" /Windows/System32/config/SOFTWARE
-  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/empty.log" /Windows/System32/config/SOFTWARE.LOG1 2>/dev/null || true
-  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/empty.log" /Windows/System32/config/SOFTWARE.LOG2 2>/dev/null || true
 fi
 
 # Strict readback SHA-256 verification
@@ -245,7 +263,7 @@ verify_sha "${STAGE}/cmd.rb" "${SHA_SETUP_CMD}"
 WANT_SYS_SHA="$(sha256_of "${STAGE}/SYSTEM")"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/sys.rb"
 verify_sha "${STAGE}/sys.rb" "${WANT_SYS_SHA}"
-if [ "${SW_PATCHED}" -eq 1 ]; then
+if [ "${SW_REPAIRED}" -eq 1 ]; then
   WANT_SW_SHA="$(sha256_of "${STAGE}/SOFTWARE")"
   "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE > "${STAGE}/sw.rb"
   verify_sha "${STAGE}/sw.rb" "${WANT_SW_SHA}"
@@ -255,11 +273,11 @@ blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 sync
 
 echo "=================================================================="
-echo " [Stage 3B v0.4.3 升级完成] PANIC_STACK_SWITCH(0x2B) 双重根因已修复！"
-echo "   • 修复 #1：BixiTouchS3910 v0.4.3 彻底移除 HID IOCTL 内文件日志与同步重入（READ_REPORT 全程 CSQ 异步完成）"
-echo "   • 修复 #2：BixiBattery v0.4.3 升级 BATTERY_MINIPORT_INFO_V1_1(含 Fdo)、.data 重定位锚点、延迟至工作线程注册与直写磁盘日志"
-echo "   • 防护 #3：同步直写 /Windows/System32/drivers/BixiBattery.sys 覆盖旧版，杜绝开机加载 v0.4.2 残留二进制"
-echo "   • 外屏保护：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏防烧屏，BixiBootMenu.efi 零改动"
+echo " [Stage 3B v0.4.4 升级与 0x74 自愈完成]"
+echo "   • 0x74 修复：全量 HvCheckHive 校验并无损自愈 SOFTWARE (seq1!=seq2) 与 SYSTEM (Enum\\HID 空 lh / flags)"
+echo "   • 永久防护：写入前自动备份至 ${BACKUP_DIR}，不再离线改写 SOFTWARE、不再截断 .LOG1/.LOG2 为 0 字节"
+echo "   • 0x2B 修复：BixiTouchS3910 v0.4.4 (全异步 CSQ) + BixiBattery v0.4.4 (V1_1 Fdo + 工作线程注册)"
+echo "   • 外屏保护：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏，BixiBootMenu.efi 零改动"
 echo ""
 echo " 现在重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
 echo " 进桌面前会自动跑约 5 秒静默装驱动窗口，随后无需重启直接进入桌面（10 指手势 + 任务栏电量立即可用）！"

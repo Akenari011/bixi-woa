@@ -1062,6 +1062,7 @@ struct parsed_hvle_log {
     const char *path;
     uint8_t *buf;
     size_t len;
+    uint32_t base_seq;
     struct hvle_entry *entries;
     size_t nentries;
 };
@@ -1082,6 +1083,14 @@ static int parse_hvle_log_file(const char *path, struct parsed_hvle_log *out) {
         free(buf);
         return -1;
     }
+    /* Validate HvLE log base block: FileType must be 6 and CheckSum must match */
+    uint32_t ftype = read_u32_le(buf + 0x1C);
+    uint32_t csum  = read_u32_le(buf + 0x1FC);
+    if (ftype != 6U || csum != calc_regf_checksum(buf)) {
+        free(buf);
+        return -1;
+    }
+    uint32_t base_seq = read_u32_le(buf + 4);
 
     size_t off = 512;
     if (memcmp(buf + off, "HvLE", 4) != 0) {
@@ -1137,11 +1146,12 @@ static int parse_hvle_log_file(const char *path, struct parsed_hvle_log *out) {
             pages_bytes += (size_t)psz;
         }
         if (bad_ref) break;
+        if (cnt == 0 && seq != base_seq) break;
         if (cnt > 0 && seq != arr[cnt - 1].seq + 1U) break;
 
         if (cnt == cap) {
             cap *= 2;
-            struct hvle_entry * tmp = (struct hvle_entry *)realloc(arr, cap * sizeof(*arr));
+            struct hvle_entry *tmp = (struct hvle_entry *)realloc(arr, cap * sizeof(*arr));
             if (!tmp) {
                 free(arr);
                 free(buf);
@@ -1167,6 +1177,7 @@ static int parse_hvle_log_file(const char *path, struct parsed_hvle_log *out) {
     out->path     = path;
     out->buf      = buf;
     out->len      = len;
+    out->base_seq = base_seq;
     out->entries  = arr;
     out->nentries = cnt;
     return 0;
@@ -1244,12 +1255,17 @@ static void sync_committed_regf_header(const char *hive_path) {
     if (fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr) && memcmp(hdr, "regf", 4) == 0) {
         uint32_t s1 = read_u32_le(hdr + 4);
         uint32_t s2 = read_u32_le(hdr + 8);
+        uint32_t fl = read_u32_le(hdr + 0x90);
         uint32_t cs = read_u32_le(hdr + 508);
         int dirty = 0;
         if (s1 != s2) {
             uint32_t ns = ((int32_t)(s1 - s2) >= 0 ? s1 : s2) + 1U;
             write_u32_le(hdr + 4, ns);
             write_u32_le(hdr + 8, ns);
+            dirty = 1;
+        }
+        if ((fl & 1U) != 0) {
+            write_u32_le(hdr + 0x90, fl & ~1U);
             dirty = 1;
         }
         uint32_t want_cs = calc_regf_checksum(hdr);
@@ -1286,25 +1302,17 @@ static int recover_hive_if_dirty(const char *hive_path, const char *const *log_p
 
     struct parsed_hvle_log hvlogs[4];
     size_t nhv = 0;
+    size_t total_cand = 0;
     for (size_t i = 0; i < nlogs && nhv < 4; i++) {
         if (!log_paths[i]) continue;
         struct parsed_hvle_log tmp;
         if (parse_hvle_log_file(log_paths[i], &tmp) == 0) {
-            if ((int32_t)(tmp.entries[0].seq - seq2) >= 0) {
+            /* Keep ANY log that contains entries >= seq2 (even if earlier entries are < seq2) */
+            if ((int32_t)(tmp.entries[tmp.nentries - 1].seq - seq2) >= 0) {
+                total_cand += tmp.nentries;
                 hvlogs[nhv++] = tmp;
             } else {
                 free_parsed_hvle_log(&tmp);
-            }
-        }
-    }
-
-    /* Sort eligible HvLE logs by their starting sequence number */
-    for (size_t i = 0; i < nhv; i++) {
-        for (size_t j = i + 1; j < nhv; j++) {
-            if ((int32_t)(hvlogs[j].entries[0].seq - hvlogs[i].entries[0].seq) < 0) {
-                struct parsed_hvle_log sw = hvlogs[i];
-                hvlogs[i] = hvlogs[j];
-                hvlogs[j] = sw;
             }
         }
     }
@@ -1313,31 +1321,62 @@ static int recover_hive_if_dirty(const char *hive_path, const char *const *log_p
     size_t applied_entries = 0;
     uint32_t last_seq = seq2;
     uint32_t last_bins_sz = read_u32_le(hive_buf + 0x28);
-    uint32_t last_flags = read_u32_le(hive_buf + 0x90);
-    int have_flags = 0;
 
-    if (nhv > 0) {
+    if (nhv > 0 && total_cand > 0) {
+        const struct hvle_entry **cands =
+            (const struct hvle_entry **)malloc(total_cand * sizeof(*cands));
+        if (!cands) {
+            for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
+            free(hive_buf);
+            return 1;
+        }
+        size_t nc = 0;
         for (size_t li = 0; li < nhv; li++) {
-            if (applied_entries > 0 && hvlogs[li].entries[0].seq != last_seq + 1U) {
-                break;
-            }
             for (size_t ei = 0; ei < hvlogs[li].nentries; ei++) {
                 const struct hvle_entry *e = &hvlogs[li].entries[ei];
-                if (applied_entries > 0 && e->seq != last_seq + 1U) {
-                    break;
+                if ((int32_t)(e->seq - seq2) >= 0) {
+                    cands[nc++] = e;
                 }
-                if (apply_hvle_entry(&hive_buf, &hive_len, e, &total_pages) != 0) {
-                    for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
-                    free(hive_buf);
-                    return 1;
-                }
-                last_seq = e->seq;
-                last_bins_sz = e->bins_size;
-                last_flags = e->flags;
-                have_flags = 1;
-                applied_entries++;
             }
         }
+        /* Sort eligible entries ascending by sequence number */
+        for (size_t i = 0; i < nc; i++) {
+            for (size_t j = i + 1; j < nc; j++) {
+                if ((int32_t)(cands[j]->seq - cands[i]->seq) < 0) {
+                    const struct hvle_entry *sw = cands[i];
+                    cands[i] = cands[j];
+                    cands[j] = sw;
+                }
+            }
+        }
+
+        /* Require strictly contiguous replay starting at seq2 (never jump over a missing seq!) */
+        uint32_t expect_seq = seq2;
+        for (size_t i = 0; i < nc; i++) {
+            const struct hvle_entry *e = cands[i];
+            if (applied_entries > 0 && e->seq == last_seq) {
+                continue; /* duplicate seq across LOG1/LOG2 */
+            }
+            if (e->seq != expect_seq) {
+                if (applied_entries == 0) {
+                    fprintf(stderr,
+                            "[WARN] HvLE sequence gap on '%s': hive seq2=0x%x, earliest log seq=0x%x\n",
+                            hive_path, seq2, e->seq);
+                }
+                break;
+            }
+            if (apply_hvle_entry(&hive_buf, &hive_len, e, &total_pages) != 0) {
+                free(cands);
+                for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
+                free(hive_buf);
+                return 1;
+            }
+            last_seq = e->seq;
+            last_bins_sz = e->bins_size;
+            expect_seq = last_seq + 1U;
+            applied_entries++;
+        }
+        free(cands);
         for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
     } else {
         /* Try legacy DIRT log format (often used on small BCD.LOG files) */
@@ -1360,7 +1399,7 @@ static int recover_hive_if_dirty(const char *hive_path, const char *const *log_p
 
     if (applied_entries == 0) {
         fprintf(stderr,
-                "[DIRTY] Hive '%s' has Sequence1=0x%x != Sequence2=0x%x and no matching transaction logs\n",
+                "[DIRTY] Hive '%s' has Sequence1=0x%x != Sequence2=0x%x and no matching contiguous transaction logs\n",
                 hive_path, seq1, seq2);
         free(hive_buf);
         return 10;
@@ -1374,11 +1413,9 @@ static int recover_hive_if_dirty(const char *hive_path, const char *const *log_p
     write_u32_le(hive_buf + 4, clean_seq);
     write_u32_le(hive_buf + 8, clean_seq);
     write_u32_le(hive_buf + 0x28, last_bins_sz);
-    if (have_flags) {
-        uint32_t bf = read_u32_le(hive_buf + 0x90);
-        bf = (bf & ~1U) | (last_flags & 1U);
-        write_u32_le(hive_buf + 0x90, bf);
-    }
+    /* Clear pending-transactions flag (bit 0) once all dirty pages are flushed cleanly */
+    uint32_t bf = read_u32_le(hive_buf + 0x90);
+    write_u32_le(hive_buf + 0x90, bf & ~1U);
     write_u32_le(hive_buf + 508, calc_regf_checksum(hive_buf));
 
     size_t write_len = (size_t)BIXI_REGF_HDR_SIZE + (size_t)last_bins_sz;
@@ -1401,6 +1438,480 @@ static int recover_hive_if_dirty(const char *hive_path, const char *const *log_p
     *out_recovered = 1;
     printf("  [RECOVER] Replayed %zu dirty page(s) across %zu log entry(s) on %s (seq 0x%x/0x%x -> 0x%x)\n",
            total_pages, applied_entries, hive_path, seq1, seq2, clean_seq);
+    return 0;
+}
+
+/*
+ * Full Windows HvCheckHive-equivalent structural verifier & safe in-place sanitizer.
+ *
+ * Validates:
+ *   - regf base block header, HiveBinsDataSize, CheckSum, root cell
+ *   - Every hbin block and every cell size/alignment from 0x1000..4096+bins_size
+ *   - Iterative full key-tree walk (zero recursion): nk signature, parent back-link,
+ *     sk security cell, value list / vk / data / db big-data chain, subkey lists (lf/lh/li/ri)
+ *   - Security descriptor (sk) circular flink/blink list integrity
+ *
+ * Safe auto-repairs (ONLY when structural errors == 0):
+ *   - Repairs libhivex empty-subkey-list bug (sub_cnt == 0 && sub_list != HCELL_NIL)
+ *     by setting sub_list = 0xFFFFFFFF and marking the empty lh/lf/li/ri cell free
+ *   - Clears stale REGF_PENDING_TRANSACTIONS (offset 0x90 bit 0)
+ *   - When allow_dirty_sync != 0 and seq1 != seq2 with ZERO structural errors
+ *     (e.g., header torn during BSOD after LOG1/LOG2 were truncated), syncs seq1=seq2
+ *     and recomputes CheckSum.
+ */
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static int32_t read_s32_le(const uint8_t *p) {
+    return (int32_t)read_u32_le(p);
+}
+
+struct nk_walk_item {
+    uint32_t off;
+    uint32_t expected_parent;
+};
+
+static int collect_subkeys_checked(const uint8_t *hive, uint32_t bins_sz,
+                                   const uint8_t *cmap, uint32_t list_off,
+                                   uint32_t **out_arr, size_t *out_cnt, size_t *out_cap,
+                                   int depth, size_t *err_cnt)
+{
+    if (depth > 4) {
+        if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] subkey list nesting too deep at 0x%x\n", list_off);
+        (*err_cnt)++;
+        return -1;
+    }
+    if (list_off >= bins_sz || (list_off & 7U) != 0 || cmap[list_off >> 3] != 2U) {
+        if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] invalid/free subkey list cell @0x%x\n", list_off);
+        (*err_cnt)++;
+        return -1;
+    }
+    const uint8_t *c = hive + BIXI_REGF_HDR_SIZE + list_off;
+    uint32_t csz = (uint32_t)(-read_s32_le(c));
+    if (csz < 8U) {
+        (*err_cnt)++;
+        return -1;
+    }
+    uint16_t cnt = read_u16_le(c + 6);
+    if ((c[4] == 'l' && (c[5] == 'f' || c[5] == 'h'))) {
+        if (8U + (uint32_t)cnt * 8U > csz) {
+            if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] lf/lh @0x%x count=%u overflows cell %u\n", list_off, cnt, csz);
+            (*err_cnt)++;
+            return -1;
+        }
+        for (uint16_t i = 0; i < cnt; i++) {
+            if (*out_cnt == *out_cap) {
+                size_t nc = (*out_cap == 0) ? 64 : (*out_cap * 2);
+                uint32_t *na = (uint32_t *)realloc(*out_arr, nc * sizeof(uint32_t));
+                if (!na) return -2;
+                *out_arr = na;
+                *out_cap = nc;
+            }
+            (*out_arr)[(*out_cnt)++] = read_u32_le(c + 8U + (size_t)i * 8U);
+        }
+        return 0;
+    }
+    if (c[4] == 'l' && c[5] == 'i') {
+        if (8U + (uint32_t)cnt * 4U > csz) {
+            if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] li @0x%x count=%u overflows cell %u\n", list_off, cnt, csz);
+            (*err_cnt)++;
+            return -1;
+        }
+        for (uint16_t i = 0; i < cnt; i++) {
+            if (*out_cnt == *out_cap) {
+                size_t nc = (*out_cap == 0) ? 64 : (*out_cap * 2);
+                uint32_t *na = (uint32_t *)realloc(*out_arr, nc * sizeof(uint32_t));
+                if (!na) return -2;
+                *out_arr = na;
+                *out_cap = nc;
+            }
+            (*out_arr)[(*out_cnt)++] = read_u32_le(c + 8U + (size_t)i * 4U);
+        }
+        return 0;
+    }
+    if (c[4] == 'r' && c[5] == 'i') {
+        if (8U + (uint32_t)cnt * 4U > csz) {
+            if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] ri @0x%x count=%u overflows cell %u\n", list_off, cnt, csz);
+            (*err_cnt)++;
+            return -1;
+        }
+        for (uint16_t i = 0; i < cnt; i++) {
+            uint32_t sub = read_u32_le(c + 8U + (size_t)i * 4U);
+            int rc = collect_subkeys_checked(hive, bins_sz, cmap, sub, out_arr, out_cnt, out_cap,
+                                             depth + 1, err_cnt);
+            if (rc == -2) return -2;
+        }
+        return 0;
+    }
+    if (*err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] subkey list @0x%x bad sig %02x%02x\n", list_off, c[4], c[5]);
+    (*err_cnt)++;
+    return -1;
+}
+
+static int verify_and_sanitize_hive(const char *hive_path, int allow_dirty_sync, int do_repair) {
+    size_t hive_len = 0;
+    uint8_t *buf = slurp_file_any(hive_path, &hive_len);
+    if (!buf || hive_len < BIXI_REGF_HDR_SIZE || memcmp(buf, "regf", 4) != 0) {
+        fprintf(stderr, "[ERROR] '%s' is not a valid Windows regf hive\n", hive_path);
+        free(buf);
+        return 1;
+    }
+
+    uint32_t seq1     = read_u32_le(buf + 4);
+    uint32_t seq2     = read_u32_le(buf + 8);
+    uint32_t root_off = read_u32_le(buf + 0x24);
+    uint32_t bins_sz  = read_u32_le(buf + 0x28);
+    uint32_t flags    = read_u32_le(buf + 0x90);
+    uint32_t csum     = read_u32_le(buf + 0x1FC);
+
+    if (bins_sz == 0 || (bins_sz % 4096U) != 0 || BIXI_REGF_HDR_SIZE + (size_t)bins_sz > hive_len) {
+        fprintf(stderr, "[ERROR] '%s' bad HiveBinsDataSize=0x%x (file_len=0x%zx)\n",
+                hive_path, bins_sz, hive_len);
+        free(buf);
+        return 1;
+    }
+
+    /* 1. Walk all HBINs & index every cell start in O(1) map (1 byte per 8B slot) */
+    size_t nslots = (size_t)(bins_sz >> 3);
+    uint8_t *cmap = (uint8_t *)calloc(nslots, 1);
+    if (!cmap) {
+        free(buf);
+        return 1;
+    }
+
+    size_t hbin_cnt = 0;
+    size_t cell_cnt = 0;
+    size_t err_cnt  = 0;
+    uint32_t hoff = 0;
+    while (hoff < bins_sz) {
+        const uint8_t *hb = buf + BIXI_REGF_HDR_SIZE + hoff;
+        if (memcmp(hb, "hbin", 4) != 0) {
+            fprintf(stderr, "  [HIVE-ERR] hbin @0x%x bad sig\n", hoff);
+            err_cnt++;
+            break;
+        }
+        uint32_t stored_off = read_u32_le(hb + 4);
+        uint32_t hsz        = read_u32_le(hb + 8);
+        if (stored_off != hoff || hsz == 0 || (hsz % 4096U) != 0 || hoff + hsz > bins_sz) {
+            fprintf(stderr, "  [HIVE-ERR] hbin @0x%x bad stored_off=0x%x size=0x%x\n",
+                    hoff, stored_off, hsz);
+            err_cnt++;
+            break;
+        }
+        hbin_cnt++;
+        uint32_t c = 0x20U;
+        while (c < hsz) {
+            if (c + 8U > hsz) {
+                fprintf(stderr, "  [HIVE-ERR] hbin @0x%x+0x%x truncated cell\n", hoff, c);
+                err_cnt++;
+                break;
+            }
+            int32_t rsz = read_s32_le(hb + c);
+            uint32_t csz = (rsz < 0) ? (uint32_t)(-rsz) : (uint32_t)rsz;
+            if (csz < 8U || (csz & 7U) != 0 || c + csz > hsz) {
+                fprintf(stderr, "  [HIVE-ERR] hbin @0x%x+0x%x bad cell size %d\n", hoff, c, rsz);
+                err_cnt++;
+                break;
+            }
+            cmap[(hoff + c) >> 3] = (rsz < 0) ? 2U : 1U;
+            cell_cnt++;
+            c += csz;
+        }
+        if (err_cnt > 0) break;
+        hoff += hsz;
+    }
+
+    /* 2. Full iterative tree walk from root_off */
+    size_t key_cnt = 0;
+    size_t val_cnt = 0;
+    size_t repaired_empty_lists = 0;
+    uint32_t root_sk = 0xFFFFFFFFU;
+
+    if (err_cnt == 0) {
+        size_t st_cap = 4096, st_len = 0;
+        struct nk_walk_item *st = (struct nk_walk_item *)malloc(st_cap * sizeof(*st));
+        uint32_t *sub_arr = NULL;
+        size_t sub_cap = 0;
+        if (!st) {
+            free(cmap);
+            free(buf);
+            return 1;
+        }
+        st[st_len++] = (struct nk_walk_item){ root_off, 0xFFFFFFFFU };
+
+        while (st_len > 0) {
+            struct nk_walk_item cur = st[--st_len];
+            uint32_t off = cur.off;
+            if (off >= bins_sz || (off & 7U) != 0 || cmap[off >> 3] != 2U) {
+                if (cmap[off >> 3] == 3U) {
+                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] cycle at nk @0x%x\n", off);
+                } else {
+                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] invalid/free nk @0x%x\n", off);
+                }
+                err_cnt++;
+                continue;
+            }
+            cmap[off >> 3] = 3U; /* mark visited */
+            uint8_t *nk = buf + BIXI_REGF_HDR_SIZE + off;
+            uint32_t csz = (uint32_t)(-read_s32_le(nk));
+            if (csz < 0x50U || nk[4] != 'n' || nk[5] != 'k') {
+                if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] bad nk sig/size @0x%x\n", off);
+                err_cnt++;
+                continue;
+            }
+            uint16_t nlen = read_u16_le(nk + 0x4C);
+            if (0x50U + (uint32_t)nlen > csz) {
+                if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x name overflows cell\n", off);
+                err_cnt++;
+                continue;
+            }
+            key_cnt++;
+
+            uint32_t parent   = read_u32_le(nk + 0x14);
+            uint32_t sub_cnt  = read_u32_le(nk + 0x18);
+            uint32_t sub_list = read_u32_le(nk + 0x20);
+            uint32_t v_cnt    = read_u32_le(nk + 0x28);
+            uint32_t v_list   = read_u32_le(nk + 0x2C);
+            uint32_t sk_off   = read_u32_le(nk + 0x30);
+
+            if (cur.expected_parent != 0xFFFFFFFFU && parent != cur.expected_parent) {
+                if (err_cnt < 20) {
+                    fprintf(stderr, "  [HIVE-ERR] nk @0x%x parent=0x%x != 0x%x\n",
+                            off, parent, cur.expected_parent);
+                }
+                err_cnt++;
+            }
+
+            /* Validate security descriptor (sk) */
+            if (sk_off >= bins_sz || (sk_off & 7U) != 0 || cmap[sk_off >> 3] != 2U) {
+                if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x bad sk @0x%x\n", off, sk_off);
+                err_cnt++;
+            } else {
+                const uint8_t *sk = buf + BIXI_REGF_HDR_SIZE + sk_off;
+                if (sk[4] != 's' || sk[5] != 'k') {
+                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x sk @0x%x bad sig\n", off, sk_off);
+                    err_cnt++;
+                } else if (off == root_off) {
+                    root_sk = sk_off;
+                }
+            }
+
+            /* Validate values */
+            if (v_cnt > 0) {
+                if (v_list >= bins_sz || (v_list & 7U) != 0 || cmap[v_list >> 3] != 2U) {
+                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x bad val_list @0x%x\n", off, v_list);
+                    err_cnt++;
+                } else {
+                    const uint8_t *vl = buf + BIXI_REGF_HDR_SIZE + v_list;
+                    uint32_t vlsz = (uint32_t)(-read_s32_le(vl));
+                    if (4U + v_cnt * 4U > vlsz) {
+                        if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x val_list overflow\n", off);
+                        err_cnt++;
+                    } else {
+                        for (uint32_t i = 0; i < v_cnt; i++) {
+                            uint32_t voff = read_u32_le(vl + 4U + (size_t)i * 4U);
+                            if (voff >= bins_sz || (voff & 7U) != 0 || cmap[voff >> 3] != 2U) {
+                                if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] nk @0x%x bad vk @0x%x\n", off, voff);
+                                err_cnt++;
+                                continue;
+                            }
+                            const uint8_t *vk = buf + BIXI_REGF_HDR_SIZE + voff;
+                            uint32_t vk_sz = (uint32_t)(-read_s32_le(vk));
+                            if (vk_sz < 0x18U || vk[4] != 'v' || vk[5] != 'k') {
+                                if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] bad vk @0x%x\n", voff);
+                                err_cnt++;
+                                continue;
+                            }
+                            val_cnt++;
+                            uint32_t dlen = read_u32_le(vk + 8);
+                            uint32_t doff = read_u32_le(vk + 12);
+                            if ((dlen & 0x80000000U) == 0 && dlen > 0) {
+                                if (doff >= bins_sz || (doff & 7U) != 0 || cmap[doff >> 3] != 2U) {
+                                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] vk @0x%x bad data @0x%x\n", voff, doff);
+                                    err_cnt++;
+                                } else if (dlen > 16344U) {
+                                    const uint8_t *db = buf + BIXI_REGF_HDR_SIZE + doff;
+                                    if (db[4] == 'd' && db[5] == 'b') {
+                                        uint16_t nseg = read_u16_le(db + 6);
+                                        uint32_t loff = read_u32_le(db + 8);
+                                        if (loff >= bins_sz || (loff & 7U) != 0 || cmap[loff >> 3] != 2U) {
+                                            if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] db @0x%x bad seglist @0x%x\n", doff, loff);
+                                            err_cnt++;
+                                        } else {
+                                            const uint8_t *sl = buf + BIXI_REGF_HDR_SIZE + loff;
+                                            for (uint16_t si = 0; si < nseg; si++) {
+                                                uint32_t seg = read_u32_le(sl + 4U + (size_t)si * 4U);
+                                                if (seg >= bins_sz || (seg & 7U) != 0 || cmap[seg >> 3] != 2U) {
+                                                    if (err_cnt < 20) fprintf(stderr, "  [HIVE-ERR] db @0x%x bad seg @0x%x\n", doff, seg);
+                                                    err_cnt++;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Validate / sanitize subkey list */
+            if (sub_cnt == 0) {
+                if (sub_list != 0xFFFFFFFFU) {
+                    /* Safe repair for libhivex empty-lh bug */
+                    if (do_repair) {
+                        if (sub_list < bins_sz && (sub_list & 7U) == 0 && cmap[sub_list >> 3] == 2U) {
+                            uint8_t *lc = buf + BIXI_REGF_HDR_SIZE + sub_list;
+                            int32_t lrsz = read_s32_le(lc);
+                            uint16_t lcnt = read_u16_le(lc + 6);
+                            if (lrsz < 0 && lcnt == 0 &&
+                                ((lc[4] == 'l' && (lc[5] == 'h' || lc[5] == 'f' || lc[5] == 'i')) ||
+                                 (lc[4] == 'r' && lc[5] == 'i'))) {
+                                write_u32_le(lc, (uint32_t)(-lrsz)); /* mark free */
+                                cmap[sub_list >> 3] = 1U;
+                            }
+                        }
+                        write_u32_le(nk + 0x20, 0xFFFFFFFFU);
+                        repaired_empty_lists++;
+                    } else {
+                        if (err_cnt < 20) {
+                            fprintf(stderr, "  [HIVE-ERR] nk @0x%x sub_cnt=0 but sub_list=0x%x\n",
+                                    off, sub_list);
+                        }
+                        err_cnt++;
+                    }
+                }
+            } else {
+                size_t sub_cnt_found = 0;
+                int crc = collect_subkeys_checked(buf, bins_sz, cmap, sub_list,
+                                                  &sub_arr, &sub_cnt_found, &sub_cap, 0, &err_cnt);
+                if (crc == -2) {
+                    free(sub_arr);
+                    free(st);
+                    free(cmap);
+                    free(buf);
+                    return 1;
+                }
+                if (sub_cnt_found != sub_cnt) {
+                    if (err_cnt < 20) {
+                        fprintf(stderr, "  [HIVE-ERR] nk @0x%x sub_cnt=%u != actual %zu\n",
+                                off, sub_cnt, sub_cnt_found);
+                    }
+                    err_cnt++;
+                }
+                for (size_t i = 0; i < sub_cnt_found; i++) {
+                    if (st_len == st_cap) {
+                        st_cap *= 2;
+                        struct nk_walk_item *nst =
+                            (struct nk_walk_item *)realloc(st, st_cap * sizeof(*st));
+                        if (!nst) {
+                            free(sub_arr);
+                            free(st);
+                            free(cmap);
+                            free(buf);
+                            return 1;
+                        }
+                        st = nst;
+                    }
+                    st[st_len++] = (struct nk_walk_item){ sub_arr[i], off };
+                }
+            }
+        }
+        free(sub_arr);
+        free(st);
+    }
+
+    /* 3. Verify SK circular linked list */
+    size_t sk_cnt = 0;
+    if (err_cnt == 0 && root_sk != 0xFFFFFFFFU) {
+        uint32_t cur_sk = root_sk;
+        uint32_t prev_sk = 0xFFFFFFFFU;
+        for (size_t guard = 0; guard < 100000; guard++) {
+            if (cur_sk >= bins_sz || (cur_sk & 7U) != 0 || cmap[cur_sk >> 3] != 2U) {
+                fprintf(stderr, "  [HIVE-ERR] broken sk chain @0x%x\n", cur_sk);
+                err_cnt++;
+                break;
+            }
+            const uint8_t *sk = buf + BIXI_REGF_HDR_SIZE + cur_sk;
+            if (sk[4] != 's' || sk[5] != 'k') {
+                fprintf(stderr, "  [HIVE-ERR] bad sk sig in chain @0x%x\n", cur_sk);
+                err_cnt++;
+                break;
+            }
+            uint32_t fl = read_u32_le(sk + 8);
+            uint32_t bl = read_u32_le(sk + 12);
+            if (prev_sk != 0xFFFFFFFFU && bl != prev_sk) {
+                fprintf(stderr, "  [HIVE-ERR] sk @0x%x blink=0x%x != prev 0x%x\n", cur_sk, bl, prev_sk);
+                err_cnt++;
+                break;
+            }
+            sk_cnt++;
+            prev_sk = cur_sk;
+            cur_sk = fl;
+            if (cur_sk == root_sk) break;
+        }
+        if (err_cnt == 0 && cur_sk != root_sk) {
+            fprintf(stderr, "  [HIVE-ERR] sk chain did not close back to 0x%x\n", root_sk);
+            err_cnt++;
+        }
+    }
+    free(cmap);
+
+    if (err_cnt > 0) {
+        fprintf(stderr,
+                "[CORRUPT] Hive '%s' FAILED structural check (%zu error(s); hbins=%zu keys=%zu vals=%zu)\n",
+                hive_path, err_cnt, hbin_cnt, key_cnt, val_cnt);
+        free(buf);
+        return 1;
+    }
+
+    int need_write = 0;
+    uint32_t new_seq = seq1;
+    if (seq1 != seq2) {
+        if (!allow_dirty_sync) {
+            fprintf(stderr,
+                    "[DIRTY] Hive '%s' is structurally intact (hbins=%zu keys=%zu vals=%zu sk=%zu) "
+                    "but seq1=0x%x != seq2=0x%x (re-run with --allow-dirty-sync to clean header)\n",
+                    hive_path, hbin_cnt, key_cnt, val_cnt, sk_cnt, seq1, seq2);
+            free(buf);
+            return 10;
+        }
+        new_seq = ((int32_t)(seq1 - seq2) >= 0 ? seq1 : seq2) + 1U;
+        write_u32_le(buf + 4, new_seq);
+        write_u32_le(buf + 8, new_seq);
+        need_write = 1;
+    }
+    if (do_repair && (flags & 1U) != 0) {
+        write_u32_le(buf + 0x90, flags & ~1U);
+        need_write = 1;
+    }
+    if (repaired_empty_lists > 0) {
+        need_write = 1;
+    }
+    uint32_t final_cs = calc_regf_checksum(buf);
+    if (do_repair && csum != final_cs) {
+        need_write = 1;
+    }
+    if (need_write) {
+        write_u32_le(buf + 0x1FC, final_cs);
+        FILE *wfp = fopen(hive_path, "wb");
+        if (!wfp || fwrite(buf, 1, hive_len, wfp) != hive_len) {
+            if (wfp) fclose(wfp);
+            free(buf);
+            fprintf(stderr, "[ERROR] Failed writing sanitized hive '%s'\n", hive_path);
+            return 1;
+        }
+        if (fclose(wfp) != 0) {
+            free(buf);
+            return 1;
+        }
+    }
+    free(buf);
+
+    printf("  [VERIFY-OK] %s: hbins=%zu cells=%zu keys=%zu vals=%zu sk=%zu seq=0x%x->0x%x fixed_empty_lh=%zu flags=0x%x->0x%x\n",
+           hive_path, hbin_cnt, cell_cnt, key_cnt, val_cnt, sk_cnt,
+           seq1, new_seq, repaired_empty_lists, flags, (do_repair ? (flags & ~1U) : flags));
     return 0;
 }
 
@@ -1626,9 +2137,13 @@ static int cmd_inject_cert_recover(const char *sw_path,
  * Arms a one-shot SetupType=2 (SETUPTYPE_NOREBOOT) command in HKLM\SYSTEM\Setup
  * executed by winlogon.exe as NT AUTHORITY\SYSTEM BEFORE Explorer starts, with
  * zero SCM startup lock deadlock and zero UAC prompts.
- * Also removes any legacy BixiStage3B SCM service and stale mouse-bound
- * Enum\HID\BIXI3910 / VID_06CB&PID_3910 child PDO entries so Windows cleanly
- * binds the native 10-point multi-touch HID class driver on boot.
+ *
+ * NOTE: We intentionally do NOT delete ControlSet001\Enum\HID\* offline via
+ * libhivex because hivex_node_delete_child() leaves sub_cnt=0 with a non-NIL
+ * empty lh subkey list when deleting the last child of a key. Stale HID child
+ * PDOs are removed cleanly online via `pnputil /remove-device "ACPI\BIXI3910\0" /subtree`.
+ * After hivex_commit(), verify_and_sanitize_hive() repairs any pre-existing
+ * empty subkey lists and validates every HBIN/NK/VK/SK cell before returning.
  */
 static int cmd_arm_setup_cmd(const char *sys_path,
                              const char *cmd_line,
@@ -1657,7 +2172,7 @@ static int cmd_arm_setup_cmd(const char *sys_path,
         }
     }
 
-    /* Clean up legacy SCM service and stale mouse-mode HID child PDO entries */
+    /* Clean up legacy BixiStage3B SCM service only (Services always has hundreds of siblings) */
     const uint32_t targets[2] = { 1U, cur_cs };
     for (size_t i = 0; i < 2; i++) {
         if (i == 1 && targets[1] == targets[0]) continue;
@@ -1668,12 +2183,6 @@ static int cmd_arm_setup_cmd(const char *sys_path,
         hive_node_h svcs = hivex_node_get_child(h, cs, "Services");
         if (svcs) {
             delete_child_if_present(h, svcs, "BixiStage3B");
-        }
-        hive_node_h en = hivex_node_get_child(h, cs, "Enum");
-        hive_node_h hid = en ? hivex_node_get_child(h, en, "HID") : 0;
-        if (hid) {
-            delete_child_if_present(h, hid, "BIXI3910");
-            delete_child_if_present(h, hid, "VID_06CB&PID_3910");
         }
     }
 
@@ -1698,7 +2207,10 @@ static int cmd_arm_setup_cmd(const char *sys_path,
     hivex_close(h);
     if (rc == 0) {
         sync_committed_regf_header(sys_path);
-        printf("  [OK] Armed SetupType=2 CmdLine='%s' & purged stale HID/BIXI3910 cache (seq=0x%x, recovered=%d)\n",
+        rc = verify_and_sanitize_hive(sys_path, 0, 1);
+    }
+    if (rc == 0) {
+        printf("  [OK] Armed SetupType=2 CmdLine='%s' & verified hive integrity (seq=0x%x, recovered=%d)\n",
                cmd_line, seq, recovered);
     }
     return rc ? 1 : 0;
@@ -1742,6 +2254,10 @@ int main(int argc, char **argv) {
         return cmd_arm_setup_cmd(argv[2], argv[3],
                                  (const char *const *)(argv + 4), (size_t)(argc - 4));
     }
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "verify-repair-hive") == 0) {
+        int allow_dirty = (argc == 4 && strcmp(argv[3], "--allow-dirty-sync") == 0) ? 1 : 0;
+        return verify_and_sanitize_hive(argv[2], allow_dirty, 1);
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
         return cmd_strip_spbcd(argv[2], opt);
@@ -1758,8 +2274,9 @@ int main(int argc, char **argv) {
             "  %s finish-oobe <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s add-oneshot-svc <SYSTEM> <SvcName> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s arm-setup-cmd <SYSTEM> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
+            "  %s verify-repair-hive <HIVE> [--allow-dirty-sync]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
             argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-            argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

@@ -688,7 +688,7 @@ static VOID BixiBatPollThread(PVOID StartContext) {
 
     BixiBatLogFile(
         ext,
-        "[STAGE 1] v0.4.3 poll thread started (FDO=%p PDO=%p TLMM=%p cntfrq=%llu Hz)\r\n",
+        "[STAGE 1] v0.4.4 poll thread started (FDO=%p PDO=%p TLMM=%p cntfrq=%llu Hz)\r\n",
         ext->Fdo,
         ext->Pdo,
         (const void *)ext->TlmmBase,
@@ -1303,7 +1303,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_POWER]           = BixiBatPower;
     DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL]  = BixiBatSystemControl;
 
-    DbgPrint("[BixiBattery] DriverEntry v0.4.3 (Dual-Cell TI BQ27Z561 3900+1265 mAh, anchor=%p)\n",
+    DbgPrint("[BixiBattery] DriverEntry v0.4.4 (Dual-Cell TI BQ27Z561 3900+1265 mAh, anchor=%p)\n",
              g_BixiBatRelocAnchor);
     return STATUS_SUCCESS;
 }
