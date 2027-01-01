@@ -97,7 +97,7 @@ typedef struct _BIXI_BAT_EXT {
     PDEVICE_OBJECT     Fdo;
     PDEVICE_OBJECT     Pdo;
     PDEVICE_OBJECT     LowerDevice;
-    PVOID              ClassData;
+    PVOID volatile     ClassData;
     volatile uint8_t  *TlmmBase;
     uint64_t           CntFrqHz;
 
@@ -113,6 +113,7 @@ typedef struct _BIXI_BAT_EXT {
     PVOID              ThreadObj;
     ULONG              PollCount;
     ULONG              FailStreak;
+    ULONG              LogWrites;
 } BIXI_BAT_EXT;
 
 /* Forward declarations */
@@ -124,10 +125,26 @@ static NTSTATUS BixiBatDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 static NTSTATUS BixiBatPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 static NTSTATUS BixiBatPower(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 static NTSTATUS BixiBatSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+static NTSTATUS BixiBatQueryTag(PVOID Context, PULONG BatteryTag);
+static NTSTATUS BixiBatQueryInformation(
+    PVOID Context,
+    ULONG BatteryTag,
+    BATTERY_QUERY_INFORMATION_LEVEL Level,
+    LONG AtRate,
+    PVOID Buffer,
+    ULONG BufferLength,
+    PULONG ReturnedLength);
+static NTSTATUS BixiBatSetInformation(
+    PVOID Context,
+    ULONG BatteryTag,
+    BATTERY_SET_INFORMATION_LEVEL Level,
+    PVOID Buffer);
+static NTSTATUS BixiBatQueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS BatteryStatus);
+static NTSTATUS BixiBatSetStatusNotify(PVOID Context, ULONG BatteryTag, PBATTERY_NOTIFY BatteryNotify);
+static NTSTATUS BixiBatDisableStatusNotify(PVOID Context);
 
-/* Non-empty .reloc & .data anchors for Windows ARM64 kernel PE32+ loader */
-const void * const g_BixiBatRelocAnchor = (const void *)&DriverEntry;
-static volatile ULONG g_BixiBatInitCount = 1U;
+/* Writable .data anchor emitting valid DIR64 .reloc (matches BixiTouchS3910) */
+static PVOID volatile g_BixiBatRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
 
 /* =========================================================================
  * Minimal freestanding memory & logging helpers
@@ -148,7 +165,12 @@ static inline void BixiMemCopy(void *dst, const void *src, size_t n) {
     }
 }
 
-static void BixiBatLog(const char *fmt, ...) {
+/*
+ * File logger strictly for dedicated PASSIVE_LEVEL poll thread (never called
+ * from IRP dispatch, PnP, or BATTC callbacks). Uses FILE_WRITE_THROUGH on the
+ * first 8 startup checkpoints so boot diagnostics hit physical UFS immediately.
+ */
+static void BixiBatLogFile(BIXI_BAT_EXT *ext, const char *fmt, ...) {
     char buf[256];
     va_list ap;
     int len;
@@ -156,6 +178,7 @@ static void BixiBatLog(const char *fmt, ...) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     HANDLE hFile = NULL;
+    ULONG createOpts = FILE_SYNCHRONOUS_IO_NONALERT;
     NTSTATUS st;
 
     va_start(ap, fmt);
@@ -171,6 +194,11 @@ static void BixiBatLog(const char *fmt, ...) {
 
     DbgPrint("[BixiBattery] %s", buf);
 
+    if (ext != NULL && ext->LogWrites < 8U) {
+        ext->LogWrites++;
+        createOpts |= FILE_WRITE_THROUGH;
+    }
+
     RtlInitUnicodeString(&path, (PCWSTR)u"\\??\\C:\\Windows\\Temp\\bixi_battery.log");
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     st = ZwCreateFile(
@@ -182,7 +210,7 @@ static void BixiBatLog(const char *fmt, ...) {
         FILE_ATTRIBUTE_NORMAL,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         FILE_OPEN_IF,
-        FILE_SYNCHRONOUS_IO_NONALERT,
+        createOpts,
         NULL,
         0);
     if (!NT_SUCCESS(st)) {
@@ -197,7 +225,7 @@ static void BixiBatLog(const char *fmt, ...) {
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN_IF,
-            FILE_SYNCHRONOUS_IO_NONALERT,
+            createOpts,
             NULL,
             0);
     }
@@ -647,13 +675,93 @@ static BOOLEAN BixiPollPack(BIXI_BAT_EXT *ext, BIXI_PACK_SNAPSHOT *outSnap) {
 static VOID BixiBatPollThread(PVOID StartContext) {
     BIXI_BAT_EXT *ext = (BIXI_BAT_EXT *)StartContext;
     LARGE_INTEGER timeout;
+    BIXI_PACK_SNAPSHOT initial;
+    NTSTATUS st;
 
-    BixiBatLog("poll thread started (cntfrq=%llu Hz)\r\n", (unsigned long long)ext->CntFrqHz);
+    /* Wait 300 ms so IRP_MN_START_DEVICE completes and PnP locks unwind first */
+    timeout.QuadPart = -3000000LL;
+    KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &timeout);
+    if (ext->StopThread) {
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
+
+    BixiBatLogFile(
+        ext,
+        "[STAGE 1] v0.4.3 poll thread started (FDO=%p PDO=%p TLMM=%p cntfrq=%llu Hz)\r\n",
+        ext->Fdo,
+        ext->Pdo,
+        (const void *)ext->TlmmBase,
+        (unsigned long long)ext->CntFrqHz);
+
+    /* Stage 2: initial BQ27Z561 dual-cell telemetry probe */
+    if (BixiPollPack(ext, &initial)) {
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+        ext->Snap = initial;
+        KeReleaseSpinLock(&ext->Lock, irql);
+        BixiBatLogFile(
+            ext,
+            "[STAGE 2] BQ27Z561 OK: cells=0x%x soc=%u%% rm=%u/%u mWh V=%u mV rate=%d mW st=0x%x "
+            "[M:%u mV %d mA %u/%u mAh] [S:%u mV %d mA %u/%u mAh]\r\n",
+            (unsigned)initial.ValidCells,
+            (unsigned)initial.SocPct,
+            (unsigned)initial.RemCapMwh,
+            (unsigned)initial.FullChargeCapMwh,
+            (unsigned)initial.VoltageMv,
+            (int)initial.RateMw,
+            (unsigned)initial.PowerState,
+            (unsigned)initial.Main.VoltageMv, (int)initial.Main.CurrentMa,
+            (unsigned)initial.Main.RmMah, (unsigned)initial.Main.FccMah,
+            (unsigned)initial.Sub.VoltageMv, (int)initial.Sub.CurrentMa,
+            (unsigned)initial.Sub.RmMah, (unsigned)initial.Sub.FccMah);
+    } else {
+        BixiBatLogFile(ext, "[STAGE 2] BQ27Z561 initial probe NACKed (will keep retrying)\r\n");
+    }
+
+    if (ext->StopThread) {
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
+
+    /* Stage 3: register with BATTC.SYS using BATTERY_MINIPORT_INFO_V1_1 (includes Fdo) */
+    if (ext->ClassData == NULL) {
+        BATTERY_MINIPORT_INFO_V1_1 mi;
+        PVOID classData = NULL;
+        BixiMemZero(&mi, sizeof(mi));
+        mi.MajorVersion        = BATTERY_CLASS_MAJOR_VERSION;
+        mi.MinorVersion        = BATTERY_CLASS_MINOR_VERSION_1;
+        mi.Context             = ext;
+        mi.QueryTag            = BixiBatQueryTag;
+        mi.QueryInformation    = BixiBatQueryInformation;
+        mi.SetInformation      = BixiBatSetInformation;
+        mi.QueryStatus         = BixiBatQueryStatus;
+        mi.SetStatusNotify     = BixiBatSetStatusNotify;
+        mi.DisableStatusNotify = BixiBatDisableStatusNotify;
+        mi.Pdo                 = ext->Pdo;
+        mi.DeviceName          = NULL;
+        mi.Fdo                 = ext->Fdo;
+
+        st = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&mi, &classData);
+        if (NT_SUCCESS(st) && classData != NULL) {
+            __asm__ __volatile__("dmb ish" ::: "memory");
+            ext->ClassData = classData;
+            BixiBatLogFile(ext, "[STAGE 3] BatteryClassInitializeDevice(V1_1) OK (ClassData=%p)\r\n", classData);
+        } else {
+            BixiBatLogFile(ext, "[STAGE 3] BatteryClassInitializeDevice(V1_1) FAILED: 0x%08X\r\n", (unsigned)st);
+        }
+    }
 
     while (!ext->StopThread) {
         BIXI_PACK_SNAPSHOT next;
         BOOLEAN ok;
         BOOLEAN shouldNotify = FALSE;
+        PVOID classData;
+
+        timeout.QuadPart = -((LONGLONG)BIXI_POLL_INTERVAL_MS * 10000LL);
+        KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &timeout);
+        if (ext->StopThread) {
+            break;
+        }
 
         ok = BixiPollPack(ext, &next);
         if (ok) {
@@ -668,6 +776,7 @@ static VOID BixiBatPollThread(PVOID StartContext) {
                 if (next.PowerState != ext->NotifyCriteria.PowerState ||
                     next.RemCapMwh < ext->NotifyCriteria.LowCapacity ||
                     next.RemCapMwh > ext->NotifyCriteria.HighCapacity) {
+                    ext->NotifyEnabled = FALSE;
                     shouldNotify = TRUE;
                 }
             } else if (next.PowerState != prevState || next.RemCapMwh != prevCap) {
@@ -676,9 +785,10 @@ static VOID BixiBatPollThread(PVOID StartContext) {
             KeReleaseSpinLock(&ext->Lock, irql);
 
             ext->PollCount++;
-            /* Log first 5 polls, then every 30 polls (~1 min) to keep log compact */
-            if (ext->PollCount <= 5 || (ext->PollCount % 30U) == 0) {
-                BixiBatLog(
+            /* Log first 4 polls, then every 30 polls (~1 min) to keep log compact */
+            if (ext->PollCount <= 4 || (ext->PollCount % 30U) == 0) {
+                BixiBatLogFile(
+                    ext,
                     "poll#%u cells=0x%x soc=%u%% rm=%u/%u mWh V=%u mV rate=%d mW st=0x%x T=%u.%uC "
                     "[M:%u mV %d mA %u/%u mAh] [S:%u mV %d mA %u/%u mAh]\r\n",
                     ext->PollCount,
@@ -697,22 +807,22 @@ static VOID BixiBatPollThread(PVOID StartContext) {
                     (unsigned)next.Sub.RmMah, (unsigned)next.Sub.FccMah);
             }
 
-            if (shouldNotify && ext->ClassData != NULL) {
-                BatteryClassStatusNotify(ext->ClassData);
+            classData = ext->ClassData;
+            if (shouldNotify && classData != NULL) {
+                BatteryClassStatusNotify(classData);
             }
         } else {
             ext->FailStreak++;
             if (ext->FailStreak <= 3 || (ext->FailStreak % 30U) == 0) {
-                BixiBatLog("poll failed (streak=%u), holding last valid snapshot\r\n",
-                           (unsigned)ext->FailStreak);
+                BixiBatLogFile(
+                    ext,
+                    "poll failed (streak=%u), holding last valid snapshot\r\n",
+                    (unsigned)ext->FailStreak);
             }
         }
-
-        timeout.QuadPart = -((LONGLONG)BIXI_POLL_INTERVAL_MS * 10000LL);
-        KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &timeout);
     }
 
-    BixiBatLog("poll thread exiting\r\n");
+    BixiBatLogFile(ext, "poll thread exiting\r\n");
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -968,6 +1078,8 @@ static NTSTATUS BixiBatForwardSync(BIXI_BAT_EXT *ext, PIRP Irp) {
 }
 
 static VOID BixiBatStopHardware(BIXI_BAT_EXT *ext) {
+    PVOID classData;
+
     ext->Started = FALSE;
 
     if (ext->ThreadObj != NULL) {
@@ -978,9 +1090,10 @@ static VOID BixiBatStopHardware(BIXI_BAT_EXT *ext) {
         ext->ThreadObj = NULL;
     }
 
-    if (ext->ClassData != NULL) {
-        BatteryClassUnload(ext->ClassData);
-        ext->ClassData = NULL;
+    classData = ext->ClassData;
+    ext->ClassData = NULL;
+    if (classData != NULL) {
+        BatteryClassUnload(classData);
     }
 
     if (ext->TlmmBase != NULL) {
@@ -991,7 +1104,6 @@ static VOID BixiBatStopHardware(BIXI_BAT_EXT *ext) {
 
 static NTSTATUS BixiBatStartDevice(BIXI_BAT_EXT *ext) {
     PHYSICAL_ADDRESS pa;
-    BIXI_PACK_SNAPSHOT initial;
     HANDLE hThread = NULL;
     NTSTATUS st;
 
@@ -999,62 +1111,20 @@ static NTSTATUS BixiBatStartDevice(BIXI_BAT_EXT *ext) {
         pa.QuadPart = (LONGLONG)BIXI_TLMM_WINDOW_PA;
         ext->TlmmBase = (volatile uint8_t *)MmMapIoSpace(pa, BIXI_TLMM_WINDOW_SIZE, MmNonCached);
         if (ext->TlmmBase == NULL) {
-            BixiBatLog("MmMapIoSpace(TLMM 0x%llx) failed\r\n", (unsigned long long)BIXI_TLMM_WINDOW_PA);
+            DbgPrint("[BixiBattery] MmMapIoSpace(TLMM 0x%llx) failed\n",
+                     (unsigned long long)BIXI_TLMM_WINDOW_PA);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
 
     ext->CntFrqHz = BixiReadCntfrq();
+    ext->Started  = TRUE;
 
-    /* Perform initial synchronous read of both BQ27Z561 cells */
-    if (BixiPollPack(ext, &initial)) {
-        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
-        ext->Snap = initial;
-        KeReleaseSpinLock(&ext->Lock, irql);
-        BixiBatLog(
-            "START OK: cells=0x%x soc=%u%% rm=%u/%u mWh V=%u mV rate=%d mW st=0x%x "
-            "[M:%u mV %d mA %u/%u mAh] [S:%u mV %d mA %u/%u mAh]\r\n",
-            (unsigned)initial.ValidCells,
-            (unsigned)initial.SocPct,
-            (unsigned)initial.RemCapMwh,
-            (unsigned)initial.FullChargeCapMwh,
-            (unsigned)initial.VoltageMv,
-            (int)initial.RateMw,
-            (unsigned)initial.PowerState,
-            (unsigned)initial.Main.VoltageMv, (int)initial.Main.CurrentMa,
-            (unsigned)initial.Main.RmMah, (unsigned)initial.Main.FccMah,
-            (unsigned)initial.Sub.VoltageMv, (int)initial.Sub.CurrentMa,
-            (unsigned)initial.Sub.RmMah, (unsigned)initial.Sub.FccMah);
-    } else {
-        BixiBatLog("START WARN: initial BQ27Z561 read NACKed (will retry in poll thread)\r\n");
-    }
-
-    ext->Started = TRUE;
-
-    if (ext->ClassData == NULL) {
-        BATTERY_MINIPORT_INFO mi;
-        BixiMemZero(&mi, sizeof(mi));
-        mi.MajorVersion        = BATTERY_CLASS_MAJOR_VERSION;
-        mi.MinorVersion        = BATTERY_CLASS_MINOR_VERSION;
-        mi.Context             = ext;
-        mi.QueryTag            = BixiBatQueryTag;
-        mi.QueryInformation    = BixiBatQueryInformation;
-        mi.SetInformation      = BixiBatSetInformation;
-        mi.QueryStatus         = BixiBatQueryStatus;
-        mi.SetStatusNotify     = BixiBatSetStatusNotify;
-        mi.DisableStatusNotify = BixiBatDisableStatusNotify;
-        mi.Pdo                 = ext->Pdo;
-        mi.DeviceName          = NULL;
-
-        st = BatteryClassInitializeDevice(&mi, &ext->ClassData);
-        if (!NT_SUCCESS(st)) {
-            BixiBatLog("BatteryClassInitializeDevice failed: 0x%08X\r\n", (unsigned)st);
-            BixiBatStopHardware(ext);
-            return st;
-        }
-        BixiBatLog("BatteryClassInitializeDevice OK (ClassData=%p)\r\n", ext->ClassData);
-    }
-
+    /*
+     * Defer initial BQ27Z561 I2C probe, BatteryClassInitializeDevice(V1_1), and
+     * write-through file logging to BixiBatPollThread so IRP_MN_START_DEVICE
+     * completes cleanly on the PnP thread stack in <1 ms with zero re-entrancy.
+     */
     if (ext->ThreadObj == NULL) {
         ext->StopThread = 0;
         KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
@@ -1079,13 +1149,12 @@ static NTSTATUS BixiBatStartDevice(BIXI_BAT_EXT *ext) {
                 ext->ThreadObj = NULL;
             }
         } else {
-            BixiBatLog("PsCreateSystemThread failed: 0x%08X\r\n", (unsigned)st);
+            DbgPrint("[BixiBattery] PsCreateSystemThread failed: 0x%08X\n", (unsigned)st);
+            BixiBatStopHardware(ext);
+            return st;
         }
     }
 
-    if (ext->ClassData != NULL) {
-        BatteryClassStatusNotify(ext->ClassData);
-    }
     return STATUS_SUCCESS;
 }
 
@@ -1099,10 +1168,11 @@ static NTSTATUS BixiBatCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 static NTSTATUS BixiBatDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     BIXI_BAT_EXT *ext = (BIXI_BAT_EXT *)DeviceObject->DeviceExtension;
+    PVOID classData = ext->ClassData;
     NTSTATUS st;
 
-    if (ext->ClassData != NULL) {
-        st = BatteryClassIoctl(ext->ClassData, Irp);
+    if (classData != NULL) {
+        st = BatteryClassIoctl(classData, Irp);
         if (st != STATUS_NOT_SUPPORTED) {
             return st;
         }
@@ -1211,13 +1281,13 @@ static NTSTATUS BixiBatAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
 
-    BixiBatLog("AddDevice OK (FDO=%p PDO=%p)\r\n", fdo, PhysicalDeviceObject);
+    DbgPrint("[BixiBattery] AddDevice OK (FDO=%p PDO=%p)\n", fdo, PhysicalDeviceObject);
     return STATUS_SUCCESS;
 }
 
 static VOID BixiBatUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
-    BixiBatLog("DriverUnload\r\n");
+    DbgPrint("[BixiBattery] DriverUnload\n");
 }
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -1227,13 +1297,13 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->DriverUnload                          = BixiBatUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE]          = BixiBatCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]           = BixiBatCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP]         = BixiBatCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL]  = BixiBatDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP]             = BixiBatPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER]           = BixiBatPower;
     DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL]  = BixiBatSystemControl;
 
-    g_BixiBatInitCount++;
-    BixiBatLog("DriverEntry v0.4.0 (Dual-Cell TI BQ27Z561 3900+1265 mAh, init=%u)\r\n",
-               (unsigned)g_BixiBatInitCount);
+    DbgPrint("[BixiBattery] DriverEntry v0.4.3 (Dual-Cell TI BQ27Z561 3900+1265 mAh, anchor=%p)\n",
+             g_BixiBatRelocAnchor);
     return STATUS_SUCCESS;
 }

@@ -159,6 +159,7 @@ typedef VOID (*PKSTART_ROUTINE)(PVOID StartContext);
 #define IRP_MJ_CLOSE                    0x02
 #define IRP_MJ_DEVICE_CONTROL           0x0E
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL  0x0F
+#define IRP_MJ_CLEANUP                  0x12
 #define IRP_MJ_POWER                    0x16
 #define IRP_MJ_SYSTEM_CONTROL           0x17
 #define IRP_MJ_PNP                      0x1B
@@ -554,6 +555,21 @@ typedef struct _BATTERY_MINIPORT_INFO {
     PUNICODE_STRING              DeviceName;
 } BATTERY_MINIPORT_INFO, *PBATTERY_MINIPORT_INFO;
 
+typedef struct _BATTERY_MINIPORT_INFO_V1_1 {
+    USHORT                       MajorVersion;
+    USHORT                       MinorVersion;
+    PVOID                        Context;
+    BCLASS_QUERY_TAG             QueryTag;
+    BCLASS_QUERY_INFORMATION     QueryInformation;
+    BCLASS_SET_INFORMATION       SetInformation;
+    BCLASS_QUERY_STATUS          QueryStatus;
+    BCLASS_SET_STATUS_NOTIFY     SetStatusNotify;
+    BCLASS_DISABLE_STATUS_NOTIFY DisableStatusNotify;
+    PDEVICE_OBJECT               Pdo;
+    PUNICODE_STRING              DeviceName;
+    PDEVICE_OBJECT               Fdo;
+} BATTERY_MINIPORT_INFO_V1_1, *PBATTERY_MINIPORT_INFO_V1_1;
+
 /* File / Object constants for ZwCreateFile logging */
 #define OBJ_CASE_INSENSITIVE                    0x00000040UL
 #define OBJ_KERNEL_HANDLE                       0x00000200UL
@@ -567,6 +583,7 @@ typedef struct _BATTERY_MINIPORT_INFO {
 #define FILE_OPEN                               0x00000001UL
 #define FILE_OPEN_IF                            0x00000003UL
 #define FILE_OVERWRITE_IF                       0x00000005UL
+#define FILE_WRITE_THROUGH                      0x00000002UL
 #define FILE_SYNCHRONOUS_IO_NONALERT            0x00000020UL
 #define FILE_ATTRIBUTE_NORMAL                   0x00000080UL
 #define THREAD_ALL_ACCESS                       0x001FFFFFUL
@@ -615,6 +632,8 @@ _Static_assert(sizeof(BATTERY_NOTIFY) == 0x0C, "BATTERY_NOTIFY size");
 _Static_assert(sizeof(BATTERY_MINIPORT_INFO) == 0x50, "BATTERY_MINIPORT_INFO size");
 _Static_assert(offsetof(BATTERY_MINIPORT_INFO, Context) == 0x08, "BATTERY_MINIPORT_INFO.Context offset");
 _Static_assert(offsetof(BATTERY_MINIPORT_INFO, Pdo) == 0x40, "BATTERY_MINIPORT_INFO.Pdo offset");
+_Static_assert(sizeof(BATTERY_MINIPORT_INFO_V1_1) == 0x58, "BATTERY_MINIPORT_INFO_V1_1 size");
+_Static_assert(offsetof(BATTERY_MINIPORT_INFO_V1_1, Fdo) == 0x50, "BATTERY_MINIPORT_INFO_V1_1.Fdo offset");
 
 /* Inline WDM helpers */
 static inline PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp) {

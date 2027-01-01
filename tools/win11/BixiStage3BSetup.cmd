@@ -10,14 +10,14 @@ sc delete BixiStage3B >nul 2>&1
 
 set LOG=C:\Windows\Temp\bixi_stage3b_report.txt
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 3B v0.4.2: 10-Point Touch ^& Dual-Cell Battery Setup >> %LOG%
+echo  bixi-woa Stage 3B v0.4.3: 10-Point Touch ^& Dual-Cell Battery Setup >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
 time /t >> %LOG%
 ver >> %LOG%
 
 echo. >> %LOG%
-echo [1/5] Importing v0.4.2 Root CA / TrustedPublisher certs (no SCM wait)... >> %LOG%
+echo [1/5] Importing v0.4.3 Root CA / TrustedPublisher certs (no SCM wait)... >> %LOG%
 if exist C:\Windows\Temp\bixi_root_ca.cer (
     certutil -addstore -f Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
     certutil -f -enterprise -addstore Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
@@ -28,28 +28,7 @@ if exist C:\Windows\Temp\bixi_testsign.cer (
 )
 
 echo. >> %LOG%
-echo [2/5] Installing Dual-Cell TI BQ27Z561 Battery Driver (ACPI\BIXI2756)... >> %LOG%
-if exist C:\Windows\Temp\BixiBattery.inf (
-    del /f /q C:\Windows\Temp\bixi_pnp_bat.flg >nul 2>&1
-    del /f /q C:\Windows\Temp\bixi_pnp_bat.log >nul 2>&1
-    start "" /b cmd.exe /c "pnputil /add-driver C:\Windows\Temp\BixiBattery.inf /install < nul > C:\Windows\Temp\bixi_pnp_bat.log 2>&1 & echo DONE > C:\Windows\Temp\bixi_pnp_bat.flg"
-    for /L %%I in (1,1,15) do (
-        if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
-            ping -n 2 127.0.0.1 >nul 2>&1
-        )
-    )
-    if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
-        echo [WARN] BixiBattery pnputil exceeded 15s watchdog >> %LOG%
-        taskkill /f /t /im drvinst.exe >nul 2>&1
-        taskkill /f /t /im pnputil.exe >nul 2>&1
-    )
-    if exist C:\Windows\Temp\bixi_pnp_bat.log (
-        type C:\Windows\Temp\bixi_pnp_bat.log >> %LOG% 2>&1
-    )
-)
-
-echo. >> %LOG%
-echo [3/5] Installing S3910 v0.4.2 Multi-Touch ^& purging stale mouhid mouse child PDO... >> %LOG%
+echo [2/5] Installing S3910 v0.4.3 Stack-Safe 10-Point Multi-Touch ^& purging stale mouhid PDO... >> %LOG%
 if exist C:\Windows\Temp\BixiTouchS3910.inf (
     del /f /q C:\Windows\Temp\bixi_pnp_touch.flg >nul 2>&1
     del /f /q C:\Windows\Temp\bixi_pnp_touch.log >nul 2>&1
@@ -71,6 +50,34 @@ if exist C:\Windows\Temp\BixiTouchS3910.inf (
 pnputil /remove-device "ACPI\BIXI3910\0" /subtree < nul >> %LOG% 2>&1
 ping -n 2 127.0.0.1 >nul 2>&1
 pnputil /scan-devices < nul >> %LOG% 2>&1
+
+rem Flush pre-battery checkpoint to win_esp so touch setup status is always preserved
+mountvol S: /s >nul 2>&1
+if exist S:\EFI\bixi-woa\ (
+    copy /Y %LOG% S:\EFI\bixi-woa\bixi_stage3b_report.txt >nul 2>&1
+)
+mountvol S: /d >nul 2>&1
+
+echo. >> %LOG%
+echo [3/5] Installing Dual-Cell TI BQ27Z561 Battery Driver v0.4.3 (ACPI\BIXI2756)... >> %LOG%
+if exist C:\Windows\Temp\BixiBattery.inf (
+    del /f /q C:\Windows\Temp\bixi_pnp_bat.flg >nul 2>&1
+    del /f /q C:\Windows\Temp\bixi_pnp_bat.log >nul 2>&1
+    start "" /b cmd.exe /c "pnputil /add-driver C:\Windows\Temp\BixiBattery.inf /install < nul > C:\Windows\Temp\bixi_pnp_bat.log 2>&1 & echo DONE > C:\Windows\Temp\bixi_pnp_bat.flg"
+    for /L %%I in (1,1,15) do (
+        if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
+            ping -n 2 127.0.0.1 >nul 2>&1
+        )
+    )
+    if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
+        echo [WARN] BixiBattery pnputil exceeded 15s watchdog >> %LOG%
+        taskkill /f /t /im drvinst.exe >nul 2>&1
+        taskkill /f /t /im pnputil.exe >nul 2>&1
+    )
+    if exist C:\Windows\Temp\bixi_pnp_bat.log (
+        type C:\Windows\Temp\bixi_pnp_bat.log >> %LOG% 2>&1
+    )
+)
 
 echo. >> %LOG%
 echo [4/5] Enabling Win11 Touch Keyboard auto-invoke... >> %LOG%

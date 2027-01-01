@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.2-stage3b-touch-battery}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.3-stage3b-touch-battery}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -178,7 +178,7 @@ echo "  [安全通过] BixiBootMenu.efi 零改动 (sha256=${MENU_SHA_AFTER})"
 sync
 umount "${ESP_MNT}"
 
-echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.2 签名链并挂载无死锁 SetupType=2 安装钩子..."
+echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.3 签名链并挂载无死锁 SetupType=2 安装钩子..."
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/SYSTEM"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG1 > "${STAGE}/SYSTEM.LOG1" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG1"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG2 > "${STAGE}/SYSTEM.LOG2" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG2"
@@ -204,11 +204,12 @@ if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SOFTWARE > "${ST
   fi
 fi
 
-echo "[4/4] 清理 NTFS 日志、直写 10 指触控驱动与双电芯电池包并做 SHA-256 读回校验..."
+echo "[4/4] 清理 NTFS 日志、直写栈安全版 10 指触控与双电芯电池驱动并做 SHA-256 读回校验..."
 "${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
 
-# Immediately upgrade live S3910 driver so 10-point multi-touch works on boot with zero delay
+# Immediately upgrade live S3910 & BixiBattery binaries so boot NEVER loads an older .sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/System32/drivers/BixiTouchS3910.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiBattery.sys"      /Windows/System32/drivers/BixiBattery.sys
 
 # Stage driver packages & setup script flat in existing /Windows/Temp/
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/Temp/BixiTouchS3910.sys
@@ -235,6 +236,8 @@ fi
 # Strict readback SHA-256 verification
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/drivers/BixiTouchS3910.sys > "${STAGE}/touch.rb"
 verify_sha "${STAGE}/touch.rb" "${SHA_TOUCH_SYS}"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/drivers/BixiBattery.sys > "${STAGE}/bat_live.rb"
+verify_sha "${STAGE}/bat_live.rb" "${SHA_BAT_SYS}"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiBattery.sys > "${STAGE}/bat.rb"
 verify_sha "${STAGE}/bat.rb" "${SHA_BAT_SYS}"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiStage3BSetup.cmd > "${STAGE}/cmd.rb"
@@ -252,12 +255,12 @@ blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 sync
 
 echo "=================================================================="
-echo " [Stage 3B v0.4.2 升级完成] 10 指多点手势 + 双电芯电量计已就绪！"
-echo "   • 修复 #1：从 SCM 服务切换为实机验证过的 SetupType=2 静默钩子（彻底消除 net start cryptsvc 死锁）"
-echo "   • 修复 #2：离线清理旧版 mouhid 鼠标 PDO 缓存 + 开机 pnputil /remove-device /subtree 重扫绑定原生 10 指触摸屏"
-echo "   • 电量驱动：BixiBattery.sys v0.4.2 (ACPI\BIXI2756 双电芯 TI BQ27Z561 3900+1265 mAh)"
+echo " [Stage 3B v0.4.3 升级完成] PANIC_STACK_SWITCH(0x2B) 双重根因已修复！"
+echo "   • 修复 #1：BixiTouchS3910 v0.4.3 彻底移除 HID IOCTL 内文件日志与同步重入（READ_REPORT 全程 CSQ 异步完成）"
+echo "   • 修复 #2：BixiBattery v0.4.3 升级 BATTERY_MINIPORT_INFO_V1_1(含 Fdo)、.data 重定位锚点、延迟至工作线程注册与直写磁盘日志"
+echo "   • 防护 #3：同步直写 /Windows/System32/drivers/BixiBattery.sys 覆盖旧版，杜绝开机加载 v0.4.2 残留二进制"
 echo "   • 外屏保护：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏防烧屏，BixiBootMenu.efi 零改动"
 echo ""
 echo " 现在重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
-echo " 进桌面前会先自动跑约 5 秒静默装驱动窗口，随后无需重启直接进入桌面（10 指手势 + 任务栏电量立即可用）！"
+echo " 进桌面前会自动跑约 5 秒静默装驱动窗口，随后无需重启直接进入桌面（10 指手势 + 任务栏电量立即可用）！"
 echo "=================================================================="

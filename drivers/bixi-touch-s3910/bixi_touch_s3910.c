@@ -383,8 +383,12 @@ typedef struct _BIXI_TOUCH_CTX {
     BIXI_MT_SLOT PrevSlots[SYNA_MAX_OBJECTS];
     ULONG        ActiveFingers;
     ULONG        TouchLogCount;
-    ULONG        ReadIrpLogCount;
-    ULONG        IrpDoneLogCount;
+    volatile ULONG GotRepDescCount;
+    volatile ULONG GotFeatMaxCount;
+    volatile ULONG GotFeatThqaCount;
+    volatile ULONG ReadIrpCount;
+    volatile ULONG DeliveredCount;
+    BOOLEAN      LoggedHidSummary;
 
     /* Worker thread control */
     volatile LONG StopRequested;
@@ -500,25 +504,49 @@ static VOID CsqCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp) {
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
+static void BixiCompleteReadIrp(BIXI_TOUCH_CTX *ctx, PIRP irp, const BIXI_HID_TOUCH_REPORT *rep) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    if (irp->UserBuffer && outLen >= sizeof(*rep)) {
+        BixiMemCopy(irp->UserBuffer, rep, sizeof(*rep));
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        irp->IoStatus.Information = sizeof(*rep);
+        ctx->DeliveredCount++;
+    } else {
+        irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+        irp->IoStatus.Information = 0;
+    }
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
+static void BixiDrainQueuedReports(BIXI_TOUCH_CTX *ctx) {
+    for (;;) {
+        BIXI_HID_TOUCH_REPORT rep;
+        BOOLEAN haveRep = FALSE;
+        PIRP irp = IoCsqRemoveNextIrp(&ctx->ReadCsq, NULL);
+        if (irp == NULL) {
+            return;
+        }
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
+        if (ctx->ReportHead != ctx->ReportTail) {
+            rep = ctx->ReportQueue[ctx->ReportHead];
+            ctx->ReportHead = (ctx->ReportHead + 1U) % REPORT_QUEUE_CAP;
+            haveRep = TRUE;
+        }
+        KeReleaseSpinLock(&ctx->QueueLock, irql);
+        if (!haveRep) {
+            /* Put the IRP back at the head/tail since queue is empty */
+            IoCsqInsertIrp(&ctx->ReadCsq, irp, NULL);
+            return;
+        }
+        BixiCompleteReadIrp(ctx, irp, &rep);
+    }
+}
+
 static void BixiSubmitTouchReport(BIXI_TOUCH_CTX *ctx, const BIXI_HID_TOUCH_REPORT *rep) {
     PIRP irp = IoCsqRemoveNextIrp(&ctx->ReadCsq, NULL);
     if (irp != NULL) {
-        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
-        ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
-        if (irp->UserBuffer && outLen >= sizeof(*rep)) {
-            BixiMemCopy(irp->UserBuffer, rep, sizeof(*rep));
-            irp->IoStatus.Status = STATUS_SUCCESS;
-            irp->IoStatus.Information = sizeof(*rep);
-            if (ctx->IrpDoneLogCount < 2U) {
-                ctx->IrpDoneLogCount++;
-                BixiLog("hid: delivered READ_REPORT #%u (id=%u cnt=%u outLen=%u)",
-                        ctx->IrpDoneLogCount, rep->ReportId, rep->ContactCount, outLen);
-            }
-        } else {
-            irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
-            irp->IoStatus.Information = 0;
-        }
-        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        BixiCompleteReadIrp(ctx, irp, rep);
         return;
     }
 
@@ -1552,6 +1580,15 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
     SYNA_FINGER fingers[SYNA_MAX_OBJECTS];
 
     while (!ctx->StopRequested) {
+        BixiDrainQueuedReports(ctx);
+
+        if (!ctx->LoggedHidSummary && (ctx->GotFeatThqaCount > 0U || ctx->DeliveredCount > 0U)) {
+            ctx->LoggedHidSummary = TRUE;
+            BixiLog("hid: handshake summary repDesc=%u featMax=%u featThqa=%u readIrp=%u delivered=%u",
+                    ctx->GotRepDescCount, ctx->GotFeatMaxCount, ctx->GotFeatThqaCount,
+                    ctx->ReadIrpCount, ctx->DeliveredCount);
+        }
+
         BOOLEAN irqLow = BixiIrqAsserted(ctx);
         /* Read whenever IRQ is low, or periodically retry if handshake hasn't succeeded yet */
         if (irqLow || (!ctx->HwReady && (idlePolls % 100U) == 0U)) {
@@ -1737,8 +1774,8 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         } else {
             BixiMemCopy(Irp->UserBuffer, g_HidReportDescriptor, sizeof(g_HidReportDescriptor));
             info = sizeof(g_HidReportDescriptor);
+            ctx->GotRepDescCount++;
         }
-        BixiLog("hid: GET_REPORT_DESCRIPTOR outLen=%u -> st=0x%08x info=%u", outLen, (ULONG)st, (ULONG)info);
         break;
 
     case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
@@ -1750,7 +1787,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             attr.Size = sizeof(HID_DEVICE_ATTRIBUTES);
             attr.VendorID = 0x06CB;      /* Synaptics */
             attr.ProductID = 0x3911;     /* S3910 10-pt Multi-Touch (distinct from v0.3 mouse PID 0x3910) */
-            attr.VersionNumber = 0x0004; /* v0.4.1: Native 10-point multi-touch digitizer */
+            attr.VersionNumber = 0x0005; /* v0.4.3: Stack-safe Native 10-point multi-touch digitizer */
             BixiMemCopy(Irp->UserBuffer, &attr, sizeof(attr));
             info = sizeof(attr);
         }
@@ -1789,6 +1826,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 pkt->reportBuffer[1] = (UCHAR)SYNA_MAX_OBJECTS;
                 info = 2U;
                 st = STATUS_SUCCESS;
+                ctx->GotFeatMaxCount++;
             }
         } else if (pkt->reportId == BIXI_HID_REPORT_ID_THQA) {
             if (pkt->reportBufferLen < (1U + sizeof(g_HidThqaBlob))) {
@@ -1798,12 +1836,11 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 BixiMemCopy(&pkt->reportBuffer[1], g_HidThqaBlob, sizeof(g_HidThqaBlob));
                 info = 1U + sizeof(g_HidThqaBlob);
                 st = STATUS_SUCCESS;
+                ctx->GotFeatThqaCount++;
             }
         } else {
             st = STATUS_INVALID_PARAMETER;
         }
-        BixiLog("hid: GET_FEATURE id=%u bufLen=%u -> st=0x%08x info=%u",
-                pkt ? pkt->reportId : 0U, pkt ? pkt->reportBufferLen : 0U, (ULONG)st, (ULONG)info);
         break;
     }
 
@@ -1813,33 +1850,16 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
 
     case IOCTL_HID_READ_REPORT: {
-        if (ctx->ReadIrpLogCount < 2U) {
-            ctx->ReadIrpLogCount++;
-            BixiLog("hid: READ_REPORT #%u outLen=%u", ctx->ReadIrpLogCount, outLen);
-        }
+        ctx->ReadIrpCount++;
         if (!Irp->UserBuffer || outLen < sizeof(BIXI_HID_TOUCH_REPORT)) {
             st = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        /* Check if a queued report is already waiting */
-        BOOLEAN hasQueued = FALSE;
-        BIXI_HID_TOUCH_REPORT rep;
-        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
-        if (ctx->ReportHead != ctx->ReportTail) {
-            rep = ctx->ReportQueue[ctx->ReportHead];
-            ctx->ReportHead = (ctx->ReportHead + 1U) % REPORT_QUEUE_CAP;
-            hasQueued = TRUE;
-        }
-        KeReleaseSpinLock(&ctx->QueueLock, irql);
-
-        if (hasQueued) {
-            BixiMemCopy(Irp->UserBuffer, &rep, sizeof(rep));
-            info = sizeof(rep);
-            st = STATUS_SUCCESS;
-            break;
-        }
-
-        /* Otherwise pend the IRP in our Cancel-Safe Queue */
+        /*
+         * Always pend READ_REPORT IRPs into our Cancel-Safe Queue so completion
+         * happens exclusively on BixiTouchWorkerThread's fresh PASSIVE_LEVEL stack,
+         * preventing HidpInterruptReadComplete re-entrancy / PANIC_STACK_SWITCH.
+         */
         IoMarkIrpPending(Irp);
         IoCsqInsertIrp(&ctx->ReadCsq, Irp, NULL);
         return STATUS_PENDING;
@@ -1872,7 +1892,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
 static PVOID volatile g_BixiRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.1, anchor=%p)", g_BixiRelocAnchor);
+    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.3, anchor=%p)", g_BixiRelocAnchor);
 
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = BixiInternalIoctlDispatch;
     DriverObject->MajorFunction[IRP_MJ_PNP]                     = BixiPnpDispatch;
