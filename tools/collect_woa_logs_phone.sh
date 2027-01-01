@@ -43,10 +43,13 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
   echo " Device   : $(getprop ro.product.device 2>/dev/null || echo bixi) / $(getprop ro.product.model 2>/dev/null || echo 2505APX7BC)"
   echo "===================================================================="
   echo ""
-  echo "=== [1] win_esp Directory Layout & Boot Chain Integrity ==="
-  ls -la "${ESP_MNT}/EFI" "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/bixi-woa" 2>&1 || true
+  echo "=== [1] win_esp & /dev/logfs Boot Chain Integrity ==="
+  ls -la "${ESP_MNT}/EFI" "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/bixi-woa" /dev/logfs/EFI /dev/logfs/EFI/BOOT 2>&1 || true
+  if [ -f "/dev/logfs/EFI/BOOT/BOOTAA64.EFI" ]; then
+    echo "logfs BOOTAA64.EFI sha256=$(sha256sum "/dev/logfs/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+  fi
   if [ -f "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" ]; then
-    echo "BOOTAA64.EFI sha256=$(sha256sum "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+    echo "win_esp BOOTAA64.EFI sha256=$(sha256sum "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
   fi
   if [ -f "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" ]; then
     echo "BixiWoaLoader.efi sha256=$(sha256sum "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" | awk '{print $1}')"

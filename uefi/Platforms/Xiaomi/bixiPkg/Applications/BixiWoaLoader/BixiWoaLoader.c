@@ -40,7 +40,7 @@
 
 #include "BixiAcpiBlobs.h"
 
-#define BIXI_LOADER_VER        "v0.3.0-stage3a-ufs"
+#define BIXI_LOADER_VER        "v0.3.3-stage3a-ufs"
 #define LOG_BUF_CAP            (64 * 1024)
 #define ACPI_POOL_PAGES        8
 #define BIXI_XSDT_MAX_ENTRIES  8
@@ -226,19 +226,46 @@ OpenOwnRoot (
   EFI_STATUS                       Status;
   EFI_LOADED_IMAGE_PROTOCOL        *LoadedImage = NULL;
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs          = NULL;
+  EFI_HANDLE                       *Handles     = NULL;
+  UINTN                            Count        = 0;
 
   *OutRoot = NULL;
   Status   = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&LoadedImage);
-  if (EFI_ERROR (Status) || (LoadedImage == NULL) || (LoadedImage->DeviceHandle == NULL)) {
-    return EFI_NOT_FOUND;
+  if (!EFI_ERROR (Status) && (LoadedImage != NULL) && (LoadedImage->DeviceHandle != NULL)) {
+    Status = gBS->HandleProtocol (LoadedImage->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+    if (!EFI_ERROR (Status) && (Fs != NULL) && !EFI_ERROR (Fs->OpenVolume (Fs, OutRoot)) && (*OutRoot != NULL)) {
+      return EFI_SUCCESS;
+    }
   }
 
-  Status = gBS->HandleProtocol (LoadedImage->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-  if (EFI_ERROR (Status) || (Fs == NULL)) {
-    return Status;
+  // Fallback: locate the FAT volume carrying \EFI\bixi-woa\BixiWoaLoader.efi
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles)) &&
+      (Handles != NULL))
+  {
+    for (UINTN i = 0; i < Count; i++) {
+      EFI_FILE_PROTOCOL  *Root = NULL;
+      EFI_FILE_PROTOCOL  *Probe = NULL;
+      Fs = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || (Fs == NULL)) {
+        continue;
+      }
+      if (EFI_ERROR (Fs->OpenVolume (Fs, &Root)) || (Root == NULL)) {
+        continue;
+      }
+      if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\bixi-woa\\BixiWoaLoader.efi", EFI_FILE_MODE_READ, 0)) &&
+          (Probe != NULL))
+      {
+        Probe->Close (Probe);
+        FreePool (Handles);
+        *OutRoot = Root;
+        return EFI_SUCCESS;
+      }
+      Root->Close (Root);
+    }
+    FreePool (Handles);
   }
 
-  return Fs->OpenVolume (Fs, OutRoot);
+  return EFI_NOT_FOUND;
 }
 
 STATIC
@@ -1225,16 +1252,23 @@ FindWindowsBootTargets (
       BOOLEAN                          IsSelf = (Handles[Idx] == SelfDev);
       BOOLEAN                          HasWim = FALSE;
 
+      UINT64                           VolBytes = 0;
+
       if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
           (Blk != NULL) && (Blk->Media != NULL))
       {
-        Remov = Blk->Media->RemovableMedia;
+        Remov    = Blk->Media->RemovableMedia;
+        VolBytes = (Blk->Media->LastBlock + 1ULL) * (UINT64)Blk->Media->BlockSize;
       }
 
       if ((Pass == 0) && (!IsSelf || Remov)) {
         continue;
       }
       if ((Pass == 1) && (IsSelf || Remov)) {
+        continue;
+      }
+      if ((Pass < 2) && (VolBytes < (64ULL * 1024ULL * 1024ULL))) {
+        // Never treat tiny firmware FAT partitions (e.g. 8 MiB logfs with stale Stage 2B-1 stubs) as Full Win11 ESP
         continue;
       }
       if ((Pass == 2) && !Remov) {

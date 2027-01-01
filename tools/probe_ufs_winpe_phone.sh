@@ -21,7 +21,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.2-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.3-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -225,7 +225,30 @@ if [ ! -f /sdcard/Download/bixi_rawdump_head1m_bak.bin ]; then
   echo "  [备份] 已备份原厂 1 MiB rawdump 头部 -> /sdcard/Download/bixi_rawdump_head1m_bak.bin"
 fi
 
-echo "[3/7] 部署 BixiWoaLoader.efi 至 win_esp:\EFI\bixi-woa\ (严禁触碰 BOOTAA64.EFI 与 logfs)..."
+echo "[3/7] 部署 BixiWoaLoader.efi 至 win_esp:\EFI\bixi-woa\ (严禁触碰 BOOTAA64.EFI)... "
+# Clean bixi-woa's own stale Stage 2B-1 /dev/logfs/EFI/Microsoft stub if present,
+# because BixiBootMenu.efi scans logfs (FS[02]) before win_esp and would otherwise
+# match logfs:\EFI\Microsoft\Boot\bootmgfw.efi (causing 0xc0000225) instead of
+# win_esp:\EFI\bixi-woa\BixiWoaLoader.efi. Never touches logfs:\EFI\BOOT\BOOTAA64.EFI.
+if [ -d "/dev/logfs/EFI/Microsoft" ]; then
+  LOGFS_MENU_BEFORE=""
+  if [ -f "/dev/logfs/EFI/BOOT/BOOTAA64.EFI" ]; then
+    LOGFS_MENU_BEFORE="$(sha256_of "/dev/logfs/EFI/BOOT/BOOTAA64.EFI")"
+  fi
+  rm -rf "/dev/logfs/EFI/Microsoft"
+  sync
+  if [ -n "${LOGFS_MENU_BEFORE}" ]; then
+    LOGFS_MENU_AFTER="$(sha256_of "/dev/logfs/EFI/BOOT/BOOTAA64.EFI")"
+    if [ "${LOGFS_MENU_BEFORE}" != "${LOGFS_MENU_AFTER}" ]; then
+      echo "[ERROR] logfs BOOTAA64.EFI 校验和异常变化！已中止"
+      exit 1
+    fi
+    echo "  [清理遗留] 已移除 Stage 2B-1 遗留的 /dev/logfs/EFI/Microsoft 残余桩 (logfs BOOTAA64.EFI 零改动 sha256=${LOGFS_MENU_AFTER})"
+  else
+    echo "  [清理遗留] 已移除 Stage 2B-1 遗留的 /dev/logfs/EFI/Microsoft 残余桩"
+  fi
+fi
+
 if awk -v d="${WIN_ESP_DEV}" '$1==d {found=1} END{exit !found}' /proc/mounts; then
   echo "[ERROR] ${WIN_ESP_DEV} 已被其他进程挂载，请先卸载后重试"
   exit 1
