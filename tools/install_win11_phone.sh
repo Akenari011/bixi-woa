@@ -62,7 +62,13 @@ done
 if [ -z "${IMG_PATH}" ]; then
   FOUND_CNT=0
   FOUND_LAST=""
-  for cand in /sdcard/Download/*.iso /sdcard/Download/*.ISO /sdcard/Download/install.wim /sdcard/Download/install.esd; do
+  for cand in \
+    /sdcard/Download/*.iso /sdcard/Download/*.ISO \
+    /sdcard/Download/*.wim /sdcard/Download/*.WIM \
+    /sdcard/Download/*.esd /sdcard/Download/*.ESD \
+    /sdcard/*.iso /sdcard/*.ISO \
+    /sdcard/install.wim /sdcard/install.esd
+  do
     if [ -f "$cand" ]; then
       FOUND_CNT=$((FOUND_CNT + 1))
       FOUND_LAST="$cand"
@@ -72,11 +78,11 @@ if [ -z "${IMG_PATH}" ]; then
     IMG_PATH="${FOUND_LAST}"
     echo "[自动发现镜像] ${IMG_PATH}"
   else
-    echo "[ERROR] 请指定手机上的 Windows 11 ARM64 .iso / install.wim / install.esd 文件路径。"
-    echo "示例: sh $0 /sdcard/Download/Win11_24H2_Chinese_Simplified_Arm64.iso"
+    echo "[ERROR] 请把 Windows 11 ARM64 的 .iso / install.wim / install.esd 放到 /sdcard/Download/，或在命令末尾指定路径。"
+    echo "示例: /system/bin/sh /data/local/tmp/install_win11_phone.sh /sdcard/Download/Win11_24H2_Chinese_Simplified_Arm64.iso"
     if [ "${FOUND_CNT}" -gt 1 ]; then
-      echo "当前 /sdcard/Download 下检测到多个候选镜像："
-      ls -lh /sdcard/Download/*.iso /sdcard/Download/*.ISO /sdcard/Download/install.* 2>/dev/null || true
+      echo "当前检测到多个候选镜像，请在命令末尾显式指定其中一个路径："
+      ls -lh /sdcard/Download/*.iso /sdcard/Download/*.ISO /sdcard/Download/*.wim /sdcard/Download/*.esd /sdcard/*.iso 2>/dev/null || true
     fi
     exit 1
   fi
@@ -87,7 +93,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.3-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.4-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -107,6 +113,7 @@ HIVE_BIN="${WOA_CACHE}/bixi-hivepatch-arm64-static"
 BSDTAR_BIN="${WOA_CACHE}/bsdtar-arm64-static"
 MKNTFS_BIN="${WOA_CACHE}/mkntfs-arm64-static"
 NTFSCP_BIN="${WOA_CACHE}/ntfscp-arm64-static"
+NTFSCAT_BIN="${WOA_CACHE}/ntfscat-arm64-static"
 NTFSLS_BIN="${WOA_CACHE}/ntfsls-arm64-static"
 WIM_NTFS_BIN="${WOA_CACHE}/wimlib-imagex-ntfs-arm64-static"
 
@@ -224,6 +231,7 @@ fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"       "${HIVE_BIN}"       
 fetch_cached "${GH_BASE}/bsdtar-arm64-static"               "${BSDTAR_BIN}"                      "$(manifest_sha bsdtar-arm64-static)"
 fetch_cached "${GH_BASE}/mkntfs-arm64-static"               "${MKNTFS_BIN}"                      "$(manifest_sha mkntfs-arm64-static)"
 fetch_cached "${GH_BASE}/ntfscp-arm64-static"               "${NTFSCP_BIN}"                      "$(manifest_sha ntfscp-arm64-static)"
+fetch_cached "${GH_BASE}/ntfscat-arm64-static"              "${NTFSCAT_BIN}"                     "$(manifest_sha ntfscat-arm64-static)"
 fetch_cached "${GH_BASE}/ntfsls-arm64-static"               "${NTFSLS_BIN}"                      "$(manifest_sha ntfsls-arm64-static)"
 fetch_cached "${GH_BASE}/wimlib-imagex-ntfs-arm64-static"   "${WIM_NTFS_BIN}"                    "$(manifest_sha wimlib-imagex-ntfs-arm64-static)"
 fetch_cached "${GH_BASE}/BixiUfsAdapt.sys"                  "${WOA_CACHE}/BixiUfsAdapt.sys"      "$(manifest_sha BixiUfsAdapt.sys)"
@@ -235,7 +243,7 @@ fetch_cached "${GH_BASE}/bixi_testsign.regblob"             "${WOA_CACHE}/bixi_t
 fetch_cached "${GH_BASE}/SetupComplete.cmd"                 "${WOA_CACHE}/SetupComplete.cmd"     "$(manifest_sha SetupComplete.cmd)"
 fetch_cached "${GH_BASE}/unattend_template.xml"             "${WOA_CACHE}/unattend_template.xml" "$(manifest_sha unattend_template.xml)"
 
-chmod 0755 "${CAB_BIN}" "${WINGPT_BIN}" "${HIVE_BIN}" "${BSDTAR_BIN}" "${MKNTFS_BIN}" "${NTFSCP_BIN}" "${NTFSLS_BIN}" "${WIM_NTFS_BIN}"
+chmod 0755 "${CAB_BIN}" "${WINGPT_BIN}" "${HIVE_BIN}" "${BSDTAR_BIN}" "${MKNTFS_BIN}" "${NTFSCP_BIN}" "${NTFSCAT_BIN}" "${NTFSLS_BIN}" "${WIM_NTFS_BIN}"
 
 echo "[2/8] 严格校验 LUN0 GPT 分区归属与现网四系统引导安全边界..."
 if [ ! -e "${WIN_ESP_LINK}" ] || [ ! -e "${WIN_OS_LINK}" ]; then
@@ -304,13 +312,16 @@ echo "[3/8] 解析安装源镜像 (免 loop 挂载支持 >4 GiB UDF ISO / WIM / 
 WIM_SRC="${IMG_PATH}"
 case "${IMG_PATH}" in
   *.iso|*.ISO)
-    ISO_ENTRY="$("${BSDTAR_BIN}" -tf "${IMG_PATH}" | grep -iE '^sources/install\.(wim|esd)$' | head -n 1 || true)"
+    ISO_ENTRY="$("${BSDTAR_BIN}" -tf "${IMG_PATH}" | awk '{ p=$0; sub(/^\.\//, "", p); if (tolower(p) ~ /^sources\/install\.(wim|esd)$/ && found=="") found=$0 } END { if (found!="") print found }')"
     if [ -z "${ISO_ENTRY}" ]; then
       echo "[ERROR] 在 ISO (${IMG_PATH}) 中未找到 sources/install.wim 或 sources/install.esd！"
       exit 1
     fi
     STAGE_PARENT="$(dirname "${STAGE}")"
-    FREE_KB="$(df -Pk "${STAGE_PARENT}" | awk 'NR==2 {print $4}')"
+    FREE_KB="$(df -k "${STAGE_PARENT}" 2>/dev/null | awk 'END {print $(NF-2)}')"
+    case "${FREE_KB}" in
+      ''|*[!0-9]*) FREE_KB="" ;;
+    esac
     if [ -n "${FREE_KB}" ] && [ "${FREE_KB}" -lt 6291456 ]; then
       echo "[ERROR] ${STAGE_PARENT} 剩余空间不足 6 GiB ($((FREE_KB / 1048576)) GiB)，无法解包 ISO 内的 ${ISO_ENTRY}。"
       echo "        建议清理空间，或直接提供解包后的 install.wim / install.esd。"
@@ -415,7 +426,7 @@ fi
 blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 
 echo "[8/8] 配置 win_esp:\EFI\Microsoft\Boot\BCD 与 win_esp:\EFI\bixi-woa\BixiWoaLoader.efi..."
-"${CAB_BIN}" -q -d "${STAGE}/bcd_ext" -F filf6356703147169a9a35ca5b2c66bd584 "${MS_CACHE}/${CAB_BCD}"
+"${CAB_BIN}" -q -d "${STAGE}/bcd_ext" -F filf6356703147169a9a35ca5b2c66bd584 "${MS_CACHE}/${CAB_BCD}" 2>/dev/null
 verify_sha "${STAGE}/bcd_ext/filf6356703147169a9a35ca5b2c66bd584" "${SHA_BCD_FILE}"
 cp -f "${STAGE}/bcd_ext/filf6356703147169a9a35ca5b2c66bd584" "${STAGE}/BCD"
 "${HIVE_BIN}" make-os-bcd "${STAGE}/BCD" "${DISK_GUID_RAW}" "${WIN_OS_GUID_RAW}" "${WIN_ESP_GUID_RAW}" "${WIN_LOCALE}"

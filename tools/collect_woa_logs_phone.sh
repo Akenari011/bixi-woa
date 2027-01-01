@@ -17,8 +17,16 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
+WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
 ESP_MNT="/data/local/tmp/bixi_esp_ro_mnt"
 OUT_TXT="${1:-/sdcard/Download/bixi_woa_stage3a_report.txt}"
+
+NTFSCAT_BIN=""
+for cand in /data/local/tmp/bixi_woa_cache/*/ntfscat-arm64-static; do
+  if [ -x "$cand" ]; then
+    NTFSCAT_BIN="$cand"
+  fi
+done
 
 cleanup() {
   if awk -v m="${ESP_MNT}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
@@ -33,6 +41,10 @@ if [ ! -e "${WIN_ESP_LINK}" ]; then
   exit 1
 fi
 WIN_ESP_DEV="$(readlink -f "${WIN_ESP_LINK}")"
+WIN_OS_DEV=""
+if [ -e "${WIN_OS_LINK}" ]; then
+  WIN_OS_DEV="$(readlink -f "${WIN_OS_LINK}")"
+fi
 mkdir -p "${ESP_MNT}" "$(dirname "${OUT_TXT}")"
 mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
 
@@ -61,8 +73,7 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
   for f in \
     "${ESP_MNT}/EFI/bixi-woa/bixi_woa_loader.txt" \
     "${ESP_MNT}/EFI/bixi-woa/bixi_ufs_winpe_report.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt" \
-    "/dev/logfs/bixi_stage2a_log.txt"
+    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt"
   do
     echo ""
     echo "===================================================================="
@@ -74,6 +85,26 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
       echo "(not present)"
     fi
   done
+
+  if [ -n "${WIN_OS_DEV}" ] && [ -n "${NTFSCAT_BIN}" ]; then
+    for nf in \
+      "/Windows/Temp/bixi_win11_boot_report.txt" \
+      "/Windows/Temp/bixi_ufs_adapt.txt" \
+      "/Windows/Temp/bixi_touch.log" \
+      "/Windows/Panther/setuperr.log"
+    do
+      echo ""
+      echo "===================================================================="
+      echo " NTFS (win_os ${WIN_OS_DEV} RO): ${nf}"
+      echo "===================================================================="
+      if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" "${nf}" > /data/local/tmp/.bixi_ntfscat_tmp 2>/dev/null; then
+        tr -d '\r' < /data/local/tmp/.bixi_ntfscat_tmp
+      else
+        echo "(not present)"
+      fi
+      rm -f /data/local/tmp/.bixi_ntfscat_tmp 2>/dev/null || true
+    done
+  fi
 } > "${OUT_TXT}"
 
 umount "${ESP_MNT}"
