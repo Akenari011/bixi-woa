@@ -12,12 +12,11 @@ time /t >> %LOG%
 ver >> %LOG%
 
 echo. >> %LOG%
-echo [1/5] Importing bixi-woa 2-tier PKI certificates (Root CA + Publisher)... >> %LOG%
-if exist C:\Windows\Temp\bixi_root_ca.cer (
-    certutil -addstore -f Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
-    certutil -f -enterprise -addstore Root C:\Windows\Temp\bixi_root_ca.cer < nul >> %LOG% 2>&1
-)
+echo [1/5] Starting CryptSvc ^& importing WDK-compliant self-signed driver publisher cert... >> %LOG%
+net start cryptsvc < nul >> %LOG% 2>&1
 if exist C:\Windows\Temp\bixi_testsign.cer (
+    certutil -addstore -f Root C:\Windows\Temp\bixi_testsign.cer < nul >> %LOG% 2>&1
+    certutil -f -enterprise -addstore Root C:\Windows\Temp\bixi_testsign.cer < nul >> %LOG% 2>&1
     certutil -addstore -f TrustedPublisher C:\Windows\Temp\bixi_testsign.cer < nul >> %LOG% 2>&1
     certutil -f -enterprise -addstore TrustedPublisher C:\Windows\Temp\bixi_testsign.cer < nul >> %LOG% 2>&1
 )
@@ -29,18 +28,18 @@ sc query BixiUfsAdapt < nul >> %LOG% 2>&1
 sc start BixiUfsAdapt < nul >> %LOG% 2>&1
 
 echo. >> %LOG%
-echo [3/5] Installing Synaptics S3910 inner display touch driver (20s non-blocking guard)... >> %LOG%
+echo [3/5] Installing Synaptics S3910 inner display touch driver (10s non-blocking guard)... >> %LOG%
 if exist C:\Windows\Temp\BixiTouchS3910.inf (
     del /f /q C:\Windows\Temp\bixi_pnp_done.flg >nul 2>&1
     del /f /q C:\Windows\Temp\bixi_pnputil.log >nul 2>&1
     start "" /b cmd.exe /c "pnputil /add-driver C:\Windows\Temp\BixiTouchS3910.inf /install < nul > C:\Windows\Temp\bixi_pnputil.log 2>&1 & echo DONE > C:\Windows\Temp\bixi_pnp_done.flg"
-    for /L %%I in (1,1,20) do (
+    for /L %%I in (1,1,10) do (
         if not exist C:\Windows\Temp\bixi_pnp_done.flg (
             ping -n 2 127.0.0.1 >nul 2>&1
         )
     )
     if not exist C:\Windows\Temp\bixi_pnp_done.flg (
-        echo [WARN] pnputil exceeded 20s watchdog during %PHASE%; terminating drvinst/pnputil >> %LOG%
+        echo [WARN] pnputil exceeded 10s watchdog during %PHASE%; terminating drvinst/pnputil >> %LOG%
         taskkill /f /t /im drvinst.exe >nul 2>&1
         taskkill /f /t /im pnputil.exe >nul 2>&1
     )

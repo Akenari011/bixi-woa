@@ -26,34 +26,47 @@ CERT_DIR = REPO / ".work" / "test_cert"
 
 
 def ensure_test_cert() -> tuple[Path, Path, Path, Path, Path]:
-    """Ensure a 2-cert PKI chain (Root CA CA:TRUE -> Leaf Publisher CA:FALSE) exists in .work/test_cert/.
+    """Ensure a WDK-compliant single self-signed CA:FALSE CodeSigning cert exists in .work/test_cert/.
 
-    Windows CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_AUTHENTICODE) rejects end-entity
-    code-signing certificates that assert BasicConstraints CA:TRUE (TRUST_E_BASIC_CONSTRAINTS).
-    Using a proper Root CA (in ROOT store) + CA:FALSE Leaf Code-Signing Publisher (in TrustedPublisher)
-    satisfies both Windows WinVerifyTrust/SetupAPI and OpenSSL osslsigncode chain verification.
+    Why a single self-signed CA:FALSE certificate (matching Microsoft WDK / PowerShell
+    New-SelfSignedCertificate -Type CodeSigningCert) instead of a CRL-less 2-cert chain:
+      1. In a 1-element chain where Subject == Issuer and the cert is installed in BOTH
+         LocalMachine\\Root and LocalMachine\\TrustedPublisher, CertGetCertificateChain's
+         CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT skips online CRL/OCSP checks completely,
+         preventing offline CRYPT_E_NO_REVOCATION_CHECK / CERT_E_REVOCATION_FAILURE (0x80092012)
+         on an unnetworked phone during specialize.
+      2. Asserting basicConstraints = critical,CA:FALSE + keyUsage = critical,digitalSignature +
+         extendedKeyUsage = codeSigning satisfies CertVerifyCertificateChainPolicy(AUTHENTICODE)
+         (avoiding TRUST_E_BASIC_CONSTRAINTS) and OpenSSL 3.0 osslsigncode verification.
     """
     CERT_DIR.mkdir(parents=True, exist_ok=True)
-    ca_key = CERT_DIR / "bixi_root_ca.key"
-    ca_pem = CERT_DIR / "bixi_root_ca.pem"
     ca_der = CERT_DIR / "bixi_root_ca.cer"
+    ca_pem = CERT_DIR / "bixi_root_ca.pem"
     leaf_key = CERT_DIR / "bixi_testsign.key"
     leaf_pem = CERT_DIR / "bixi_testsign.pem"
     leaf_der = CERT_DIR / "bixi_testsign.cer"
     chain_pem = CERT_DIR / "bixi_chain.pem"
 
-    if all(p.is_file() for p in (ca_key, ca_pem, ca_der, leaf_key, leaf_pem, leaf_der, chain_pem)):
+    if all(p.is_file() for p in (ca_pem, ca_der, leaf_key, leaf_pem, leaf_der, chain_pem)):
         leaf_txt = subprocess.check_output(
             ["openssl", "x509", "-in", str(leaf_pem), "-noout", "-text"],
             text=True,
         )
-        if "CA:FALSE" in leaf_txt and "1.3.6.1.4.1.311.10.3.6" not in leaf_txt:
+        subj = subprocess.check_output(
+            ["openssl", "x509", "-in", str(leaf_pem), "-noout", "-subject", "-issuer"],
+            text=True,
+        ).strip().splitlines()
+        is_self_signed = (
+            len(subj) == 2
+            and subj[0].partition("=")[2].strip() == subj[1].partition("=")[2].strip()
+        )
+        if is_self_signed and "CA:FALSE" in leaf_txt and leaf_der.read_bytes() == ca_der.read_bytes():
             return leaf_key, chain_pem, ca_pem, ca_der, leaf_der
         shutil.rmtree(CERT_DIR)
         CERT_DIR.mkdir(parents=True, exist_ok=True)
 
-    ca_cnf = CERT_DIR / "bixi_ca.cnf"
-    ca_cnf.write_text(
+    cert_cnf = CERT_DIR / "bixi_codesign.cnf"
+    cert_cnf.write_text(
         "[ca]\n"
         "default_ca = ca_default\n"
         "[ca_default]\n"
@@ -70,84 +83,58 @@ def ensure_test_cert() -> tuple[Path, Path, Path, Path, Path]:
         "organizationName = optional\n"
         "organizationalUnitName = optional\n"
         "[req]\n"
-        "distinguished_name = dn_ca\n"
+        "distinguished_name = dn\n"
         "prompt = no\n"
-        "[dn_ca]\n"
-        "CN = bixi-woa Test Signing Root CA\n"
+        "[dn]\n"
+        "CN = bixi-woa Kernel Driver Publisher\n"
         "O = bixi-woa Open Source Project\n"
-        "OU = SM8750 ARM64 Trust Anchor\n"
-        "[v3_root_ca]\n"
-        "basicConstraints = critical,CA:TRUE,pathlen:0\n"
-        "keyUsage = critical,keyCertSign,cRLSign\n"
-        "subjectKeyIdentifier = hash\n"
-        "authorityKeyIdentifier = keyid:always\n"
-        "[v3_leaf_codesign]\n"
+        "OU = SM8750 ARM64 Kernel Drivers\n"
+        "[v3_wdk_codesign]\n"
         "basicConstraints = critical,CA:FALSE\n"
         "keyUsage = critical,digitalSignature\n"
         "extendedKeyUsage = codeSigning\n"
-        "subjectKeyIdentifier = hash\n"
-        "authorityKeyIdentifier = keyid:always,issuer\n",
-        encoding="utf-8",
-    )
-    leaf_cnf = CERT_DIR / "bixi_leaf.cnf"
-    leaf_cnf.write_text(
-        "[req]\n"
-        "distinguished_name = dn_leaf\n"
-        "prompt = no\n"
-        "[dn_leaf]\n"
-        "CN = bixi-woa Kernel Driver Publisher\n"
-        "O = bixi-woa Open Source Project\n"
-        "OU = SM8750 ARM64 Kernel Drivers\n",
+        "subjectKeyIdentifier = hash\n",
         encoding="utf-8",
     )
 
-    ca_csr = CERT_DIR / "bixi_root_ca.csr"
     leaf_csr = CERT_DIR / "bixi_testsign.csr"
+    raw_pem = CERT_DIR / "bixi_testsign.raw.pem"
     (CERT_DIR / "index.txt").write_text("", encoding="utf-8")
     (CERT_DIR / "serial").write_text("01\n", encoding="utf-8")
 
-    # 1. Generate Root CA key & self-signed CA:TRUE certificate
     subprocess.run(
-        ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
-         "-keyout", str(ca_key), "-out", str(ca_csr), "-config", str(ca_cnf)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    ca_key.chmod(0o600)
-    subprocess.run(
-        ["openssl", "ca", "-batch", "-selfsign", "-config", str(ca_cnf),
-         "-extensions", "v3_root_ca", "-keyfile", str(ca_key),
-         "-in", str(ca_csr), "-out", str(ca_pem)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    subprocess.run(
-        ["openssl", "x509", "-in", str(ca_pem), "-outform", "DER", "-out", str(ca_der)],
+        [
+            "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(leaf_key), "-out", str(leaf_csr), "-config", str(cert_cnf),
+        ],
         check=True,
-    )
-
-    # 2. Generate Leaf Code-Signing key & CA:FALSE certificate signed by Root CA
-    subprocess.run(
-        ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
-         "-keyout", str(leaf_key), "-out", str(leaf_csr), "-config", str(leaf_cnf)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     leaf_key.chmod(0o600)
     subprocess.run(
-        ["openssl", "ca", "-batch", "-config", str(ca_cnf),
-         "-extensions", "v3_leaf_codesign", "-cert", str(ca_pem), "-keyfile", str(ca_key),
-         "-in", str(leaf_csr), "-out", str(leaf_pem)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [
+            "openssl", "ca", "-batch", "-selfsign", "-config", str(cert_cnf),
+            "-extensions", "v3_wdk_codesign", "-keyfile", str(leaf_key),
+            "-in", str(leaf_csr), "-out", str(raw_pem),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
+    clean_pem = subprocess.check_output(["openssl", "x509", "-in", str(raw_pem)], text=True)
+    leaf_pem.write_text(clean_pem, encoding="utf-8")
     subprocess.run(
         ["openssl", "x509", "-in", str(leaf_pem), "-outform", "DER", "-out", str(leaf_der)],
         check=True,
     )
 
-    # 3. Write pure X.509 PEM chain (leaf first, then Root CA) for osslsigncode -certs
-    leaf_clean = subprocess.check_output(["openssl", "x509", "-in", str(leaf_pem)], text=True)
-    ca_clean = subprocess.check_output(["openssl", "x509", "-in", str(ca_pem)], text=True)
-    chain_pem.write_text(leaf_clean + ca_clean, encoding="utf-8")
+    # Install the identical single self-signed cert into both ROOT and TrustedPublisher stores
+    shutil.copy2(leaf_pem, ca_pem)
+    shutil.copy2(leaf_der, ca_der)
+    shutil.copy2(leaf_pem, chain_pem)
 
-    print("[CERT] Created 2-cert PKI chain (Root CA CA:TRUE + Leaf Publisher CA:FALSE, 2018..2049)")
+    print("[CERT] Created WDK-compliant self-signed CodeSigning certificate (Subject==Issuer, CA:FALSE, 2018..2049)")
     return leaf_key, chain_pem, ca_pem, ca_der, leaf_der
 
 

@@ -189,16 +189,16 @@ def _cat_namevalue_attr(name: str, value: str, flags: int = 0x10010001) -> bytes
 
 
 def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
-    """Build Windows 11 Catalog v2 SHA-256 member entry for a PE or flat file."""
+    """Build WDK 10.0.26100 ARM64 dual SHA-1 + SHA-256 CTL_ENTRY records with per-member OSAttr."""
     if is_pe:
+        digest1 = pe_authenticode_digest(path, "sha1")
         digest256 = pe_authenticode_digest(path, "sha256")
-        # Exact Microsoft / osslsigncode SPC_PE_IMAGE_DATA with "<<<Obsolete>>>" SpcLink
-        obsolete_bmp = "<<<Obsolete>>>".encode("utf-16-be")
+        # Exact WDK 10.0.26100 SPC_PE_IMAGE_DATA: flags BIT STRING 03 02 05 a0 + empty SpcLink a0 04 a2 02 80 00
         spc_type_val = der_seq(
-            der_bitstring(b"\x80", 7),
+            der_bitstring(b"\xa0", 5),
             der_ctx(
                 0,
-                der_ctx(2, der_ctx(0, obsolete_bmp, constructed=False), constructed=True),
+                der_ctx(2, der_ctx(0, b"", constructed=False), constructed=True),
                 constructed=True,
             ),
         )
@@ -206,8 +206,9 @@ def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
         member_info2 = der_ctx(0, b"", constructed=False)
     else:
         raw = path.read_bytes()
+        digest1 = hashlib.sha1(raw).digest()
         digest256 = hashlib.sha256(raw).digest()
-        # Flat file / INF uses SPC_CAB_DATA (1.3.6.1.4.1.311.2.1.25) with empty SpcLink
+        # Exact WDK 10.0.26100 flat/INF SPC_CAB_DATA (1.3.6.1.4.1.311.2.1.25) with empty SpcLink
         spc_data = der_seq(
             der_oid(OID_SPC_CAB_DATA),
             der_ctx(2, der_ctx(0, b"", constructed=False), constructed=True),
@@ -224,20 +225,29 @@ def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
         der_oid(OID_CAT_MEMBERINFO2),
         der_set(member_info2),
     )
-    attr_indirect = der_seq(
-        der_oid(OID_SPC_INDIRECT_DATA),
-        der_set(spc_indirect),
+    # Critical: wintrust.dll!DriverFinalPolicy checks OSAttr ("2:10.0") on each matched CTL_ENTRY member!
+    attr_osattr = der_seq(
+        der_oid(OID_CAT_NAMEVALUE),
+        der_set(_cat_namevalue_attr("OSAttr", "2:10.0")),
     )
     attr_file = der_seq(
         der_oid(OID_CAT_NAMEVALUE),
         der_set(_cat_namevalue_attr("File", path.name.lower())),
     )
+    attr_indirect = der_seq(
+        der_oid(OID_SPC_INDIRECT_DATA),
+        der_set(spc_indirect),
+    )
 
+    entry_sha1 = der_seq(
+        der_octet(digest1),
+        der_set(attr_memberinfo2, attr_osattr, attr_file),
+    )
     entry_sha256 = der_seq(
         der_octet(digest256),
-        der_set(attr_memberinfo2, attr_indirect, attr_file),
+        der_set(attr_memberinfo2, attr_osattr, attr_file, attr_indirect),
     )
-    return [(digest256, entry_sha256)]
+    return [(digest1, entry_sha1), (digest256, entry_sha256)]
 
 
 def build_and_sign_catalog(
@@ -253,18 +263,18 @@ def build_and_sign_catalog(
     member_pairs: list[tuple[bytes, bytes]] = []
     for p, is_pe in files:
         member_pairs.extend(_build_member_entries(p, is_pe))
-    # Sort members lexicographically by ReferenceTag digest bytes
+    # Sort members lexicographically by raw SubjectIdentifier digest bytes (WDK Inf2Cat order)
     member_pairs.sort(key=lambda item: item[0])
     members = [entry for _, entry in member_pairs]
 
     exts = [
         der_seq(
             der_oid(OID_CAT_NAMEVALUE),
-            der_octet(_cat_namevalue_attr("OS", "10_ARM64,10_NI_ARM64,10_GE_ARM64")),
+            der_octet(_cat_namevalue_attr("WdkAssemblyVersion", "10.0.26100.4202")),
         ),
         der_seq(
             der_oid(OID_CAT_NAMEVALUE),
-            der_octet(_cat_namevalue_attr("OSAttr", "2:10.0")),
+            der_octet(_cat_namevalue_attr("OS", "_v100_ARM64_RS3,Server_v100_ARM64")),
         ),
     ]
     for idx, hwid in enumerate(hwids, 1):
@@ -274,6 +284,12 @@ def build_and_sign_catalog(
                 der_octet(_cat_namevalue_attr(f"HWID{idx}", hwid.lower())),
             )
         )
+    exts.append(
+        der_seq(
+            der_oid(OID_CAT_NAMEVALUE),
+            der_octet(_cat_namevalue_attr("WdkVersion", "10.0.26100.0")),
+        )
+    )
 
     ctl_body = der_seq(
         der_seq(der_oid(OID_CATALOG_LIST)),

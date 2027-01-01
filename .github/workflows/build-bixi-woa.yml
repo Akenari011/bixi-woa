@@ -209,7 +209,7 @@ jobs:
           - **\`BixiWoaLoader.efi\`**: 适配现网四系统菜单 \`BixiBootMenu.efi\` (\`win_esp:\\EFI\\bixi-woa\\BixiWoaLoader.efi\`)，在 \`<4 GiB\` 内存注入干净 SM8750 DSDT (\`UFS0 = ACPI\\QCOM24A5\`, \`0x01D84000..0x01DA7000\`, \`GSI 297\`, \`_CCA=1\`) 并保留 \`apps_smmu\` 1:1 DMA 映射。
           - **\`BixiEspFix.{sys,inf,cat}\`**: Clean-room \`BOOT_START\` \`DiskDrive\` 过滤驱动（挂在 \`partmgr.sys\` 下方），**纯内存态**将 \`sda35 (win_esp)\` 非标类型 GUID (\`...3BC93B\`) 虚拟为标准 EFI 系统分区 (\`...3EC93B\`) 并重算 GPT CRC-32，同时拦截任何对物理 UFS GPT 元数据扇区的写入（**零物理 GPT 写入**），彻底解决 \`windeploy.exe\` / \`oobe\\setup.exe\` \`0xC0000452\` 启动配置报错。
           - **\`BixiUfsAdapt.{sys,inf,cat}\`**: Clean-room UFS 4.0 HS-Gear5 Rate-B 链路初始均衡 (\`PA_INITIAL_ADAPT\`) \`SYSTEM_START\` 内核驱动，配合系统内置 \`storufs.sys\` 稳定挂载 \`sda38 (win_os)\`。
-          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（标准双层 PKI 签名链：\`bixi_root_ca.cer\` \`CA:TRUE\` + \`bixi_testsign.cer\` \`CA:FALSE\`）。
+          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（对齐 WDK \`10.0.26100\` \`Inf2Cat\` 双 SHA-1/SHA-256 + 逐文件 \`OSAttr=2:10.0\` + \`_v100_ARM64_RS3\` 安全目录与免离线 CRL 吊销失败的单体自签名 \`CA:FALSE\` CodeSigning 证书）。
           - **静态 ARM64 手机端工具集**: \`wimlib-imagex-ntfs-arm64-static\`、\`bixi-udfextract-arm64-static\`、\`mkntfs\`/\`ntfscp\`/\`ntfscat\`/\`ntfsls\`、\`bixi-wingpt-arm64-static\`、\`bixi-hivepatch-arm64-static\`。
           - **纯手机端零 OTG 一键脚本**: \`probe_ufs_winpe_phone.sh\`、\`install_win11_phone.sh\`、\`collect_woa_logs_phone.sh\`。
           EOF
