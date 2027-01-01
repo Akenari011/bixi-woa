@@ -184,66 +184,167 @@
 #define BIXI_S3910_DEFAULT_MAX_X    19583U
 #define BIXI_S3910_DEFAULT_MAX_Y    46591U
 
-/* ARM64 Generic Timer (19.2 MHz on SM8750 -> 1 tick = 52.08 ns, 19200 ticks = 1 ms) */
-#define BIXI_TIMER_TICKS_PER_MS     19200ULL
-#define BIXI_HID_DEADZONE           48U     /* ~1.8 px on 1224px width, stops SimpleFB cursor flicker */
-#define BIXI_HID_MIN_INTERVAL_MS    16ULL   /* Cap drag updates to <= 60 Hz for clean software cursor */
-
+/* ARM64 Generic Timer (19.2 MHz on SM8750 -> 1920 ticks = 100 us Scan Time unit) */
+#define BIXI_TIMER_TICKS_PER_100US  1920ULL
 #define BIXI_POOL_TAG               0x49584942UL /* 'BIXI' */
 
-/* =========================================================================
- * HID Report Descriptor: Standard Absolute Mouse Pointer (5-byte report)
- * Matches Windows inbox msmouse.inf (HID_DEVICE_SYSTEM_MOUSE) for 100%
- * visible pointer + tap-to-click + drag + two-finger right-click in WinPE.
- * ========================================================================= */
+#define BIXI_HID_REPORT_ID_TOUCH    0x01U
+#define BIXI_HID_REPORT_ID_MAXCNT   0x02U
+#define BIXI_HID_REPORT_ID_THQA     0x03U
+
+/*
+ * Native Windows 11 10-Point Precision Multi-Touch Digitizer HID Descriptor
+ *   - Physical dimensions verified from bixi_live.dts (xiaomi,bixi-prim-42-02-0a):
+ *       Width  = 0x2A3 = 675  (67.5 mm, Unit=cm, Exp=-2)
+ *       Height = 0x646 = 1606 (160.6 mm, Unit=cm, Exp=-2)
+ *   - Report ID 1 (Input, 64 bytes): 10 parallel finger slots + Scan Time (100us) + Contact Count
+ *   - Report ID 2 (Feature, 2 bytes): Contact Count Maximum = 10
+ *   - Report ID 3 (Feature, 257 bytes): THQA Windows Touch Certification Blob (256B)
+ */
+#define BIXI_MT_FINGER_DESC                                               \
+    0x05, 0x0D,              /* Usage Page (Digitizers) */                \
+    0x09, 0x22,              /* Usage (Finger) */                         \
+    0xA1, 0x02,              /* Collection (Logical) */                   \
+    0x09, 0x42,              /*   Usage (Tip Switch) */                   \
+    0x09, 0x47,              /*   Usage (Confidence) */                   \
+    0x15, 0x00,              /*   Logical Minimum (0) */                  \
+    0x25, 0x01,              /*   Logical Maximum (1) */                  \
+    0x75, 0x01,              /*   Report Size (1) */                      \
+    0x95, 0x02,              /*   Report Count (2) */                     \
+    0x81, 0x02,              /*   Input (Data, Var, Abs) */               \
+    0x75, 0x06,              /*   Report Size (6) - Padding */            \
+    0x95, 0x01,              /*   Report Count (1) */                     \
+    0x81, 0x03,              /*   Input (Const) */                        \
+    0x09, 0x51,              /*   Usage (Contact Identifier) */           \
+    0x75, 0x08,              /*   Report Size (8) */                      \
+    0x95, 0x01,              /*   Report Count (1) */                     \
+    0x26, 0xFF, 0x00,        /*   Logical Maximum (255) */                \
+    0x81, 0x02,              /*   Input (Data, Var, Abs) */               \
+    0x05, 0x01,              /*   Usage Page (Generic Desktop) */         \
+    0x15, 0x00,              /*   Logical Minimum (0) */                  \
+    0x26, 0xFF, 0x7F,        /*   Logical Maximum (32767) */              \
+    0x75, 0x10,              /*   Report Size (16) */                     \
+    0x95, 0x01,              /*   Report Count (1) */                     \
+    0x55, 0x0E,              /*   Unit Exponent (-2 => 0.01 cm = 0.1 mm) */ \
+    0x65, 0x11,              /*   Unit (Centimeter, SI Linear) */         \
+    0x35, 0x00,              /*   Physical Minimum (0) */                 \
+    0x46, 0xA3, 0x02,        /*   Physical Maximum (675 => 67.5 mm) */    \
+    0x09, 0x30,              /*   Usage (X) */                            \
+    0x81, 0x02,              /*   Input (Data, Var, Abs) */               \
+    0x46, 0x46, 0x06,        /*   Physical Maximum (1606 => 160.6 mm) */  \
+    0x09, 0x31,              /*   Usage (Y) */                            \
+    0x81, 0x02,              /*   Input (Data, Var, Abs) */               \
+    0x55, 0x00,              /*   Unit Exponent (0) */                    \
+    0x65, 0x00,              /*   Unit (None) */                          \
+    0x45, 0x00,              /*   Physical Maximum (0) */                 \
+    0xC0                     /* End Collection (Logical) */
+
 static const UCHAR g_HidReportDescriptor[] = {
-    0x05, 0x01,        /* Usage Page (Generic Desktop) */
-    0x09, 0x02,        /* Usage (Mouse) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x09, 0x01,        /*   Usage (Pointer) */
-    0xA1, 0x00,        /*   Collection (Physical) */
-    0x05, 0x09,        /*     Usage Page (Buttons) */
-    0x19, 0x01,        /*     Usage Minimum (Button 1 - Left) */
-    0x29, 0x03,        /*     Usage Maximum (Button 3 - Middle) */
-    0x15, 0x00,        /*     Logical Minimum (0) */
-    0x25, 0x01,        /*     Logical Maximum (1) */
-    0x95, 0x03,        /*     Report Count (3) */
-    0x75, 0x01,        /*     Report Size (1) */
-    0x81, 0x02,        /*     Input (Data, Variable, Absolute) */
-    0x95, 0x01,        /*     Report Count (1) */
-    0x75, 0x05,        /*     Report Size (5) - Padding */
-    0x81, 0x03,        /*     Input (Constant) */
-    0x05, 0x01,        /*     Usage Page (Generic Desktop) */
-    0x09, 0x30,        /*     Usage (X) */
-    0x09, 0x31,        /*     Usage (Y) */
-    0x15, 0x00,        /*     Logical Minimum (0) */
-    0x26, 0xFF, 0x7F,  /*     Logical Maximum (32767) */
-    0x35, 0x00,        /*     Physical Minimum (0) */
-    0x46, 0xFF, 0x7F,  /*     Physical Maximum (32767) */
-    0x75, 0x10,        /*     Report Size (16) */
-    0x95, 0x02,        /*     Report Count (2) */
-    0x81, 0x02,        /*     Input (Data, Variable, Absolute) */
-    0xC0,              /*   End Collection (Physical) */
-    0xC0               /* End Collection (Application) */
+    0x05, 0x0D,              /* Usage Page (Digitizers) */
+    0x09, 0x04,              /* Usage (Touch Screen) */
+    0xA1, 0x01,              /* Collection (Application) */
+    0x85, BIXI_HID_REPORT_ID_TOUCH, /* Report ID (1) */
+    BIXI_MT_FINGER_DESC,     /* Contact 0 */
+    BIXI_MT_FINGER_DESC,     /* Contact 1 */
+    BIXI_MT_FINGER_DESC,     /* Contact 2 */
+    BIXI_MT_FINGER_DESC,     /* Contact 3 */
+    BIXI_MT_FINGER_DESC,     /* Contact 4 */
+    BIXI_MT_FINGER_DESC,     /* Contact 5 */
+    BIXI_MT_FINGER_DESC,     /* Contact 6 */
+    BIXI_MT_FINGER_DESC,     /* Contact 7 */
+    BIXI_MT_FINGER_DESC,     /* Contact 8 */
+    BIXI_MT_FINGER_DESC,     /* Contact 9 */
+    0x05, 0x0D,              /* Usage Page (Digitizers) */
+    0x55, 0x0C,              /* Unit Exponent (-4 => 100 us) */
+    0x66, 0x01, 0x10,        /* Unit (Seconds, SI Linear) */
+    0x35, 0x00,              /* Physical Minimum (0) */
+    0x47, 0xFF, 0xFF, 0x00, 0x00, /* Physical Maximum (65535) */
+    0x15, 0x00,              /* Logical Minimum (0) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00, /* Logical Maximum (65535) */
+    0x75, 0x10,              /* Report Size (16) */
+    0x95, 0x01,              /* Report Count (1) */
+    0x09, 0x56,              /* Usage (Scan Time) */
+    0x81, 0x02,              /* Input (Data, Var, Abs) */
+    0x55, 0x00,              /* Unit Exponent (0) */
+    0x65, 0x00,              /* Unit (None) */
+    0x45, 0x00,              /* Physical Maximum (0) */
+    0x09, 0x54,              /* Usage (Contact Count) */
+    0x15, 0x00,              /* Logical Minimum (0) */
+    0x25, SYNA_MAX_OBJECTS,  /* Logical Maximum (10) */
+    0x75, 0x08,              /* Report Size (8) */
+    0x95, 0x01,              /* Report Count (1) */
+    0x81, 0x02,              /* Input (Data, Var, Abs) */
+    0x85, BIXI_HID_REPORT_ID_MAXCNT, /* Report ID (2) */
+    0x09, 0x55,              /* Usage (Contact Count Maximum) */
+    0x15, 0x00,              /* Logical Minimum (0) */
+    0x25, SYNA_MAX_OBJECTS,  /* Logical Maximum (10) */
+    0x75, 0x08,              /* Report Size (8) */
+    0x95, 0x01,              /* Report Count (1) */
+    0xB1, 0x02,              /* Feature (Data, Var, Abs) */
+    0x85, BIXI_HID_REPORT_ID_THQA, /* Report ID (3) */
+    0x06, 0x00, 0xFF,        /* Usage Page (Vendor Defined 0xFF00) */
+    0x09, 0xC5,              /* Usage (Vendor Usage 0xC5 - THQA Cert Blob) */
+    0x15, 0x00,              /* Logical Minimum (0) */
+    0x26, 0xFF, 0x00,        /* Logical Maximum (255) */
+    0x75, 0x08,              /* Report Size (8) */
+    0x96, 0x00, 0x01,        /* Report Count (256) */
+    0xB1, 0x02,              /* Feature (Data, Var, Abs) */
+    0xC0                     /* End Collection (Application) */
+};
+
+/* Official Microsoft Learn default Windows Touchscreen THQA certification blob (256B) */
+static const UCHAR g_HidThqaBlob[256] = {
+    0xfc, 0x28, 0xfe, 0x84, 0x40, 0xcb, 0x9a, 0x87, 0x0d, 0xbe, 0x57, 0x3c, 0xb6, 0x70, 0x09, 0x88,
+    0x07, 0x97, 0x2d, 0x2b, 0xe3, 0x38, 0x34, 0xb6, 0x6c, 0xed, 0xb0, 0xf7, 0xe5, 0x9c, 0xf6, 0xc2,
+    0x2e, 0x84, 0x1b, 0xe8, 0xb4, 0x51, 0x78, 0x43, 0x1f, 0x28, 0x4b, 0x7c, 0x2d, 0x53, 0xaf, 0xfc,
+    0x47, 0x70, 0x1b, 0x59, 0x6f, 0x74, 0x43, 0xc4, 0xf3, 0x47, 0x18, 0x53, 0x1a, 0xa2, 0xa1, 0x71,
+    0xc7, 0x95, 0x0e, 0x31, 0x55, 0x21, 0xd3, 0xb5, 0x1e, 0xe9, 0x0c, 0xba, 0xec, 0xb8, 0x89, 0x19,
+    0x3e, 0xb3, 0xaf, 0x75, 0x81, 0x9d, 0x53, 0xb9, 0x41, 0x57, 0xf4, 0x6d, 0x39, 0x25, 0x29, 0x7c,
+    0x87, 0xd9, 0xb4, 0x98, 0x45, 0x7d, 0xa7, 0x26, 0x9c, 0x65, 0x3b, 0x85, 0x68, 0x89, 0xd7, 0x3b,
+    0xbd, 0xff, 0x14, 0x67, 0xf2, 0x2b, 0xf0, 0x2a, 0x41, 0x54, 0xf0, 0xfd, 0x2c, 0x66, 0x7c, 0xf8,
+    0xc0, 0x8f, 0x33, 0x13, 0x03, 0xf1, 0xd3, 0xc1, 0x0b, 0x89, 0xd9, 0x1b, 0x62, 0xcd, 0x51, 0xb7,
+    0x80, 0xb8, 0xaf, 0x3a, 0x10, 0xc1, 0x8a, 0x5b, 0xe8, 0x8a, 0x56, 0xf0, 0x8c, 0xaa, 0xfa, 0x35,
+    0xe9, 0x42, 0xc4, 0xd8, 0x55, 0xc3, 0x38, 0xcc, 0x2b, 0x53, 0x5c, 0x69, 0x52, 0xd5, 0xc8, 0x73,
+    0x02, 0x38, 0x7c, 0x73, 0xb6, 0x41, 0xe7, 0xff, 0x05, 0xd8, 0x2b, 0x79, 0x9a, 0xe2, 0x34, 0x60,
+    0x8f, 0xa3, 0x32, 0x1f, 0x09, 0x78, 0x62, 0xbc, 0x80, 0xe3, 0x0f, 0xbd, 0x65, 0x20, 0x08, 0x13,
+    0xc1, 0xe2, 0xee, 0x53, 0x2d, 0x86, 0x7e, 0xa7, 0x5a, 0xc5, 0xd3, 0x7d, 0x98, 0xbe, 0x31, 0x48,
+    0x1f, 0xfb, 0xda, 0xaf, 0xa2, 0xa8, 0x6a, 0x89, 0xd6, 0xbf, 0xf2, 0xd3, 0x32, 0x2a, 0x9a, 0xe4,
+    0xcf, 0x17, 0xb7, 0xb8, 0xf4, 0xe1, 0x33, 0x08, 0x24, 0x8b, 0xc4, 0x43, 0xa5, 0xe5, 0x24, 0xc2
 };
 
 #pragma pack(push, 1)
-typedef struct _BIXI_HID_MOUSE_REPORT {
-    UCHAR  Buttons;    /* bit0=Left, bit1=Right, bit2=Middle */
+typedef struct _BIXI_HID_CONTACT {
+    UCHAR  Flags;      /* bit0=TipSwitch, bit1=Confidence */
+    UCHAR  ContactId;  /* 0..9 stable hardware slot */
     USHORT X;          /* 0..32767 */
     USHORT Y;          /* 0..32767 */
-} BIXI_HID_MOUSE_REPORT;
+} BIXI_HID_CONTACT;
+
+typedef struct _BIXI_HID_TOUCH_REPORT {
+    UCHAR            ReportId;                    /* 0x01 */
+    BIXI_HID_CONTACT Contacts[SYNA_MAX_OBJECTS];  /* 10 * 6 = 60 B */
+    USHORT           ScanTime;                    /* 100 us units */
+    UCHAR            ContactCount;                /* 0..10 */
+} BIXI_HID_TOUCH_REPORT;
 #pragma pack(pop)
 
-_Static_assert(sizeof(BIXI_HID_MOUSE_REPORT) == 5, "HID report must be 5 bytes");
+_Static_assert(sizeof(BIXI_HID_CONTACT) == 6, "HID contact must be 6 bytes");
+_Static_assert(sizeof(BIXI_HID_TOUCH_REPORT) == 64, "HID touch report must be 64 bytes");
 
 #define REPORT_QUEUE_CAP 32U
 
 typedef struct _SYNA_FINGER {
     BOOLEAN Active;
+    UCHAR   Id;
     ULONG   X;
     ULONG   Y;
 } SYNA_FINGER;
+
+typedef struct _BIXI_MT_SLOT {
+    BOOLEAN Active;
+    USHORT  X;
+    USHORT  Y;
+} BIXI_MT_SLOT;
 
 typedef struct _BIXI_TOUCH_CTX {
     PDEVICE_OBJECT Fdo;
@@ -254,8 +355,8 @@ typedef struct _BIXI_TOUCH_CTX {
     LIST_ENTRY ReadIrpList;
     KSPIN_LOCK QueueLock;
 
-    /* Small ring buffer of ready HID reports when no IRP was pending */
-    BIXI_HID_MOUSE_REPORT ReportQueue[REPORT_QUEUE_CAP];
+    /* Ring buffer of ready HID touch reports when no IRP was pending */
+    BIXI_HID_TOUCH_REPORT ReportQueue[REPORT_QUEUE_CAP];
     ULONG ReportHead;
     ULONG ReportTail;
 
@@ -278,16 +379,10 @@ typedef struct _BIXI_TOUCH_CTX {
     UCHAR *TmpBuf;
     UCHAR *OutBuf;
 
-    /* Touch -> Absolute Mouse gesture state & anti-flicker throttle */
-    ULONG    PrevCount;
-    USHORT   LastHidX;
-    USHORT   LastHidY;
-    UCHAR    LastButtons;
-    BOOLEAN  HaveLastHid;
-    uint64_t LastHidTick;
-    BOOLEAN  LeftDown;
-    BOOLEAN  RightDown;
-    ULONG    TouchLogCount;
+    /* Native 10-point Multi-Touch contact lifecycle tracking */
+    BIXI_MT_SLOT PrevSlots[SYNA_MAX_OBJECTS];
+    ULONG        ActiveFingers;
+    ULONG        TouchLogCount;
 
     /* Worker thread control */
     volatile LONG StopRequested;
@@ -328,31 +423,35 @@ static void BixiLog(const char *fmt, ...) {
 
     DbgPrint("[BixiTouch] %s", buf);
 
-    /* Append immediately to X:\bixi_touch.log (PASSIVE_LEVEL safe) */
-    static const WCHAR logPath[] = {
-        '\\','?','?','\\','X',':','\\','b','i','x','i','_','t','o','u','c','h','.','l','o','g', 0
+    /* Append to C:\Windows\Temp\bixi_touch.log (fallback to WinPE X:\bixi_touch.log) */
+    static const WCHAR logPaths[2][48] = {
+        {'\\','?','?','\\','C',':','\\','W','i','n','d','o','w','s','\\','T','e','m','p','\\','b','i','x','i','_','t','o','u','c','h','.','l','o','g', 0},
+        {'\\','?','?','\\','X',':','\\','b','i','x','i','_','t','o','u','c','h','.','l','o','g', 0}
     };
-    UNICODE_STRING us;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    HANDLE hFile = NULL;
-    RtlInitUnicodeString(&us, logPath);
-    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    NTSTATUS st = ZwCreateFile(
-        &hFile,
-        FILE_APPEND_DATA | SYNCHRONIZE,
-        &oa,
-        &iosb,
-        NULL,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_OPEN_IF,
-        FILE_SYNCHRONOUS_IO_NONALERT,
-        NULL,
-        0);
-    if (NT_SUCCESS(st) && hFile) {
-        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, buf, (ULONG)n, NULL, NULL);
-        ZwClose(hFile);
+    for (int i = 0; i < 2; i++) {
+        UNICODE_STRING us;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+        HANDLE hFile = NULL;
+        RtlInitUnicodeString(&us, logPaths[i]);
+        InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        NTSTATUS st = ZwCreateFile(
+            &hFile,
+            FILE_APPEND_DATA | SYNCHRONIZE,
+            &oa,
+            &iosb,
+            NULL,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_IF,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            NULL,
+            0);
+        if (NT_SUCCESS(st) && hFile) {
+            ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, buf, (ULONG)n, NULL, NULL);
+            ZwClose(hFile);
+            break;
+        }
     }
 }
 
@@ -399,20 +498,15 @@ static VOID CsqCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp) {
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
-static void BixiSubmitHidReport(BIXI_TOUCH_CTX *ctx, UCHAR buttons, USHORT x, USHORT y) {
-    BIXI_HID_MOUSE_REPORT rep;
-    rep.Buttons = buttons;
-    rep.X = (x <= 32767U) ? x : 32767U;
-    rep.Y = (y <= 32767U) ? y : 32767U;
-
+static void BixiSubmitTouchReport(BIXI_TOUCH_CTX *ctx, const BIXI_HID_TOUCH_REPORT *rep) {
     PIRP irp = IoCsqRemoveNextIrp(&ctx->ReadCsq, NULL);
     if (irp != NULL) {
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
         ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
-        if (irp->UserBuffer && outLen >= sizeof(rep)) {
-            BixiMemCopy(irp->UserBuffer, &rep, sizeof(rep));
+        if (irp->UserBuffer && outLen >= sizeof(*rep)) {
+            BixiMemCopy(irp->UserBuffer, rep, sizeof(*rep));
             irp->IoStatus.Status = STATUS_SUCCESS;
-            irp->IoStatus.Information = sizeof(rep);
+            irp->IoStatus.Information = sizeof(*rep);
         } else {
             irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
             irp->IoStatus.Information = 0;
@@ -427,7 +521,7 @@ static void BixiSubmitHidReport(BIXI_TOUCH_CTX *ctx, UCHAR buttons, USHORT x, US
     if (nextTail == ctx->ReportHead) {
         ctx->ReportHead = (ctx->ReportHead + 1U) % REPORT_QUEUE_CAP;
     }
-    ctx->ReportQueue[ctx->ReportTail] = rep;
+    ctx->ReportQueue[ctx->ReportTail] = *rep;
     ctx->ReportTail = nextTail;
     KeReleaseSpinLock(&ctx->QueueLock, irql);
 }
@@ -1137,6 +1231,7 @@ static ULONG SynaParseTouchReport(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *
         if (objs[i].status == SYNA_OBJ_FINGER || objs[i].status == SYNA_OBJ_GLOVED_FINGER) {
             if (objs[i].x <= ctx->MaxX && objs[i].y <= ctx->MaxY) {
                 fingers[cnt].Active = TRUE;
+                fingers[cnt].Id = (UCHAR)i;
                 fingers[cnt].X = objs[i].x;
                 fingers[cnt].Y = objs[i].y;
                 cnt++;
@@ -1207,6 +1302,7 @@ static ULONG SynaParseRawFrame(BIXI_TOUCH_CTX *ctx, ULONG plen, SYNA_FINGER *fin
             if (sum <= 0) continue;
 
             fingers[cnt].Active = TRUE;
+            fingers[cnt].Id = (UCHAR)cnt;
             fingers[cnt].X = SynaScaleCoord(r * 256 + (sumR * 256) / sum, rows, ctx->MaxX);
             fingers[cnt].Y = SynaScaleCoord(c * 256 + (sumC * 256) / sum, cols, ctx->MaxY);
             cnt++;
@@ -1221,67 +1317,63 @@ static USHORT MapToHid32k(ULONG v, ULONG maxV) {
     return (USHORT)((v * 32767ULL) / maxV);
 }
 
-static ULONG AbsDiffU16(USHORT a, USHORT b) {
-    return (a >= b) ? (ULONG)(a - b) : (ULONG)(b - a);
-}
-
-static void BixiEmitTouchAsMouse(BIXI_TOUCH_CTX *ctx, const SYNA_FINGER *fingers, ULONG cnt,
-                                 UCHAR srcCode, ULONG plen)
+static void BixiEmitMultiTouch(BIXI_TOUCH_CTX *ctx, const SYNA_FINGER *fingers, ULONG cnt,
+                               UCHAR srcCode, ULONG plen)
 {
-    uint64_t nowTick = BixiReadCntvct();
+    BIXI_MT_SLOT curr[SYNA_MAX_OBJECTS];
+    BixiMemZero(curr, sizeof(curr));
 
-    if (cnt > 0U) {
-        USHORT hx = MapToHid32k(fingers[0].X, ctx->MaxX);
-        USHORT hy = MapToHid32k(fingers[0].Y, ctx->MaxY);
-        UCHAR  wantBtn = (cnt >= 2U) ? 0x02U : 0x01U;
-
-        if (ctx->TouchLogCount < 12U) {
-            char hexBuf[64];
-            BixiFormatHex(&ctx->InBuf[SYNA_HEADER_SIZE], plen, 12U, hexBuf, sizeof(hexBuf));
-            ctx->TouchLogCount++;
-            BixiLog("touch[%u]: src=0x%02x plen=%u cnt=%u raw=(%u,%u) hid=(%u,%u) hex=[%s]",
-                    ctx->TouchLogCount, srcCode, plen, cnt,
-                    fingers[0].X, fingers[0].Y, hx, hy, hexBuf);
-        }
-
-        BOOLEAN btnChanged = (!ctx->HaveLastHid || wantBtn != ctx->LastButtons);
-        if (btnChanged) {
-            /* Touch-down or button transition: move cursor cleanly into place first, then click */
-            if (ctx->PrevCount == 0U || (wantBtn == 0x02U && !ctx->RightDown)) {
-                BixiSubmitHidReport(ctx, 0x00U, hx, hy);
-                BixiSleepMs(4);
-            }
-            BixiSubmitHidReport(ctx, wantBtn, hx, hy);
-            ctx->LastHidX = hx;
-            ctx->LastHidY = hy;
-            ctx->LastButtons = wantBtn;
-            ctx->HaveLastHid = TRUE;
-            ctx->LastHidTick = nowTick;
-            ctx->LeftDown = (wantBtn == 0x01U);
-            ctx->RightDown = (wantBtn == 0x02U);
-        } else {
-            /* Dragging with button held: apply deadzone + 60 Hz cap to eliminate SimpleFB flicker */
-            ULONG dx = AbsDiffU16(hx, ctx->LastHidX);
-            ULONG dy = AbsDiffU16(hy, ctx->LastHidY);
-            uint64_t elapsedMs = (nowTick - ctx->LastHidTick) / BIXI_TIMER_TICKS_PER_MS;
-            if ((dx >= BIXI_HID_DEADZONE || dy >= BIXI_HID_DEADZONE) &&
-                elapsedMs >= BIXI_HID_MIN_INTERVAL_MS)
-            {
-                BixiSubmitHidReport(ctx, wantBtn, hx, hy);
-                ctx->LastHidX = hx;
-                ctx->LastHidY = hy;
-                ctx->LastHidTick = nowTick;
-            }
-        }
-    } else if (ctx->PrevCount > 0U || ctx->LeftDown || ctx->RightDown) {
-        /* All fingers lifted -> release buttons at last stable position */
-        BixiSubmitHidReport(ctx, 0x00U, ctx->LastHidX, ctx->LastHidY);
-        ctx->LeftDown = FALSE;
-        ctx->RightDown = FALSE;
-        ctx->LastButtons = 0x00U;
-        ctx->LastHidTick = nowTick;
+    ULONG activeCnt = 0;
+    for (ULONG i = 0; i < cnt && i < SYNA_MAX_OBJECTS; i++) {
+        UCHAR id = fingers[i].Id;
+        if (id >= SYNA_MAX_OBJECTS) continue;
+        curr[id].Active = TRUE;
+        curr[id].X = MapToHid32k(fingers[i].X, ctx->MaxX);
+        curr[id].Y = MapToHid32k(fingers[i].Y, ctx->MaxY);
+        activeCnt++;
     }
-    ctx->PrevCount = cnt;
+
+    if (activeCnt > 0U && ctx->TouchLogCount < 8U) {
+        char hexBuf[64];
+        BixiFormatHex(&ctx->InBuf[SYNA_HEADER_SIZE], plen, 12U, hexBuf, sizeof(hexBuf));
+        ctx->TouchLogCount++;
+        BixiLog("mt[%u]: src=0x%02x plen=%u cnt=%u id0=%u raw=(%u,%u) hid=(%u,%u) hex=[%s]",
+                ctx->TouchLogCount, srcCode, plen, activeCnt, fingers[0].Id,
+                fingers[0].X, fingers[0].Y,
+                MapToHid32k(fingers[0].X, ctx->MaxX),
+                MapToHid32k(fingers[0].Y, ctx->MaxY), hexBuf);
+    }
+
+    BIXI_HID_TOUCH_REPORT rep;
+    BixiMemZero(&rep, sizeof(rep));
+    rep.ReportId = BIXI_HID_REPORT_ID_TOUCH;
+    rep.ScanTime = (USHORT)((BixiReadCntvct() / BIXI_TIMER_TICKS_PER_100US) & 0xFFFFU);
+
+    UCHAR outCnt = 0;
+    for (UCHAR id = 0; id < SYNA_MAX_OBJECTS; id++) {
+        if (curr[id].Active) {
+            rep.Contacts[outCnt].Flags     = 0x03U; /* TipSwitch=1 | Confidence=1 */
+            rep.Contacts[outCnt].ContactId = id;
+            rep.Contacts[outCnt].X         = curr[id].X;
+            rep.Contacts[outCnt].Y         = curr[id].Y;
+            outCnt++;
+        } else if (ctx->PrevSlots[id].Active) {
+            /* Per Microsoft Touchscreen spec: report lifted contact once with Tip=0 at last X,Y */
+            rep.Contacts[outCnt].Flags     = 0x02U; /* TipSwitch=0 | Confidence=1 */
+            rep.Contacts[outCnt].ContactId = id;
+            rep.Contacts[outCnt].X         = ctx->PrevSlots[id].X;
+            rep.Contacts[outCnt].Y         = ctx->PrevSlots[id].Y;
+            outCnt++;
+        }
+    }
+
+    rep.ContactCount = outCnt;
+    if (outCnt > 0U) {
+        BixiSubmitTouchReport(ctx, &rep);
+    }
+
+    BixiMemCopy(ctx->PrevSlots, curr, sizeof(curr));
+    ctx->ActiveFingers = activeCnt;
 }
 
 static BOOLEAN SynaSetDynamicConfig(BIXI_TOUCH_CTX *ctx, UCHAR id, USHORT val) {
@@ -1408,11 +1500,11 @@ static BOOLEAN BixiSynaHandshake(BIXI_TOUCH_CTX *ctx) {
 }
 
 /* =========================================================================
- * Worker Thread: Hardware Bring-Up + Continuous Touch Polling
+ * Worker Thread: Hardware Bring-Up + Continuous Multi-Touch Polling
  * ========================================================================= */
 static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BIXI_TOUCH_CTX *ctx = (BIXI_TOUCH_CTX *)StartContext;
-    BixiLog("=== BixiTouchS3910 v0.2.6-r8 (SM8750 Timed-GPIO-SPI / S3910) Starting ===");
+    BixiLog("=== BixiTouchS3910 v0.4.0 (SM8750 Native 10-Point Multi-Touch Digitizer) Starting ===");
 
     ctx->MaxX = BIXI_S3910_DEFAULT_MAX_X;
     ctx->MaxY = BIXI_S3910_DEFAULT_MAX_Y;
@@ -1443,18 +1535,9 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
     BixiEnableLdob12ViaRpmh();
     BixiConfigureTlmmGpioSpiAndReset(ctx);
 
-    /* Park visible mouse pointer at screen center to confirm HID stack is live */
-    BixiSleepMs(50);
-    BixiSubmitHidReport(ctx, 0x00U, 16384U, 16384U);
-    ctx->LastHidX = 16384U;
-    ctx->LastHidY = 16384U;
-    ctx->LastButtons = 0x00U;
-    ctx->HaveLastHid = TRUE;
-    ctx->LastHidTick = BixiReadCntvct();
-
     BOOLEAN synaOk = BixiSynaHandshake(ctx);
     ctx->HwReady = synaOk;
-    BixiLog("=== Hardware Init Complete: S3910=%s (max=%ux%u, cfg=%uB) ===",
+    BixiLog("=== Hardware Init Complete: S3910=%s (max=%ux%u, phys=67.5x160.6mm, 10-pt MT, cfg=%uB) ===",
             synaOk ? "ONLINE" : "PROBING", ctx->MaxX, ctx->MaxY, ctx->TouchCfgLen);
 
     ULONG reportCount = 0;
@@ -1478,14 +1561,14 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
                 if (code == SYNA_REPORT_TOUCH) {
                     ctx->HwReady = TRUE;
                     ULONG cnt = SynaParseTouchReport(ctx, plen, fingers, SYNA_MAX_OBJECTS);
-                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code, plen);
+                    BixiEmitMultiTouch(ctx, fingers, cnt, code, plen);
                 } else if (code == SYNA_REPORT_FRAME) {
                     ctx->HwReady = TRUE;
                     ULONG cnt = SynaParseRawFrame(ctx, plen, fingers, SYNA_MAX_OBJECTS);
-                    BixiEmitTouchAsMouse(ctx, fingers, cnt, code, plen);
+                    BixiEmitMultiTouch(ctx, fingers, cnt, code, plen);
                 } else if (code == SYNA_REPORT_IDENTIFY) {
-                    /* Controller reset unexpectedly -> release contact and reinstall touch config */
-                    BixiEmitTouchAsMouse(ctx, fingers, 0U, code, 0U);
+                    /* Controller reset unexpectedly -> release all contacts and reinstall touch config */
+                    BixiEmitMultiTouch(ctx, fingers, 0U, code, 0U);
                     BixiLog("syna: unexpected IDENTIFY received, re-running handshake");
                     ctx->HwReady = BixiSynaHandshake(ctx);
                 }
@@ -1494,7 +1577,7 @@ static VOID BixiTouchWorkerThread(PVOID StartContext) {
             }
         }
         idlePolls++;
-        BixiSleepMs(4);
+        BixiSleepMs(ctx->ActiveFingers > 0U ? 2U : 4U);
     }
 
     BixiLog("=== BixiTouchS3910 Worker Stopping ===");
@@ -1659,7 +1742,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             attr.Size = sizeof(HID_DEVICE_ATTRIBUTES);
             attr.VendorID = 0x06CB;      /* Synaptics */
             attr.ProductID = 0x3910;     /* S3910 on MIX Flip 2 */
-            attr.VersionNumber = 0x0001;
+            attr.VersionNumber = 0x0002; /* v2: Native 10-point multi-touch digitizer */
             BixiMemCopy(Irp->UserBuffer, &attr, sizeof(attr));
             info = sizeof(attr);
         }
@@ -1667,7 +1750,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     case IOCTL_HID_GET_STRING: {
         static const WCHAR sMfg[] = {'X','i','a','o','m','i','/','b','i','x','i','-','w','o','a',0};
-        static const WCHAR sPrd[] = {'S','y','n','a','p','t','i','c','s',' ','S','3','9','1','0',' ','T','o','u','c','h',0};
+        static const WCHAR sPrd[] = {'S','y','n','a','p','t','i','c','s',' ','S','3','9','1','0',' ','M','u','l','t','i','-','T','o','u','c','h',0};
         static const WCHAR sSer[] = {'B','I','X','I','3','9','1','0',0};
         ULONG strId = (ULONG)((ULONG_PTR)sp->Parameters.DeviceIoControl.Type3InputBuffer & 0xFFFFU);
         const WCHAR *src = NULL;
@@ -1686,14 +1769,47 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
     }
 
+    case IOCTL_HID_GET_FEATURE: {
+        PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)Irp->UserBuffer;
+        if (!pkt || !pkt->reportBuffer) {
+            st = STATUS_INVALID_PARAMETER;
+        } else if (pkt->reportId == BIXI_HID_REPORT_ID_MAXCNT) {
+            if (pkt->reportBufferLen < 2U) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                pkt->reportBuffer[0] = BIXI_HID_REPORT_ID_MAXCNT;
+                pkt->reportBuffer[1] = (UCHAR)SYNA_MAX_OBJECTS;
+                info = 2U;
+                st = STATUS_SUCCESS;
+            }
+        } else if (pkt->reportId == BIXI_HID_REPORT_ID_THQA) {
+            if (pkt->reportBufferLen < (1U + sizeof(g_HidThqaBlob))) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                pkt->reportBuffer[0] = BIXI_HID_REPORT_ID_THQA;
+                BixiMemCopy(&pkt->reportBuffer[1], g_HidThqaBlob, sizeof(g_HidThqaBlob));
+                info = 1U + sizeof(g_HidThqaBlob);
+                st = STATUS_SUCCESS;
+            }
+        } else {
+            st = STATUS_INVALID_PARAMETER;
+        }
+        break;
+    }
+
+    case IOCTL_HID_SET_FEATURE:
+        st = STATUS_SUCCESS;
+        info = 0;
+        break;
+
     case IOCTL_HID_READ_REPORT: {
-        if (!Irp->UserBuffer || outLen < sizeof(BIXI_HID_MOUSE_REPORT)) {
+        if (!Irp->UserBuffer || outLen < sizeof(BIXI_HID_TOUCH_REPORT)) {
             st = STATUS_BUFFER_TOO_SMALL;
             break;
         }
         /* Check if a queued report is already waiting */
         BOOLEAN hasQueued = FALSE;
-        BIXI_HID_MOUSE_REPORT rep;
+        BIXI_HID_TOUCH_REPORT rep;
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
         if (ctx->ReportHead != ctx->ReportTail) {
             rep = ctx->ReportQueue[ctx->ReportHead];
@@ -1742,7 +1858,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
 static PVOID volatile g_BixiRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    BixiLog("DriverEntry: registering HID minidriver (bixi-woa v0.2.6, anchor=%p)", g_BixiRelocAnchor);
+    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.0, anchor=%p)", g_BixiRelocAnchor);
 
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = BixiInternalIoctlDispatch;
     DriverObject->MajorFunction[IRP_MJ_PNP]                     = BixiPnpDispatch;

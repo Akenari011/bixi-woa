@@ -94,6 +94,7 @@ jobs:
       - name: Build & Authenticode-sign ARM64 Windows kernel drivers
         run: |
           python3 tools/build_win_driver.py --driver bixi-touch-s3910 --name BixiTouchS3910 --hwid 'ACPI\BIXI3910'
+          python3 tools/build_win_driver.py --driver bixi-battery     --name BixiBattery    --hwid 'ACPI\BIXI2756'
           python3 tools/build_win_driver.py --driver bixi-ufs-adapt   --name BixiUfsAdapt   --hwid 'ROOT\BIXIUFSADAPT'
           python3 tools/build_win_driver.py --driver bixi-esp-fix     --name BixiEspFix     --hwid 'ROOT\BIXIESPFIX'
 
@@ -230,13 +231,28 @@ jobs:
               (cs,) = struct.unpack_from("<I", rh, 508)
               assert s1 == s2 and cs == regf_csum(rh)
 
-              # Test finish-oobe (direct-to-Desktop OOBE bypass on SYSTEM hive)
+              # Test finish-oobe & add-oneshot-svc on SYSTEM hive
               subprocess.check_call([".work/bixi_hivepatch_host", "finish-oobe", sys_p])
+              subprocess.check_call([
+                  ".work/bixi_hivepatch_host", "add-oneshot-svc", sys_p,
+                  "BixiStage3B", r"C:\Windows\System32\cmd.exe /c C:\Windows\Temp\BixiStage3BSetup.cmd"
+              ])
               rh2 = open(sys_p, "rb").read(512)
               s1b, s2b = struct.unpack_from("<II", rh2, 4)
               (csb,) = struct.unpack_from("<I", rh2, 508)
               assert s1b == s2b and csb == regf_csum(rh2)
-              print("[PASS] Host GPT + BCD System=1 + HvLE dual-log recovery + finish-oobe unit tests passed")
+
+              # Test inject-cert-recover on SOFTWARE hive
+              sw_p = os.path.join(td, "SOFTWARE")
+              blob_p = os.path.join(td, "dummy.regblob")
+              open(sw_p, "wb").write(clean_h)
+              open(blob_p, "wb").write(b"\x20\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00ABCD")
+              subprocess.check_call([
+                  ".work/bixi_hivepatch_host", "inject-cert-recover", sw_p,
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", blob_p,
+                  "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", blob_p
+              ])
+              print("[PASS] Host GPT + BCD + HvLE recovery + finish-oobe + add-oneshot-svc + inject-cert-recover passed")
           PY
 
       - name: Stage release bundle & compute SHA256SUMS.txt
@@ -254,6 +270,9 @@ jobs:
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.cer dist/
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.regblob dist/
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.sha1 dist/
+          cp -f .work/driver_build/BixiBattery/BixiBattery.sys dist/
+          cp -f .work/driver_build/BixiBattery/BixiBattery.inf dist/
+          cp -f .work/driver_build/BixiBattery/BixiBattery.cat dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.sys dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.inf dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.cat dist/
@@ -264,6 +283,7 @@ jobs:
           cp -f tools/winpe/startnet_stage3a_ufs.cmd dist/
           cp -f tools/win11/SetupComplete.cmd dist/
           cp -f tools/win11/BixiFinishOobe.cmd dist/
+          cp -f tools/win11/BixiStage3BSetup.cmd dist/
           cp -f tools/win11/unattend_template.xml dist/
           cp -f tools/collect_woa_logs_phone.sh dist/
           cp -f tools/resume_win11_phone.sh dist/
@@ -272,16 +292,17 @@ jobs:
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"
           sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/probe_ufs_winpe_phone.sh > dist/probe_ufs_winpe_phone.sh
           sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/install_win11_phone.sh   > dist/install_win11_phone.sh
+          sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/update_stage3b_phone.sh  > dist/update_stage3b_phone.sh
           chmod 0755 dist/*.sh
 
           (cd dist && rm -f SHA256SUMS.txt && sha256sum * | sort -k2 > ../.work/SHA256SUMS.txt)
           mv -f .work/SHA256SUMS.txt dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
-      - name: Upload Stage 3A build artifacts
+      - name: Upload Stage 3B build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-woa-stage3a-bundle
+          name: bixi-woa-stage3b-bundle
           path: dist/*
           retention-days: 30
 
@@ -299,16 +320,18 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3A: 外屏防烧屏自动息屏 + 免 OOBE 直进 Win11 桌面 + 内存态 \`BixiRtVarDxe\`
+          ## bixi-woa ${REL_TAG} — Stage 3B: 原生 Win11 10 指多点手势 + 双电芯 TI BQ27Z561 电量计 + 外屏自动息屏
 
           全部二进制资产均由 GitHub Actions (\`ubuntu-24.04\`) 从开源代码自动构建、PE32+ 审计并签名，不含任何高通/小米闭源固件或微软私有二进制：
 
-          - **\`BixiWoaLoader.efi\` (外屏 OLED 自动息屏保护 + \`BixiRtVarDxe\` \`MEMMAP_DEVICE_PATH\` 修复)**:
-            - 启动 Windows 前自动拉低外屏（\`xiaomi,bixi-sec-42-02-0a\`, \`DSI-1\`）专属硬件复位引脚 **\`TLMM GPIO 110\` (\`0x0F16E000\`)**，彻底熄灭静态开机 Logo 杜绝 OLED 烧屏（内屏 \`GPIO 117\` 与 \`DSI-0\` 零干扰；冷重启回 HyperOS 时 ABL 自动复位点亮外屏）。
-            - 为内嵌 4K 对齐 \`BixiRtVarDxe.efi\` 构造有效 \`MEMMAP_DEVICE_PATH\` 传入 \`LoadImage\`，消除 \`EFI_INVALID_PARAMETER\` 警告，内存态完整接管 \`GetVariable\`/\`SetVariable\` 并合成 \`Boot0000\` (\`win_esp\`)（**零 LUN4 写盘**）。
-          - **\`BixiFinishOobe.cmd\` + \`bixi-hivepatch finish-oobe\`**: 彻底绕过 Windows 11 26H2 \`msoobe.exe\` \`PrepareUserOOBE hr=0x80070015\` 两分钟重启死循环——通过 \`SetupType=2\` (\`SETUPTYPE_NOREBOOT\`) 以 \`SYSTEM\` 权限创建并激活本地管理员 \`bixi\`、写入 \`IMAGE_STATE_COMPLETE\`、关闭 \`SystemSetupInProgress=0\`，一次直达 Windows 11 桌面。
-          - **\`BixiEspFix\` / \`BixiUfsAdapt\` / \`BixiTouchS3910\`**: 全洁净室驱动栈，真机已在完整 Windows 11 26H2 (\`26300.9457\`) 验证通过（UFS 4.0 HS-Gear5 均衡 + 内存虚拟 ESP GUID + S3910 内屏触控零弹窗可用）。
-          - **纯手机端零 OTG 一键脚本**: \`resume_win11_phone.sh\`（3 秒免重装直进桌面快修 + 日志导出）、\`install_win11_phone.sh\`、\`probe_ufs_winpe_phone.sh\`、\`collect_woa_logs_phone.sh\`。
+          - **\`BixiTouchS3910.sys\` v0.4.0 (原生 Windows 11 10 指多点触摸屏升级)**:
+            - 从绝对坐标鼠标模式升级为标准 HID Touch Digitizer (\`UsagePage 0x0D / Usage 0x04\`)，内置真机内屏物理尺寸（\`67.5 mm × 160.6 mm\`）、\`Scan Time\`（\`100 µs\` 硬件计时）、\`Contact Count Maximum = 10\` 与官方 \`THQA\` 认证 Feature Report。
+            - 全面解锁 Windows 11 原生单指滚动、边缘滑出任务栏/开始菜单/通知中心、双指捏合缩放、三指手势、长按右键以及触摸键盘自动弹出，支持最高 10 指同时触控（2 ms 低延迟轮询）。
+          - **\`BixiBattery.sys\` v0.4.0 + \`ACPI\\BIXI2756\` (洁净室双电芯 TI BQ27Z561 电量计)**:
+            - 纯开漏 TLMM GPIO Bit-Bang I2C（主电芯 \`3900 mAh\` GPIO 52/53 + 副电芯 \`1265 mAh\` GPIO 56/57，\`@0x55\`，含时钟延展等待与 9 脉冲总线恢复），零 ADSP/GLink 依赖。
+            - 标准 Windows \`BATTC.SYS\` 电池微类驱动，在任务栏与“设置 > 电源和电池”实时显示合并后总电量百分比、充放电状态、\`mWh\` 容量、电压、功率与温度，具备严格防误关机保护。
+          - **\`BixiWoaLoader.efi\`**: 保留真机已验证的外屏 OLED 硬件复位息屏防烧屏（\`TLMM GPIO 110\`）与内存态 \`BixiRtVarDxe\`，并在 DSDT 新增非冲突 \`ACPI\\BIXI2756\` 节点。
+          - **3 秒免重装一键升级脚本 (\`update_stage3b_phone.sh\`)**: 手机端直接热更新驱动、离线回放注册表日志并静默挂入一次性 \`LocalSystem\` 服务自动绑定 \`BixiBattery\`，零重装、零 UAC 弹窗、全程守护 \`BixiBootMenu.efi\`。
           EOF
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
@@ -317,6 +340,6 @@ jobs:
           else
             gh release create "${REL_TAG}" dist/* \
               --prerelease \
-              --title "${REL_TAG}: SM8750 Native UFS 4.0 & Pure On-Phone Win11 Installer" \
+              --title "${REL_TAG}: 10-Point Native Multi-Touch & Dual-Cell BQ27Z561 Battery" \
               --notes-file "${NOTES_FILE}"
           fi

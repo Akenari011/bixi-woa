@@ -1535,6 +1535,93 @@ static int cmd_finish_oobe(const char *sys_path, const char *const *logs, size_t
     return rc ? 1 : 0;
 }
 
+/*
+ * Registers a one-shot LocalSystem auto-start service under ControlSet001 (and
+ * the active Select\Current ControlSet if different) so an existing Windows 11
+ * installation can silently execute an elevated maintenance/driver-install
+ * batch script on the next boot with zero UAC prompts.
+ */
+static int cmd_add_oneshot_svc(const char *sys_path,
+                               const char *svc_name,
+                               const char *cmd_line,
+                               const char *const *logs,
+                               size_t nlogs)
+{
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(sys_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
+
+    hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+
+    hive_node_h root = hivex_root(h);
+    uint32_t cur_cs = 1;
+    hive_node_h sel = hivex_node_get_child(h, root, "Select");
+    if (sel) {
+        hive_value_h cv = hivex_node_get_value(h, sel, "Current");
+        if (cv) {
+            int32_t dv = hivex_value_dword(h, cv);
+            if (dv >= 1 && dv <= 9) cur_cs = (uint32_t)dv;
+        }
+    }
+
+    int rc = 0;
+    const uint32_t targets[2] = { 1U, cur_cs };
+    for (size_t i = 0; i < 2; i++) {
+        if (i == 1 && targets[1] == targets[0]) continue;
+        char cs_name[32];
+        snprintf(cs_name, sizeof(cs_name), "ControlSet%03u", targets[i]);
+        hive_node_h cs   = ensure_child(h, root, cs_name);
+        hive_node_h svcs = cs ? ensure_child(h, cs, "Services") : 0;
+        hive_node_h svc  = svcs ? ensure_child(h, svcs, svc_name) : 0;
+        if (!svc) {
+            rc = 1;
+            break;
+        }
+        rc |= set_dword(h, svc, "Type", 0x10);         /* SERVICE_WIN32_OWN_PROCESS */
+        rc |= set_dword(h, svc, "Start", 2);           /* SERVICE_AUTO_START */
+        rc |= set_dword(h, svc, "ErrorControl", 0);    /* SERVICE_ERROR_IGNORE */
+        rc |= set_utf16_str(h, svc, "ObjectName", hive_t_REG_SZ, "LocalSystem");
+        rc |= set_utf16_str(h, svc, "DisplayName", hive_t_REG_SZ, svc_name);
+        rc |= set_utf16_str(h, svc, "ImagePath", hive_t_REG_EXPAND_SZ, cmd_line);
+    }
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", sys_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        sync_committed_regf_header(sys_path);
+        printf("  [OK] Registered one-shot LocalSystem service '%s' (ControlSet%03u, seq=0x%x, recovered=%d)\n",
+               svc_name, cur_cs, seq, recovered);
+    }
+    return rc ? 1 : 0;
+}
+
+static int cmd_inject_cert_recover(const char *sw_path,
+                                   const char *root_thumb, const char *root_blob_path,
+                                   const char *pub_thumb,  const char *pub_blob_path,
+                                   const char *const *logs, size_t nlogs)
+{
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(sw_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
+
+    int rc = cmd_inject_cert(sw_path, root_thumb, root_blob_path, pub_thumb, pub_blob_path);
+    if (rc == 0) {
+        sync_committed_regf_header(sw_path);
+        printf("  [OK] Injected Root CA + TrustedPublisher into SOFTWARE (seq=0x%x, recovered=%d)\n",
+               seq, recovered);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "patch-bcd") == 0) {
         return cmd_patch_bcd(argv[2]);
@@ -1544,6 +1631,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 7 && strcmp(argv[1], "inject-cert") == 0) {
         return cmd_inject_cert(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    }
+    if (argc >= 7 && argc <= 10 && strcmp(argv[1], "inject-cert-recover") == 0) {
+        return cmd_inject_cert_recover(argv[2], argv[3], argv[4], argv[5], argv[6],
+                                       (const char *const *)(argv + 7), (size_t)(argc - 7));
     }
     if ((argc == 6 || argc == 7) && strcmp(argv[1], "make-os-bcd") == 0) {
         const char *loc = (argc == 7) ? argv[6] : "en-US";
@@ -1561,6 +1652,10 @@ int main(int argc, char **argv) {
     if (argc >= 3 && argc <= 6 && strcmp(argv[1], "finish-oobe") == 0) {
         return cmd_finish_oobe(argv[2], (const char *const *)(argv + 3), (size_t)(argc - 3));
     }
+    if (argc >= 5 && argc <= 8 && strcmp(argv[1], "add-oneshot-svc") == 0) {
+        return cmd_add_oneshot_svc(argv[2], argv[3], argv[4],
+                                   (const char *const *)(argv + 5), (size_t)(argc - 5));
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
         return cmd_strip_spbcd(argv[2], opt);
@@ -1571,10 +1666,13 @@ int main(int argc, char **argv) {
             "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
             "  %s mark-system-bcd <BCD> [<BCD.LOG> <BCD.LOG1> <BCD.LOG2>]\n"
             "  %s inject-cert <SOFTWARE> <ROOT_SHA1> <root_regblob> [<PUB_SHA1> <pub_regblob>]\n"
+            "  %s inject-cert-recover <SOFTWARE> <ROOT_SHA1> <root_regblob> <PUB_SHA1> <pub_regblob> [<LOG1> <LOG2>]\n"
             "  %s prep-system <SYSTEM>\n"
             "  %s finish-specialize <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s finish-oobe <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
+            "  %s add-oneshot-svc <SYSTEM> <SvcName> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0],
+            argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

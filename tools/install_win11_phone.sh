@@ -126,7 +126,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.14-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.0-stage3b-touch-battery}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -296,6 +296,9 @@ fetch_cached "${GH_BASE}/BixiUfsAdapt.sys"                  "${WOA_CACHE}/BixiUf
 fetch_cached "${GH_BASE}/BixiTouchS3910.sys"                "${WOA_CACHE}/BixiTouchS3910.sys"    "$(manifest_sha BixiTouchS3910.sys)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                "${WOA_CACHE}/BixiTouchS3910.inf"    "$(manifest_sha BixiTouchS3910.inf)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.cat"                "${WOA_CACHE}/BixiTouchS3910.cat"    "$(manifest_sha BixiTouchS3910.cat)"
+fetch_cached "${GH_BASE}/BixiBattery.sys"                   "${WOA_CACHE}/BixiBattery.sys"       "$(manifest_sha BixiBattery.sys)"
+fetch_cached "${GH_BASE}/BixiBattery.inf"                   "${WOA_CACHE}/BixiBattery.inf"       "$(manifest_sha BixiBattery.inf)"
+fetch_cached "${GH_BASE}/BixiBattery.cat"                   "${WOA_CACHE}/BixiBattery.cat"       "$(manifest_sha BixiBattery.cat)"
 fetch_cached "${GH_BASE}/bixi_root_ca.cer"                  "${WOA_CACHE}/bixi_root_ca.cer"      "$(manifest_sha bixi_root_ca.cer)"
 fetch_cached "${GH_BASE}/bixi_root_ca.regblob"              "${WOA_CACHE}/bixi_root_ca.regblob"  "$(manifest_sha bixi_root_ca.regblob)"
 fetch_cached "${GH_BASE}/bixi_testsign.cer"                 "${WOA_CACHE}/bixi_testsign.cer"     "$(manifest_sha bixi_testsign.cer)"
@@ -514,6 +517,9 @@ fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/Temp/BixiTouchS3910.sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.inf"    /Windows/Temp/BixiTouchS3910.inf
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.cat"    /Windows/Temp/BixiTouchS3910.cat
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiBattery.sys"      /Windows/Temp/BixiBattery.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiBattery.inf"      /Windows/Temp/BixiBattery.inf
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiBattery.cat"      /Windows/Temp/BixiBattery.cat
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/SetupComplete.cmd"     /Windows/Temp/BixiFirstBoot.cmd
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/unattend.xml"              /Windows/System32/Sysprep/unattend.xml
 if "${NTFSLS_BIN}" -f -p /Windows/Panther "${WIN_OS_DEV}" >/dev/null 2>&1; then

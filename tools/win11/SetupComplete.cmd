@@ -28,7 +28,7 @@ sc query BixiUfsAdapt < nul >> %LOG% 2>&1
 sc start BixiUfsAdapt < nul >> %LOG% 2>&1
 
 echo. >> %LOG%
-echo [3/5] Installing Synaptics S3910 inner display touch driver (10s non-blocking guard)... >> %LOG%
+echo [3/5] Installing Synaptics S3910 10-Point Touch ^& Dual-Cell BQ27Z561 Battery drivers... >> %LOG%
 if exist C:\Windows\Temp\BixiTouchS3910.inf (
     del /f /q C:\Windows\Temp\bixi_pnp_done.flg >nul 2>&1
     del /f /q C:\Windows\Temp\bixi_pnputil.log >nul 2>&1
@@ -45,6 +45,24 @@ if exist C:\Windows\Temp\BixiTouchS3910.inf (
     )
     if exist C:\Windows\Temp\bixi_pnputil.log (
         type C:\Windows\Temp\bixi_pnputil.log >> %LOG% 2>&1
+    )
+)
+if exist C:\Windows\Temp\BixiBattery.inf (
+    del /f /q C:\Windows\Temp\bixi_pnp_bat.flg >nul 2>&1
+    del /f /q C:\Windows\Temp\bixi_pnp_bat.log >nul 2>&1
+    start "" /b cmd.exe /c "pnputil /add-driver C:\Windows\Temp\BixiBattery.inf /install < nul > C:\Windows\Temp\bixi_pnp_bat.log 2>&1 & echo DONE > C:\Windows\Temp\bixi_pnp_bat.flg"
+    for /L %%I in (1,1,10) do (
+        if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
+            ping -n 2 127.0.0.1 >nul 2>&1
+        )
+    )
+    if not exist C:\Windows\Temp\bixi_pnp_bat.flg (
+        echo [WARN] BixiBattery pnputil exceeded 10s watchdog during %PHASE% >> %LOG%
+        taskkill /f /t /im drvinst.exe >nul 2>&1
+        taskkill /f /t /im pnputil.exe >nul 2>&1
+    )
+    if exist C:\Windows\Temp\bixi_pnp_bat.log (
+        type C:\Windows\Temp\bixi_pnp_bat.log >> %LOG% 2>&1
     )
 )
 
@@ -75,6 +93,7 @@ echo. >> %LOG%
 echo [5/5] Hardware ^& Storage Status Snapshot... >> %LOG%
 pnputil /enum-devices /instanceid "ACPI\QCOM24A5\0" >> %LOG% 2>&1
 pnputil /enum-devices /instanceid "ACPI\BIXI3910\0" >> %LOG% 2>&1
+pnputil /enum-devices /instanceid "ACPI\BIXI2756\0" >> %LOG% 2>&1
 fsutil volume diskfree C: >> %LOG% 2>&1
 if exist C:\Windows\Temp\bixi_ufs_adapt.txt (
     echo --- bixi_ufs_adapt.txt --- >> %LOG%

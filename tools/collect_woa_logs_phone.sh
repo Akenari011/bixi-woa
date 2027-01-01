@@ -76,7 +76,8 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
   for f in \
     "${ESP_MNT}/EFI/bixi-woa/bixi_woa_loader.txt" \
     "${ESP_MNT}/EFI/bixi-woa/bixi_ufs_winpe_report.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt"
+    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt" \
+    "${ESP_MNT}/EFI/bixi-woa/bixi_stage3b_report.txt"
   do
     echo ""
     echo "===================================================================="
@@ -91,9 +92,11 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
 
   if [ -n "${WIN_OS_DEV}" ] && [ -n "${NTFSCAT_BIN}" ]; then
     for nf in \
+      "/Windows/Temp/bixi_stage3b_report.txt" \
+      "/Windows/Temp/bixi_battery.log" \
+      "/Windows/Temp/bixi_touch.log" \
       "/Windows/Temp/bixi_win11_boot_report.txt" \
       "/Windows/Temp/bixi_ufs_adapt.txt" \
-      "/Windows/Temp/bixi_touch.log" \
       "/Windows/Inf/setupapi.dev.log" \
       "/Windows/Panther/setuperr.log" \
       "/Windows/Panther/UnattendGC/setuperr.log" \

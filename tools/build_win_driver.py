@@ -138,10 +138,11 @@ def ensure_test_cert() -> tuple[Path, Path, Path, Path, Path]:
     return leaf_key, chain_pem, ca_pem, ca_der, leaf_der
 
 
-def build_import_libs(lib_dir: Path) -> tuple[Path, Path]:
+def build_import_libs(lib_dir: Path) -> tuple[Path, Path, Path]:
     lib_dir.mkdir(parents=True, exist_ok=True)
     ntos_lib = lib_dir / "ntoskrnl.lib"
     hid_lib = lib_dir / "hidclass.lib"
+    battc_lib = lib_dir / "battc.lib"
     subprocess.run(
         ["llvm-dlltool", "-m", "arm64", "-d", str(COMMON_DIR / "ntoskrnl.def"), "-l", str(ntos_lib)],
         check=True,
@@ -150,7 +151,11 @@ def build_import_libs(lib_dir: Path) -> tuple[Path, Path]:
         ["llvm-dlltool", "-m", "arm64", "-d", str(COMMON_DIR / "hidclass.def"), "-l", str(hid_lib)],
         check=True,
     )
-    return ntos_lib, hid_lib
+    subprocess.run(
+        ["llvm-dlltool", "-m", "arm64", "-d", str(COMMON_DIR / "battc.def"), "-l", str(battc_lib)],
+        check=True,
+    )
+    return ntos_lib, hid_lib, battc_lib
 
 
 def audit_arm64_driver(sys_path: Path) -> None:
@@ -194,7 +199,7 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     lib_dir = WORK_DIR / "libs"
-    ntos_lib, hid_lib = build_import_libs(lib_dir)
+    ntos_lib, hid_lib, battc_lib = build_import_libs(lib_dir)
     leaf_key, chain_pem, ca_pem, ca_der, leaf_der = ensure_test_cert()
 
     srcs = sorted(driver_dir.glob("*.c"))
@@ -255,6 +260,7 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
         *[str(o) for o in objs],
         str(ntos_lib),
         str(hid_lib),
+        str(battc_lib),
     ]
     subprocess.run(link_cmd, check=True)
     audit_arm64_driver(unsigned_sys)

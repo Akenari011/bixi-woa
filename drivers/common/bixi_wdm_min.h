@@ -413,6 +413,12 @@ typedef struct _HID_DEVICE_ATTRIBUTES {
     USHORT Reserved[11];
 } HID_DEVICE_ATTRIBUTES, *PHID_DEVICE_ATTRIBUTES;
 
+typedef struct _HID_XFER_PACKET {
+    PUCHAR reportBuffer;
+    ULONG  reportBufferLen;
+    UCHAR  reportId;
+} HID_XFER_PACKET, *PHID_XFER_PACKET;
+
 #define HID_HID_DESCRIPTOR_TYPE                 0x21
 #define HID_REPORT_DESCRIPTOR_TYPE              0x22
 
@@ -431,6 +437,122 @@ typedef struct _HID_DEVICE_ATTRIBUTES {
 #define HID_STRING_ID_IMANUFACTURER             0x0EU
 #define HID_STRING_ID_IPRODUCT                  0x0FU
 #define HID_STRING_ID_ISERIALNUMBER             0x10U
+
+/* Windows Battery Miniclass Driver ABI (batclass.h / poclass.h) */
+#define FILE_DEVICE_BATTERY                     0x00000029UL
+#define BATTERY_CLASS_MAJOR_VERSION             0x0001
+#define BATTERY_CLASS_MINOR_VERSION             0x0000
+#define BATTERY_CLASS_MINOR_VERSION_1           0x0001
+
+#define BATTERY_TAG_INVALID                     0UL
+#define BATTERY_UNKNOWN_CAPACITY                0xFFFFFFFFUL
+#define BATTERY_UNKNOWN_VOLTAGE                 0xFFFFFFFFUL
+#define BATTERY_UNKNOWN_TIME                    0xFFFFFFFFUL
+#define BATTERY_UNKNOWN_RATE                    ((LONG)0x80000000L)
+
+#define BATTERY_SYSTEM_BATTERY                  0x80000000UL
+#define BATTERY_CAPACITY_RELATIVE               0x40000000UL
+#define BATTERY_IS_SHORT_TERM                   0x20000000UL
+
+#define BATTERY_POWER_ON_LINE                   0x00000001UL
+#define BATTERY_DISCHARGING                     0x00000002UL
+#define BATTERY_CHARGING                        0x00000004UL
+#define BATTERY_CRITICAL                        0x00000008UL
+
+#define STATUS_INVALID_DEVICE_REQUEST           ((NTSTATUS)0xC0000010L)
+
+typedef enum _BATTERY_QUERY_INFORMATION_LEVEL {
+    BatteryInformation = 0,
+    BatteryGranularityInformation = 1,
+    BatteryTemperature = 2,
+    BatteryEstimatedTime = 3,
+    BatteryDeviceName = 4,
+    BatteryManufactureDate = 5,
+    BatteryManufactureName = 6,
+    BatteryUniqueID = 7,
+    BatterySerialNumber = 8
+} BATTERY_QUERY_INFORMATION_LEVEL;
+
+typedef enum _BATTERY_SET_INFORMATION_LEVEL {
+    BatteryCriticalBias = 0,
+    BatteryCharge = 1,
+    BatteryDischarge = 2
+} BATTERY_SET_INFORMATION_LEVEL;
+
+typedef struct _BATTERY_INFORMATION {
+    ULONG Capabilities;
+    UCHAR Technology;
+    UCHAR Reserved[3];
+    UCHAR Chemistry[4];
+    ULONG DesignedCapacity;
+    ULONG FullChargedCapacity;
+    ULONG DefaultAlert1;
+    ULONG DefaultAlert2;
+    ULONG CriticalBias;
+    ULONG CycleCount;
+} BATTERY_INFORMATION, *PBATTERY_INFORMATION;
+
+typedef struct _BATTERY_REPORTING_SCALE {
+    ULONG Granularity;
+    ULONG Capacity;
+} BATTERY_REPORTING_SCALE, *PBATTERY_REPORTING_SCALE;
+
+typedef struct _BATTERY_MANUFACTURE_DATE {
+    UCHAR  Day;
+    UCHAR  Month;
+    USHORT Year;
+} BATTERY_MANUFACTURE_DATE, *PBATTERY_MANUFACTURE_DATE;
+
+typedef struct _BATTERY_STATUS {
+    ULONG PowerState;
+    ULONG Capacity;
+    ULONG Voltage;
+    LONG  Rate;
+} BATTERY_STATUS, *PBATTERY_STATUS;
+
+typedef struct _BATTERY_NOTIFY {
+    ULONG PowerState;
+    ULONG LowCapacity;
+    ULONG HighCapacity;
+} BATTERY_NOTIFY, *PBATTERY_NOTIFY;
+
+typedef NTSTATUS (*BCLASS_QUERY_TAG)(PVOID Context, PULONG BatteryTag);
+typedef NTSTATUS (*BCLASS_QUERY_INFORMATION)(
+    PVOID Context,
+    ULONG BatteryTag,
+    BATTERY_QUERY_INFORMATION_LEVEL Level,
+    LONG AtRate,
+    PVOID Buffer,
+    ULONG BufferLength,
+    PULONG ReturnedLength);
+typedef NTSTATUS (*BCLASS_SET_INFORMATION)(
+    PVOID Context,
+    ULONG BatteryTag,
+    BATTERY_SET_INFORMATION_LEVEL Level,
+    PVOID Buffer);
+typedef NTSTATUS (*BCLASS_QUERY_STATUS)(
+    PVOID Context,
+    ULONG BatteryTag,
+    PBATTERY_STATUS BatteryStatus);
+typedef NTSTATUS (*BCLASS_SET_STATUS_NOTIFY)(
+    PVOID Context,
+    ULONG BatteryTag,
+    PBATTERY_NOTIFY BatteryNotify);
+typedef NTSTATUS (*BCLASS_DISABLE_STATUS_NOTIFY)(PVOID Context);
+
+typedef struct _BATTERY_MINIPORT_INFO {
+    USHORT                       MajorVersion;
+    USHORT                       MinorVersion;
+    PVOID                        Context;
+    BCLASS_QUERY_TAG             QueryTag;
+    BCLASS_QUERY_INFORMATION     QueryInformation;
+    BCLASS_SET_INFORMATION       SetInformation;
+    BCLASS_QUERY_STATUS          QueryStatus;
+    BCLASS_SET_STATUS_NOTIFY     SetStatusNotify;
+    BCLASS_DISABLE_STATUS_NOTIFY DisableStatusNotify;
+    PDEVICE_OBJECT               Pdo;
+    PUNICODE_STRING              DeviceName;
+} BATTERY_MINIPORT_INFO, *PBATTERY_MINIPORT_INFO;
 
 /* File / Object constants for ZwCreateFile logging */
 #define OBJ_CASE_INSENSITIVE                    0x00000040UL
@@ -486,6 +608,13 @@ _Static_assert(sizeof(HID_MINIDRIVER_REGISTRATION) == 0x20, "HID_MINIDRIVER_REGI
 _Static_assert(sizeof(HID_DEVICE_EXTENSION) == 0x18, "HID_DEVICE_EXTENSION size");
 _Static_assert(sizeof(HID_DESCRIPTOR) == 9, "HID_DESCRIPTOR size");
 _Static_assert(sizeof(HID_DEVICE_ATTRIBUTES) == 0x20, "HID_DEVICE_ATTRIBUTES size");
+_Static_assert(sizeof(HID_XFER_PACKET) == 0x10, "HID_XFER_PACKET size");
+_Static_assert(sizeof(BATTERY_INFORMATION) == 0x24, "BATTERY_INFORMATION size");
+_Static_assert(sizeof(BATTERY_STATUS) == 0x10, "BATTERY_STATUS size");
+_Static_assert(sizeof(BATTERY_NOTIFY) == 0x0C, "BATTERY_NOTIFY size");
+_Static_assert(sizeof(BATTERY_MINIPORT_INFO) == 0x50, "BATTERY_MINIPORT_INFO size");
+_Static_assert(offsetof(BATTERY_MINIPORT_INFO, Context) == 0x08, "BATTERY_MINIPORT_INFO.Context offset");
+_Static_assert(offsetof(BATTERY_MINIPORT_INFO, Pdo) == 0x40, "BATTERY_MINIPORT_INFO.Pdo offset");
 
 /* Inline WDM helpers */
 static inline PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp) {
@@ -616,6 +745,12 @@ DECLSPEC_IMPORT int CDECL _vsnprintf(char *Buffer, size_t Count, const char *For
 
 /* HIDCLASS.SYS import */
 DECLSPEC_IMPORT NTSTATUS NTAPI HidRegisterMinidriver(PHID_MINIDRIVER_REGISTRATION MinidriverRegistration);
+
+/* BATTC.SYS imports */
+DECLSPEC_IMPORT NTSTATUS NTAPI BatteryClassInitializeDevice(PBATTERY_MINIPORT_INFO MiniportInfo, PVOID *ClassData);
+DECLSPEC_IMPORT NTSTATUS NTAPI BatteryClassUnload(PVOID ClassData);
+DECLSPEC_IMPORT NTSTATUS NTAPI BatteryClassIoctl(PVOID ClassData, PIRP Irp);
+DECLSPEC_IMPORT NTSTATUS NTAPI BatteryClassStatusNotify(PVOID ClassData);
 
 #define IoCompleteRequest IofCompleteRequest
 #define IoCallDriver      IofCallDriver

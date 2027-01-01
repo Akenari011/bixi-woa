@@ -1,0 +1,6 @@
+LIBRARY battc.sys
+EXPORTS
+    BatteryClassInitializeDevice
+    BatteryClassIoctl
+    BatteryClassStatusNotify
+    BatteryClassUnload

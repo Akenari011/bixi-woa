@@ -285,6 +285,28 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
         }
 
         /* =====================================================================
+         * Dual-Cell TI BQ27Z561 Fuel Gauges (Main 3900 mAh + Sub 1265 mAh)
+         * Verified from live bixi_live.dts:
+         *   Main cell @ 0x55: QUP1 SE5 (i2c@a94000), TLMM GPIO 52 (SDA) / 53 (SCL)
+         *   Sub  cell @ 0x55: QUP1 SE6 (i2c@a98000), TLMM GPIO 56 (SDA) / 57 (SCL)
+         * _CRS claims the non-overlapping QUP1 SE5/SE6 BARs (TLMM 0x0F100000 is
+         * already claimed by TP00, so BixiBattery maps its 64 KiB TLMM window
+         * directly via MmMapIoSpace to avoid a Windows PnP Code 12 conflict).
+         * ===================================================================== */
+        Device (BAT0)
+        {
+            Name (_HID, "BIXI2756")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x00A94000, 0x00004000)
+                Memory32Fixed (ReadWrite, 0x00A98000, 0x00004000)
+            })
+        }
+
+        /* =====================================================================
          * SM8750 Thermal Sensors (TSENS0/TSENS1) — reserved for Stage 3 thermal guard
          * ===================================================================== */
         Device (TSEN)

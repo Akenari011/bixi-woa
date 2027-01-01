@@ -1,0 +1,53 @@
+;
+; Xiaomi MIX Flip 2 (bixi / O8, Qualcomm SM8750-AB)
+; Dual-Cell TI BQ27Z561 Battery Miniclass Driver INF
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Battery
+ClassGuid   = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+Provider    = %MfgName%
+CatalogFile = BixiBattery.cat
+DriverVer   = 01/01/2024,0.4.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir     = 12
+BixiBat_CopyFiles  = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+BixiBattery.sys = 1,,
+
+[Manufacturer]
+%MfgName% = BixiMfg,NTarm64
+
+[BixiMfg.NTarm64]
+%BixiBat.DeviceDesc% = BixiBat_Inst, ACPI\BIXI2756
+
+[BixiBat_Inst.NT]
+CopyFiles = BixiBat_CopyFiles
+
+[BixiBat_CopyFiles]
+BixiBattery.sys
+
+[BixiBat_Inst.NT.Services]
+AddService = BixiBattery, 0x00000002, BixiBat_Service_Inst
+
+[BixiBat_Service_Inst]
+DisplayName    = %BixiBat.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\BixiBattery.sys
+
+[Strings]
+MfgName            = "bixi-woa Open Source Project"
+DiskName           = "bixi-woa Dual-Cell Battery Driver Disk"
+BixiBat.DeviceDesc = "Xiaomi MIX Flip 2 Dual-Cell Battery (BQ27Z561)"
+BixiBat.SvcDesc    = "bixi-woa Dual-Cell BQ27Z561 Battery Miniclass Driver"
