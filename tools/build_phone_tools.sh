@@ -248,7 +248,8 @@ sed \
 
 # Apply upstream VideoLAN libudfread commit 631163b9 ("fix: Accept nonzero UDF partitions")
 # required for Microsoft oscdimg Windows 11 ISOs where PartitionDescriptor.number != 0 (e.g. 8192),
-# plus commit f30f836f (skip deleted FIDs).
+# commit f30f836f (skip deleted FIDs), and export exact byte-granular UDF extent descriptors
+# so bixi-udfextract never rounds multi-extent ad[i].length to 2048-byte block boundaries.
 python3 - "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread.c" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -261,6 +262,58 @@ old_fid = "if (fid.characteristic & CHAR_FLAG_PARENT) {\n            continue;\n
 new_fid = "if (fid.characteristic & (CHAR_FLAG_PARENT | 0x04)) {\n            continue;\n        }"
 assert old_fid in src, "Expected CHAR_FLAG_PARENT check not found in udfread.c"
 src = src.replace(old_fid, new_fid, 1)
+src += """
+
+/* Exact byte-granular extent export for bixi-udfextract */
+struct bixi_udf_extent {
+    uint64_t phys_byte_off;
+    uint32_t byte_len;
+    uint8_t  extent_type;
+};
+
+int bixi_udfread_is_inline(UDFFILE *p);
+uint32_t bixi_udfread_num_extents(UDFFILE *p);
+int bixi_udfread_get_extent(UDFFILE *p, uint32_t idx, struct bixi_udf_extent *out);
+
+int bixi_udfread_is_inline(UDFFILE *p)
+{
+    if (!p || !p->fe) {
+        return -1;
+    }
+    return p->fe->content_inline ? 1 : 0;
+}
+
+uint32_t bixi_udfread_num_extents(UDFFILE *p)
+{
+    if (!p || !p->fe || p->fe->content_inline) {
+        return 0;
+    }
+    return p->fe->u.ads.num_ad;
+}
+
+int bixi_udfread_get_extent(UDFFILE *p, uint32_t idx, struct bixi_udf_extent *out)
+{
+    int part_idx;
+    const struct long_ad *ad;
+
+    if (!p || !p->fe || !out || p->fe->content_inline || idx >= p->fe->u.ads.num_ad) {
+        return -1;
+    }
+    ad = &p->fe->u.ads.ad[idx];
+    out->byte_len    = ad->length;
+    out->extent_type = ad->extent_type;
+    if (ad->extent_type == ECMA_AD_EXTENT_NORMAL) {
+        part_idx = _partition_index(p->udf, ad->partition);
+        if (part_idx < 0) {
+            return -1;
+        }
+        out->phys_byte_off = ((uint64_t)p->udf->part.p[part_idx].lba + (uint64_t)ad->lba) * (uint64_t)UDF_BLOCK_SIZE;
+    } else {
+        out->phys_byte_off = 0;
+    }
+    return 0;
+}
+"""
 p.write_text(src)
 PY
 

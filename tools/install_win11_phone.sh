@@ -32,6 +32,7 @@ fi
 IMG_PATH=""
 REQ_INDEX=""
 REQ_LOCALE=""
+SKIP_VERIFY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -43,8 +44,12 @@ while [ $# -gt 0 ]; do
       REQ_LOCALE="$2"
       shift 2
       ;;
+    --skip-verify)
+      SKIP_VERIFY=1
+      shift
+      ;;
     -h|--help)
-      echo "用法: sh $0 [/sdcard/Download/Win11_Arm64.iso|install.wim|install.esd] [--index N] [--locale zh-CN|en-US]"
+      echo "用法: sh $0 [/sdcard/Download/Win11_Arm64.iso|install.wim|install.esd] [--index N] [--locale zh-CN|en-US] [--skip-verify]"
       exit 0
       ;;
     *)
@@ -88,12 +93,37 @@ if [ -z "${IMG_PATH}" ]; then
   fi
 fi
 
+# Bypass Android MediaProvider FUSE (/sdcard, /storage/emulated/0) when running as root
+case "${IMG_PATH}" in
+  /sdcard/*)
+    RAW_F2FS_CAND="/data/media/0/${IMG_PATH#/sdcard/}"
+    if [ -f "${RAW_F2FS_CAND}" ]; then
+      IMG_PATH="${RAW_F2FS_CAND}"
+      echo "[底层直读] 已自动绕过 Android FUSE，切换至原生 F2FS 路径: ${IMG_PATH}"
+    fi
+    ;;
+  /storage/emulated/0/*)
+    RAW_F2FS_CAND="/data/media/0/${IMG_PATH#/storage/emulated/0/}"
+    if [ -f "${RAW_F2FS_CAND}" ]; then
+      IMG_PATH="${RAW_F2FS_CAND}"
+      echo "[底层直读] 已自动绕过 Android FUSE，切换至原生 F2FS 路径: ${IMG_PATH}"
+    fi
+    ;;
+  /mnt/user/0/primary/*)
+    RAW_F2FS_CAND="/data/media/0/${IMG_PATH#/mnt/user/0/primary/}"
+    if [ -f "${RAW_F2FS_CAND}" ]; then
+      IMG_PATH="${RAW_F2FS_CAND}"
+      echo "[底层直读] 已自动绕过 Android FUSE，切换至原生 F2FS 路径: ${IMG_PATH}"
+    fi
+    ;;
+esac
+
 if [ ! -f "${IMG_PATH}" ]; then
   echo "[ERROR] 找不到镜像文件: ${IMG_PATH}"
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.6-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.7-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -405,6 +435,21 @@ fi
 BOOT_EFI_DIR="$(dirname "${BOOTMGFW_EXT}")"
 BOOT_FONTS_DIR="$(find "${STAGE}/boot_extract" -type d -iname "Fonts" | head -n 1 || true)"
 BOOT_RES_DIR="$(find "${STAGE}/boot_extract" -type d -iname "Resources" | head -n 1 || true)"
+
+if [ "${SKIP_VERIFY}" != "1" ]; then
+  echo "  [预检] 正在校验 WIM 全量压缩块与 SHA-1 摘要完整性 (格式化前拦截源镜像坏块)..."
+  if ! "${WIM_NTFS_BIN}" verify "${WIM_SRC}"; then
+    echo "[ERROR] 安装源镜像内部压缩数据块校验失败！"
+    echo "  源文件路径: ${IMG_PATH}"
+    echo "  源文件大小: $(stat -c %s "${IMG_PATH}" 2>/dev/null || wc -c < "${IMG_PATH}" 2>/dev/null || echo unknown) 字节"
+    echo "  正在计算源文件 SHA-256 供核对官方镜像校验值..."
+    sha256sum "${IMG_PATH}" || true
+    echo "  结论: 已绕过 Android FUSE 并以纯 pread64 字节级提取，源文件本身在下载过程中存在损坏扇区。"
+    echo "        您的 win_esp 四系统引导未做任何修改；请重新下载完整的官方 ARM64 ISO/WIM 后重跑本命令。"
+    exit 1
+  fi
+  echo "  [预检通过] WIM 压缩流与 SHA-1 100% 完整无损"
+fi
 
 echo "[5/8] 快速格式化 ${WIN_OS_DEV} (NTFS, 扇区=${SECTOR_SIZE}B, 簇=4096B, 卷标=BIXI_WIN)..."
 "${MKNTFS_BIN}" -F -Q -s "${SECTOR_SIZE}" -c 4096 -L BIXI_WIN "${WIN_OS_DEV}" >/dev/null

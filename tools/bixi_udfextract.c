@@ -9,9 +9,12 @@
  *     the real >4 GiB multi-extent sources/install.wim (or install.esd) lives in
  *     the ECMA-167 / UDF filesystem.
  *   - libarchive (bsdtar) parses only the ISO-9660 bridge header and misses UDF.
- *   - This utility parses the UDF volume directly in userspace (zero loop device,
- *     zero kernel UDF module, zero iconv/locale dependencies) and streams
- *     sources/install.{wim,esd} using in-kernel copy_file_range() when supported.
+ *   - Android /sdcard MediaProvider FUSE + cross-FS copy_file_range() can corrupt
+ *     streams >2 GiB, and libudfread's block-granular udfread_file_lba() rounds
+ *     every extent up to 2048 bytes.
+ *   - This utility reads exact ECMA-167 byte-level extent descriptors via pure
+ *     64-bit pread() + sequential write() (zero copy_file_range, zero loop mount,
+ *     zero kernel UDF module, zero iconv/locale dependencies).
  *
  * Usage:
  *   bixi-udfextract extract-install <Win11_Arm64.iso> <dest_install.wim>
@@ -42,7 +45,23 @@
 #include "udfread.h"
 
 #define STREAM_BUF_BYTES (8U * 1024U * 1024U)
-#define MAX_RUN_BLOCKS   (STREAM_BUF_BYTES / UDF_BLOCK_SIZE)
+
+/* Exported by build_phone_tools.sh patch on libudfread udfread.c */
+struct bixi_udf_extent {
+    uint64_t phys_byte_off;
+    uint32_t byte_len;
+    uint8_t  extent_type;
+};
+
+extern int bixi_udfread_is_inline(UDFFILE *p);
+extern uint32_t bixi_udfread_num_extents(UDFFILE *p);
+extern int bixi_udfread_get_extent(UDFFILE *p, uint32_t idx, struct bixi_udf_extent *out);
+
+enum {
+    BIXI_UDF_EXTENT_NORMAL        = 0,
+    BIXI_UDF_EXTENT_NOT_RECORDED  = 1,
+    BIXI_UDF_EXTENT_NOT_ALLOCATED = 2,
+};
 
 static int write_all(int fd, const uint8_t *buf, size_t len) {
     while (len > 0) {
@@ -61,23 +80,61 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static int pread_to_fd(int in_fd, off_t in_off, int out_fd, uint8_t *buf, size_t total) {
+static int pread_exact_to_fd(int in_fd, uint64_t in_off, int out_fd, uint8_t *buf,
+                             uint64_t total, uint64_t *written, uint64_t fsz, int *next_pct) {
     while (total > 0) {
-        size_t want = total > STREAM_BUF_BYTES ? STREAM_BUF_BYTES : total;
-        ssize_t got = pread(in_fd, buf, want, in_off);
+        size_t want = total > (uint64_t)STREAM_BUF_BYTES ? (size_t)STREAM_BUF_BYTES : (size_t)total;
+        ssize_t got = pread(in_fd, buf, want, (off_t)in_off);
         if (got < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (got == 0) {
-            errno = EIO;
+            /* Unexpected EOF inside ISO before UDF extent completed */
+            errno = EPIPE;
             return -1;
         }
         if (write_all(out_fd, buf, (size_t)got) != 0) {
             return -1;
         }
-        in_off += got;
-        total  -= (size_t)got;
+        in_off   += (uint64_t)got;
+        total    -= (uint64_t)got;
+        *written += (uint64_t)got;
+
+        int pct = (int)(((*written) * 100ULL) / fsz);
+        if (pct >= *next_pct) {
+            printf("  [UDF] 已提取 %d%% (%llu / %llu MiB)\n",
+                   pct,
+                   (unsigned long long)((*written) / (1024ULL * 1024ULL)),
+                   (unsigned long long)(fsz / (1024ULL * 1024ULL)));
+            fflush(stdout);
+            while (*next_pct <= pct) *next_pct += 20;
+        }
+    }
+    return 0;
+}
+
+static int write_zeros_to_fd(int out_fd, uint8_t *buf, uint64_t total,
+                             uint64_t *written, uint64_t fsz, int *next_pct) {
+    size_t zcap = total > (uint64_t)STREAM_BUF_BYTES ? (size_t)STREAM_BUF_BYTES : (size_t)total;
+    memset(buf, 0, zcap);
+    while (total > 0) {
+        size_t want = total > (uint64_t)zcap ? zcap : (size_t)total;
+        if (write_all(out_fd, buf, want) != 0) {
+            return -1;
+        }
+        total    -= (uint64_t)want;
+        *written += (uint64_t)want;
+
+        int pct = (int)(((*written) * 100ULL) / fsz);
+        if (pct >= *next_pct) {
+            printf("  [UDF] 已提取 %d%% (%llu / %llu MiB)\n",
+                   pct,
+                   (unsigned long long)((*written) / (1024ULL * 1024ULL)),
+                   (unsigned long long)(fsz / (1024ULL * 1024ULL)));
+            fflush(stdout);
+            while (*next_pct <= pct) *next_pct += 20;
+        }
     }
     return 0;
 }
@@ -193,6 +250,9 @@ static int extract_install_image(const char *iso_path, const char *dest_path) {
     }
     uint64_t fsz = (uint64_t)fsz_signed;
 
+    /* Remove any stale partial extraction first so statvfs sees accurate free space */
+    unlink(dest_path);
+
     if (check_dest_free_space(dest_path, fsz) != 0) {
         udfread_file_close(uf);
         udfread_close(udf);
@@ -206,6 +266,16 @@ static int extract_install_image(const char *iso_path, const char *dest_path) {
         udfread_close(udf);
         return 1;
     }
+
+    struct stat iso_st;
+    if (fstat(in_fd, &iso_st) != 0 || iso_st.st_size <= 0) {
+        fprintf(stderr, "[ERROR] fstat('%s') failed\n", iso_path);
+        close(in_fd);
+        udfread_file_close(uf);
+        udfread_close(udf);
+        return 1;
+    }
+    uint64_t iso_bytes = (uint64_t)iso_st.st_size;
 
     int out_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
@@ -227,97 +297,114 @@ static int extract_install_image(const char *iso_path, const char *dest_path) {
     }
 
     const char *vol_id = udfread_get_volume_id(udf);
-    printf("  [UDF] 已识别 UDF 卷 '%s' -> /%s/%s (%llu MiB)，开始高速流式提取...\n",
+    printf("  [UDF] 已识别 UDF 卷 '%s' -> /%s/%s (%llu MiB, ISO=%llu 字节)，开始精确流式提取...\n",
            vol_id ? vol_id : "UDF",
            sources_name,
            target_name,
-           (unsigned long long)(fsz / (1024ULL * 1024ULL)));
+           (unsigned long long)(fsz / (1024ULL * 1024ULL)),
+           (unsigned long long)iso_bytes);
     fflush(stdout);
 
-    uint32_t total_blocks = (uint32_t)((fsz + UDF_BLOCK_SIZE - 1ULL) / UDF_BLOCK_SIZE);
-    uint32_t cur_blk = 0;
     uint64_t written = 0;
-    int use_cfr = 1;
     int next_pct = 20;
     int rc = 0;
+    int is_inline = bixi_udfread_is_inline(uf);
 
-    while (cur_blk < total_blocks) {
-        uint32_t start_lba = udfread_file_lba(uf, cur_blk);
-        if (start_lba != 0) {
-            uint32_t run_blks = 1;
-            while (run_blks < MAX_RUN_BLOCKS && (cur_blk + run_blks) < total_blocks) {
-                uint32_t nlba = udfread_file_lba(uf, cur_blk + run_blks);
-                if (nlba != start_lba + run_blks) break;
-                run_blks++;
-            }
-
-            uint64_t remain = fsz - written;
-            uint64_t run_bytes64 = (uint64_t)run_blks * UDF_BLOCK_SIZE;
-            if (run_bytes64 > remain) run_bytes64 = remain;
-            size_t run_bytes = (size_t)run_bytes64;
-            off_t in_off = (off_t)start_lba * (off_t)UDF_BLOCK_SIZE;
-
-            size_t copied = 0;
-            while (use_cfr && copied < run_bytes) {
-                off_t src_pos = in_off + (off_t)copied;
-                off_t dst_pos = (off_t)(written + copied);
-                ssize_t n = copy_file_range(in_fd, &src_pos, out_fd, &dst_pos, run_bytes - copied, 0);
-                if (n <= 0) {
-                    if (n < 0 && errno == EINTR) continue;
-                    use_cfr = 0;
+    if (is_inline == 1) {
+        if (udfread_file_seek(uf, 0, UDF_SEEK_SET) < 0) {
+            fprintf(stderr, "[ERROR] udfread_file_seek(0) failed on inline file\n");
+            rc = 1;
+        } else {
+            while (written < fsz) {
+                uint64_t rem = fsz - written;
+                size_t want = rem > (uint64_t)STREAM_BUF_BYTES ? (size_t)STREAM_BUF_BYTES : (size_t)rem;
+                ssize_t got = udfread_file_read(uf, buf, want);
+                if (got <= 0 || write_all(out_fd, buf, (size_t)got) != 0) {
+                    fprintf(stderr, "[ERROR] inline udfread_file_read/write failed @ +%llu\n",
+                            (unsigned long long)written);
+                    rc = 1;
                     break;
                 }
-                copied += (size_t)n;
+                written += (uint64_t)got;
             }
+        }
+    } else if (is_inline == 0) {
+        uint32_t num_ext = bixi_udfread_num_extents(uf);
+        if (num_ext == 0) {
+            fprintf(stderr, "[ERROR] UDF 文件 /%s/%s 没有任何 Allocation Descriptor!\n",
+                    sources_name, target_name);
+            rc = 1;
+        } else {
+            printf("  [UDF] Extent 映射表: 共 %u 段 (纯 pread64 字节级精确拼接，已禁用 copy_file_range)\n",
+                   num_ext);
+            for (uint32_t i = 0; i < num_ext && written < fsz; i++) {
+                struct bixi_udf_extent ext;
+                if (bixi_udfread_get_extent(uf, i, &ext) != 0) {
+                    fprintf(stderr, "[ERROR] 读取 UDF Extent[%u] 元数据失败\n", i);
+                    rc = 1;
+                    break;
+                }
+                if (ext.byte_len == 0) {
+                    continue;
+                }
+                uint64_t rem  = fsz - written;
+                uint64_t take = (uint64_t)ext.byte_len > rem ? rem : (uint64_t)ext.byte_len;
+                if (i < 16 || i + 1 == num_ext || (ext.byte_len % UDF_BLOCK_SIZE) != 0) {
+                    printf("    Extent[%u]: off=0x%llx (+%llu MiB) len=%u B (type=%u%s)\n",
+                           i,
+                           (unsigned long long)ext.phys_byte_off,
+                           (unsigned long long)(written / (1024ULL * 1024ULL)),
+                           ext.byte_len,
+                           (unsigned)ext.extent_type,
+                           (ext.byte_len % UDF_BLOCK_SIZE) != 0 ? ", non-2K-aligned" : "");
+                    fflush(stdout);
+                }
 
-            if (copied < run_bytes) {
-                if (lseek(out_fd, (off_t)(written + copied), SEEK_SET) < 0 ||
-                    pread_to_fd(in_fd, in_off + (off_t)copied, out_fd, buf, run_bytes - copied) != 0) {
-                    fprintf(stderr, "[ERROR] 提取写入失败 @ +%llu B: %s\n",
-                            (unsigned long long)(written + copied), strerror(errno));
+                if (ext.extent_type == BIXI_UDF_EXTENT_NORMAL) {
+                    if (ext.phys_byte_off + take > iso_bytes) {
+                        fprintf(stderr,
+                                "[ERROR] ISO 文件不完整/被截断: Extent[%u] 需要读取至 %llu 字节，但 ISO 仅有 %llu 字节！\n",
+                                i,
+                                (unsigned long long)(ext.phys_byte_off + take),
+                                (unsigned long long)iso_bytes);
+                        rc = 1;
+                        break;
+                    }
+                    if (pread_exact_to_fd(in_fd, ext.phys_byte_off, out_fd, buf,
+                                          take, &written, fsz, &next_pct) != 0) {
+                        fprintf(stderr, "[ERROR] pread/write Extent[%u] 失败 @ +%llu B: %s\n",
+                                i, (unsigned long long)written, strerror(errno));
+                        rc = 1;
+                        break;
+                    }
+                } else if (ext.extent_type == BIXI_UDF_EXTENT_NOT_RECORDED ||
+                           ext.extent_type == BIXI_UDF_EXTENT_NOT_ALLOCATED) {
+                    if (write_zeros_to_fd(out_fd, buf, take, &written, fsz, &next_pct) != 0) {
+                        fprintf(stderr, "[ERROR] zero-fill Extent[%u] 失败 @ +%llu B: %s\n",
+                                i, (unsigned long long)written, strerror(errno));
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    fprintf(stderr, "[ERROR] 不支持的 UDF Extent[%u] 类型: extent_type=%u\n",
+                            i, (unsigned)ext.extent_type);
                     rc = 1;
                     break;
                 }
             }
 
-            written += run_bytes;
-            cur_blk += run_blks;
-        } else {
-            /* Inline or unrecorded sparse block fallback via libudfread stream API */
-            uint64_t remain = fsz - written;
-            size_t want = remain > UDF_BLOCK_SIZE ? UDF_BLOCK_SIZE : (size_t)remain;
-            if (udfread_file_seek(uf, (int64_t)written, UDF_SEEK_SET) < 0) {
-                fprintf(stderr, "[ERROR] udfread_file_seek failed @ %llu\n", (unsigned long long)written);
-                rc = 1;
-                break;
+            if (rc == 0 && written < fsz) {
+                uint64_t tail_zeros = fsz - written;
+                fprintf(stderr, "[WARN] UDF AD 总长度小于文件逻辑大小，末尾补零 %llu 字节\n",
+                        (unsigned long long)tail_zeros);
+                if (write_zeros_to_fd(out_fd, buf, tail_zeros, &written, fsz, &next_pct) != 0) {
+                    rc = 1;
+                }
             }
-            ssize_t got = udfread_file_read(uf, buf, want);
-            if (got != (ssize_t)want) {
-                fprintf(stderr, "[ERROR] udfread_file_read failed @ %llu (got %zd/%zu)\n",
-                        (unsigned long long)written, got, want);
-                rc = 1;
-                break;
-            }
-            if (lseek(out_fd, (off_t)written, SEEK_SET) < 0 ||
-                write_all(out_fd, buf, want) != 0) {
-                fprintf(stderr, "[ERROR] write failed @ %llu: %s\n",
-                        (unsigned long long)written, strerror(errno));
-                rc = 1;
-                break;
-            }
-            written += want;
-            cur_blk += 1;
         }
-
-        int pct = (int)((written * 100ULL) / fsz);
-        if (pct >= next_pct) {
-            printf("  [UDF] 已提取 %d%% (%llu / %llu MiB)\n",
-                   pct,
-                   (unsigned long long)(written / (1024ULL * 1024ULL)),
-                   (unsigned long long)(fsz / (1024ULL * 1024ULL)));
-            fflush(stdout);
-            while (next_pct <= pct) next_pct += 20;
-        }
+    } else {
+        fprintf(stderr, "[ERROR] bixi_udfread_is_inline() failed\n");
+        rc = 1;
     }
 
     free(buf);
@@ -337,7 +424,16 @@ static int extract_install_image(const char *iso_path, const char *dest_path) {
         return 1;
     }
 
-    /* Sanity-check extracted WIM/ESD signature ("MSWIM\0\0\0" or "WLPWM\0\0\0") */
+    /* Sanity-check extracted WIM/ESD size and signature ("MSWIM\0\0\0" or "WLPWM\0\0\0") */
+    struct stat out_st;
+    if (stat(dest_path, &out_st) != 0 || (uint64_t)out_st.st_size != fsz) {
+        fprintf(stderr, "[ERROR] 提取出的文件长度不匹配: 预期 %llu B，实际 %lld B\n",
+                (unsigned long long)fsz,
+                (long long)(stat(dest_path, &out_st) == 0 ? out_st.st_size : -1));
+        unlink(dest_path);
+        return 1;
+    }
+
     int vfd = open(dest_path, O_RDONLY);
     uint8_t sig[8] = {0};
     if (vfd < 0 || read(vfd, sig, 8) != 8) {
