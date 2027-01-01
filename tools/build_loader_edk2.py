@@ -93,6 +93,18 @@ def main() -> int:
             check=True,
         )
 
+    brotli_hdr = edk2_dir / "BaseTools" / "Source" / "C" / "BrotliCompress" / "brotli" / "c" / "common" / "constants.h"
+    if not brotli_hdr.is_file():
+        print("[EDK2] Initializing BaseTools brotli submodule...")
+        subprocess.run(
+            [
+                "git", "-C", str(edk2_dir),
+                "submodule", "update", "--init", "--depth", "1",
+                "BaseTools/Source/C/BrotliCompress/brotli",
+            ],
+            check=True,
+        )
+
     # Ensure MdePkg MipiSysTLib include path exists without pulling 1 GB of submodules
     (edk2_dir / "MdePkg" / "Library" / "MipiSysTLib" / "mipisyst" / "library" / "include").mkdir(
         parents=True, exist_ok=True
