@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.1-stage3b-touch-battery}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.2-stage3b-touch-battery}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -178,7 +178,7 @@ echo "  [安全通过] BixiBootMenu.efi 零改动 (sha256=${MENU_SHA_AFTER})"
 sync
 umount "${ESP_MNT}"
 
-echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.1 签名链并挂载无死锁 SetupType=2 安装钩子..."
+echo "[3/4] 离线回放日志、清理旧鼠标 HID 缓存、预信任 v0.4.2 签名链并挂载无死锁 SetupType=2 安装钩子..."
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/SYSTEM"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG1 > "${STAGE}/SYSTEM.LOG1" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG1"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG2 > "${STAGE}/SYSTEM.LOG2" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG2"
@@ -252,10 +252,10 @@ blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 sync
 
 echo "=================================================================="
-echo " [Stage 3B v0.4.1 升级完成] 10 指多点手势 + 双电芯电量计已就绪！"
+echo " [Stage 3B v0.4.2 升级完成] 10 指多点手势 + 双电芯电量计已就绪！"
 echo "   • 修复 #1：从 SCM 服务切换为实机验证过的 SetupType=2 静默钩子（彻底消除 net start cryptsvc 死锁）"
 echo "   • 修复 #2：离线清理旧版 mouhid 鼠标 PDO 缓存 + 开机 pnputil /remove-device /subtree 重扫绑定原生 10 指触摸屏"
-echo "   • 电量驱动：BixiBattery.sys v0.4.1 (ACPI\BIXI2756 双电芯 TI BQ27Z561 3900+1265 mAh)"
+echo "   • 电量驱动：BixiBattery.sys v0.4.2 (ACPI\BIXI2756 双电芯 TI BQ27Z561 3900+1265 mAh)"
 echo "   • 外屏保护：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏防烧屏，BixiBootMenu.efi 零改动"
 echo ""
 echo " 现在重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
