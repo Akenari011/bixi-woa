@@ -33,6 +33,17 @@ BixiTouchS3910.sys = 1,,
 [BixiTouch_Inst.NT]
 CopyFiles = BixiTouch_CopyFiles
 
+[BixiTouch_Inst.NT.HW]
+AddReg = BixiTouch_HW_AddReg
+
+[BixiTouch_HW_AddReg]
+; Pin TLMM touch IRQ (GSI 387) to CPU0 under Qualcomm Gunyah hypervisor.
+; Windows interrupt steering migrating line IRQs across cores leaves the vIRQ
+; stuck pending in Gunyah vGIC (~7 min stall / prime-core IRQ storm).
+; 4 = IrqPolicySpecifiedProcessors, mask 0x01 = CPU0.
+HKR,"Interrupt Management\Affinity Policy",DevicePolicy,0x00010001,4
+HKR,"Interrupt Management\Affinity Policy",AssignmentSetOverride,0x00000001,01,00,00,00,00,00,00,00
+
 [BixiTouch_CopyFiles]
 BixiTouchS3910.sys
 

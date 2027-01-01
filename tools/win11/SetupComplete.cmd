@@ -38,6 +38,10 @@ powercfg /change hibernate-timeout-ac 0 >> %LOG% 2>&1
 powercfg /change hibernate-timeout-dc 0 >> %LOG% 2>&1
 powercfg /change monitor-timeout-ac 15 >> %LOG% 2>&1
 powercfg /change monitor-timeout-dc 15 >> %LOG% 2>&1
+rem Lock Interrupt Routing (=4) under Gunyah hypervisor so Windows never steers line IRQs across cores
+powercfg /setacvalueindex SCHEME_CURRENT 48672f38-7a9a-4bb2-8bf8-3d85be19de4e 2bfc24f9-5ea2-4801-8213-3dbae01aa39d 4 >> %LOG% 2>&1
+powercfg /setdcvalueindex SCHEME_CURRENT 48672f38-7a9a-4bb2-8bf8-3d85be19de4e 2bfc24f9-5ea2-4801-8213-3dbae01aa39d 4 >> %LOG% 2>&1
+powercfg /setactive SCHEME_CURRENT >> %LOG% 2>&1
 net accounts /maxpwage:unlimited >> %LOG% 2>&1
 
 reg add "HKLM\SOFTWARE\Microsoft\TabletTip\1.7" /v EnableDesktopModeAutoInvoke /t REG_DWORD /d 1 /f >> %LOG% 2>&1

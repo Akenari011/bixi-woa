@@ -143,7 +143,6 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
             Name (_HID, "QCOM24A5")
             Name (_UID, 0)
             Name (_CCA, 1)
-            Name (_S0W, 3)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
 
             Name (_CRS, ResourceTemplate ()

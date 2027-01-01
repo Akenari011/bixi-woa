@@ -394,10 +394,12 @@ typedef struct _HID_DEVICE_ATTRIBUTES {
 #define OBJ_KERNEL_HANDLE                       0x00000200UL
 #define FILE_GENERIC_WRITE                      0x40000000UL
 #define SYNCHRONIZE                             0x00100000UL
-#define FILE_APPEND_DATA                        0x00000004UL
+#define FILE_READ_DATA                          0x00000001UL
 #define FILE_WRITE_DATA                         0x00000002UL
+#define FILE_APPEND_DATA                        0x00000004UL
 #define FILE_SHARE_READ                         0x00000001UL
 #define FILE_SHARE_WRITE                        0x00000002UL
+#define FILE_OPEN                               0x00000001UL
 #define FILE_OPEN_IF                            0x00000003UL
 #define FILE_OVERWRITE_IF                       0x00000005UL
 #define FILE_SYNCHRONOUS_IO_NONALERT            0x00000020UL
@@ -547,6 +549,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI PsTerminateSystemThread(NTSTATUS ExitStatus);
 DECLSPEC_IMPORT NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK DesiredAccess, PVOID ObjectType, KPROCESSOR_MODE AccessMode, PVOID *Object, PVOID HandleInformation);
 DECLSPEC_IMPORT VOID NTAPI ObfDereferenceObject(PVOID Object);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwReadFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwClose(HANDLE Handle);
 DECLSPEC_IMPORT ULONG CDECL DbgPrint(const char *Format, ...);

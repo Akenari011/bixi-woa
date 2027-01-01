@@ -29,6 +29,7 @@ EXPORTS
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwReadFile
     ZwWriteFile
     _vsnprintf
     memcpy

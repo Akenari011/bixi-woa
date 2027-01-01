@@ -282,8 +282,9 @@ echo "[5/7] 注入 S3910 触控驱动 + BixiUfsAdapt (HS-Gear5 链路均衡) + U
 WIM_WORK="${STAGE}/boot.wim"
 mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
 
-"${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
+"${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE /Windows/System32/config/SYSTEM --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
 "${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
+"${HIVE_BIN}" prep-system "${STAGE}/SYSTEM"
 
 cp -f "${WOA_CACHE}/BixiTouchS3910.sys" "${STAGE}/touch/"
 cp -f "${WOA_CACHE}/BixiTouchS3910.inf" "${STAGE}/touch/"
@@ -314,6 +315,9 @@ cp -f "${WOA_CACHE}/BixiUfsAdapt.cat"   "${STAGE}/ufs/"
 cat >> "${STAGE}/wim_cmds.txt" <<EOF
 delete --force "/Windows/System32/config/SOFTWARE"
 add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
+delete --force "/Windows/System32/config/SYSTEM"
+add "${STAGE}/SYSTEM" "/Windows/System32/config/SYSTEM"
+add "${WOA_CACHE}/BixiUfsAdapt.sys" "/Windows/System32/drivers/BixiUfsAdapt.sys"
 delete --force "/Windows/System32/startnet.cmd"
 add "${WOA_CACHE}/startnet_stage3a_ufs.cmd" "/Windows/System32/startnet.cmd"
 add "${STAGE}/touch" "/bixi/touch"

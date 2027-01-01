@@ -309,12 +309,21 @@ static void BixiLogStatus(const char *tag, const BIXI_UFS_IPI_WORK *w) {
     BixiWriteLogLine(buf, (ULONG)n);
 }
 
-/* Wait until an I/O doorbell was recently active and just finished -> link is guaranteed awake (not in HIBERN8) */
+static uint8_t g_WakeSectorBuf[4096];
+
+/*
+ * Ensure the UniPro link is awake (in active FAST_MODE, not Auto-Hibern8) and
+ * momentarily idle before triggering PA_INITIAL_ADAPT:
+ *   1. Check for 150 ms whether normal OS disk I/O just completed (zero extra I/O).
+ *   2. If UFS is completely idle (e.g. WinPE running from RAMDISK X:\), perform a
+ *      harmless 4096-byte read of LBA 0 on \Device\Harddisk0\Partition0 through
+ *      storufs.sys so storufs wakes the link cleanly, then wait for UTRLDBR == 0.
+ */
 static BOOLEAN WaitLinkAwakeAndIdle(void) {
     LARGE_INTEGER half_ms;
     half_ms.QuadPart = -5000LL; /* 0.5 ms */
 
-    for (uint32_t t = 0; t < 2000; t++) {
+    for (uint32_t t = 0; t < 300; t++) {
         if (BixiMmioRead32(g_UfshcBase, UFSHCI_REG_UTRLDBR) != 0) {
             for (uint32_t spin = 0; spin < 2500; spin++) {
                 if (BixiMmioRead32(g_UfshcBase, UFSHCI_REG_UTRLDBR) == 0) {
@@ -328,6 +337,42 @@ static BOOLEAN WaitLinkAwakeAndIdle(void) {
             return FALSE;
         }
     }
+
+    UNICODE_STRING uDisk;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hDisk = NULL;
+    LARGE_INTEGER byteOffset;
+    byteOffset.QuadPart = 0;
+
+    RtlInitUnicodeString(&uDisk, L"\\Device\\Harddisk0\\Partition0");
+    InitializeObjectAttributes(&oa, &uDisk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateFile(
+        &hDisk,
+        FILE_READ_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL,
+        0);
+    if (NT_SUCCESS(st) && hDisk != NULL) {
+        st = ZwReadFile(hDisk, NULL, NULL, NULL, &iosb, g_WakeSectorBuf, sizeof(g_WakeSectorBuf), &byteOffset, NULL);
+        ZwClose(hDisk);
+        if (NT_SUCCESS(st)) {
+            for (uint32_t spin = 0; spin < 2500; spin++) {
+                if (BixiMmioRead32(g_UfshcBase, UFSHCI_REG_UTRLDBR) == 0) {
+                    return TRUE;
+                }
+                KeStallExecutionProcessor(1);
+            }
+            return TRUE;
+        }
+    }
+
     return FALSE;
 }
 
