@@ -57,6 +57,13 @@ HIVEX_URLS=(
   "https://download.libguestfs.org/hivex/hivex-${HIVEX_VER}.tar.gz"
 )
 
+UDFREAD_VER="1.1.2"
+UDFREAD_SHA="2bf16726ac98d093156195bb049a663e07d3323e079c26912546f4e05c77bac5"
+UDFREAD_URLS=(
+  "https://archive.ubuntu.com/ubuntu/pool/universe/libu/libudfread/libudfread_${UDFREAD_VER}.orig.tar.gz"
+  "https://code.videolan.org/videolan/libudfread/-/archive/${UDFREAD_VER}/libudfread-${UDFREAD_VER}.tar.gz"
+)
+
 mkdir -p "${OUT_DIR}" "${TARBALL_DIR}" "${SRC_DIR}" "${PREFIX}/lib" "${PREFIX}/include"
 
 fetch_tarball() {
@@ -92,6 +99,7 @@ fetch_tarball "${TARBALL_DIR}/ntfs3g-${NTFS3G_VER}.tgz"         "${NTFS3G_SHA}" 
 fetch_tarball "${TARBALL_DIR}/wimlib-${WIMLIB_VER}.tar.gz"      "${WIMLIB_SHA}"     "${WIMLIB_URLS[@]}"
 fetch_tarball "${TARBALL_DIR}/libarchive-${LIBARCHIVE_VER}.tgz" "${LIBARCHIVE_SHA}" "${LIBARCHIVE_URLS[@]}"
 fetch_tarball "${TARBALL_DIR}/hivex-${HIVEX_VER}.tar.gz"        "${HIVEX_SHA}"      "${HIVEX_URLS[@]}"
+fetch_tarball "${TARBALL_DIR}/libudfread-${UDFREAD_VER}.tar.gz" "${UDFREAD_SHA}"    "${UDFREAD_URLS[@]}"
 
 echo "[2/6] Building static libntfs-3g + mkntfs / ntfscp / ntfscat / ntfsls (ARM64)..."
 if [ ! -f "${PREFIX}/lib/libntfs-3g.a" ] || [ ! -x "${WORK_DIR}/cached_bins/mkntfs-arm64-static" ]; then
@@ -209,7 +217,7 @@ if [ ! -f "${PREFIX}/lib/libhivex.a" ] || [ ! -f "${PREFIX}/lib/libhivex_gnu.a" 
   popd >/dev/null
 fi
 
-echo "[6/6] Compiling bixi-hivepatch, bixi-wingpt, and bixi-mkvirtgpt (ARM64 static)..."
+echo "[6/6] Compiling bixi-hivepatch, bixi-wingpt, bixi-mkvirtgpt, and bixi-udfextract (ARM64 static)..."
 "${CC_ARM64}" -O2 -static -Wall -Wextra \
   -I"${PREFIX}/include" \
   "${REPO_DIR}/tools/bixi_hivepatch.c" \
@@ -228,6 +236,26 @@ echo "[6/6] Compiling bixi-hivepatch, bixi-wingpt, and bixi-mkvirtgpt (ARM64 sta
   -o "${OUT_DIR}/bixi-mkvirtgpt-arm64-static"
 "${STRIP_ARM64}" "${OUT_DIR}/bixi-mkvirtgpt-arm64-static"
 
+rm -rf "${SRC_DIR}/libudfread-${UDFREAD_VER}"
+tar -xzf "${TARBALL_DIR}/libudfread-${UDFREAD_VER}.tar.gz" -C "${SRC_DIR}"
+sed \
+  -e "s/@UDFREAD_VERSION@/${UDFREAD_VER}/g" \
+  -e "s/@UDFREAD_VERSION_MAJOR@/1/g" \
+  -e "s/@UDFREAD_VERSION_MINOR@/1/g" \
+  -e "s/@UDFREAD_VERSION_MICRO@/2/g" \
+  "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread-version.h.in" \
+  > "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread-version.h"
+
+"${CC_ARM64}" -O2 -static -Wall -Wextra \
+  -D_FILE_OFFSET_BITS=64 -DHAVE_UNISTD_H=1 -DHAVE_FCNTL_H=1 \
+  -I"${SRC_DIR}/libudfread-${UDFREAD_VER}/src" \
+  "${REPO_DIR}/tools/bixi_udfextract.c" \
+  "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread.c" \
+  "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/ecma167.c" \
+  "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/default_blockinput.c" \
+  -o "${OUT_DIR}/bixi-udfextract-arm64-static"
+"${STRIP_ARM64}" "${OUT_DIR}/bixi-udfextract-arm64-static"
+
 # Verify every produced binary is statically linked ARM64 and wimlib includes ntfs-3g
 for bin in "${OUT_DIR}"/*-arm64-static; do
   info="$(file "${bin}")"
@@ -245,5 +273,5 @@ if strings "${OUT_DIR}/wimlib-imagex-ntfs-arm64-static" | grep -q "without-ntfs-
   exit 1
 fi
 
-echo "[OK] Built all 9 static ARM64 phone utilities in ${OUT_DIR}:"
+echo "[OK] Built all 10 static ARM64 phone utilities in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"/*-arm64-static

@@ -93,10 +93,12 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.4-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.5-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
+
+export WIMLIB_IMAGEX_IGNORE_CASE=1
 
 LUN0_DEV="${BIXI_TEST_LUN0_DEV:-/dev/block/sda}"
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -110,6 +112,7 @@ ESP_MNT="${BIXI_ESP_MNT:-/data/local/tmp/bixi_esp_mnt}"
 CAB_BIN="${MS_CACHE}/cabextract"
 WINGPT_BIN="${WOA_CACHE}/bixi-wingpt-arm64-static"
 HIVE_BIN="${WOA_CACHE}/bixi-hivepatch-arm64-static"
+UDF_BIN="${WOA_CACHE}/bixi-udfextract-arm64-static"
 BSDTAR_BIN="${WOA_CACHE}/bsdtar-arm64-static"
 MKNTFS_BIN="${WOA_CACHE}/mkntfs-arm64-static"
 NTFSCP_BIN="${WOA_CACHE}/ntfscp-arm64-static"
@@ -197,6 +200,13 @@ fetch_cached() {
     echo "  [缓存命中] ${base}"
     return 0
   fi
+  for prev in /data/local/tmp/bixi_woa_cache/*/"${base}"; do
+    if [ -f "$prev" ] && [ "$(sha256_of "$prev")" = "$expect" ]; then
+      cp -f "$prev" "$dest"
+      echo "  [复用缓存] ${base}"
+      return 0
+    fi
+  done
   if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/${base}" ]; then
     cp -f "${BIXI_LOCAL_ASSET_DIR}/${base}" "${dest}.tmp"
     verify_sha "${dest}.tmp" "$expect"
@@ -228,6 +238,7 @@ fetch_cached "${MS_BASE}/${CAB_BCD}"                        "${MS_CACHE}/${CAB_B
 fetch_cached "${GH_BASE}/BixiWoaLoader.efi"                 "${WOA_CACHE}/BixiWoaLoader.efi"     "${SHA_LOADER}"
 fetch_cached "${GH_BASE}/bixi-wingpt-arm64-static"          "${WINGPT_BIN}"                      "$(manifest_sha bixi-wingpt-arm64-static)"
 fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"       "${HIVE_BIN}"                        "$(manifest_sha bixi-hivepatch-arm64-static)"
+fetch_cached "${GH_BASE}/bixi-udfextract-arm64-static"      "${UDF_BIN}"                         "$(manifest_sha bixi-udfextract-arm64-static)"
 fetch_cached "${GH_BASE}/bsdtar-arm64-static"               "${BSDTAR_BIN}"                      "$(manifest_sha bsdtar-arm64-static)"
 fetch_cached "${GH_BASE}/mkntfs-arm64-static"               "${MKNTFS_BIN}"                      "$(manifest_sha mkntfs-arm64-static)"
 fetch_cached "${GH_BASE}/ntfscp-arm64-static"               "${NTFSCP_BIN}"                      "$(manifest_sha ntfscp-arm64-static)"
@@ -243,7 +254,7 @@ fetch_cached "${GH_BASE}/bixi_testsign.regblob"             "${WOA_CACHE}/bixi_t
 fetch_cached "${GH_BASE}/SetupComplete.cmd"                 "${WOA_CACHE}/SetupComplete.cmd"     "$(manifest_sha SetupComplete.cmd)"
 fetch_cached "${GH_BASE}/unattend_template.xml"             "${WOA_CACHE}/unattend_template.xml" "$(manifest_sha unattend_template.xml)"
 
-chmod 0755 "${CAB_BIN}" "${WINGPT_BIN}" "${HIVE_BIN}" "${BSDTAR_BIN}" "${MKNTFS_BIN}" "${NTFSCP_BIN}" "${NTFSCAT_BIN}" "${NTFSLS_BIN}" "${WIM_NTFS_BIN}"
+chmod 0755 "${CAB_BIN}" "${WINGPT_BIN}" "${HIVE_BIN}" "${UDF_BIN}" "${BSDTAR_BIN}" "${MKNTFS_BIN}" "${NTFSCP_BIN}" "${NTFSCAT_BIN}" "${NTFSLS_BIN}" "${WIM_NTFS_BIN}"
 
 echo "[2/8] 严格校验 LUN0 GPT 分区归属与现网四系统引导安全边界..."
 if [ ! -e "${WIN_ESP_LINK}" ] || [ ! -e "${WIN_OS_LINK}" ]; then
@@ -308,29 +319,29 @@ echo "  [安全通过] win_esp=${WIN_ESP_DEV} (idx=${WIN_ESP_INDEX}, ${WIN_ESP_M
 echo "  [安全通过] win_os =${WIN_OS_DEV} (idx=${WIN_OS_INDEX}, ${WIN_OS_GIB} GiB)"
 echo "  [安全通过] BixiBootMenu.efi sha256=${BOOTMENU_SHA_INIT} (全程只读保护)"
 
-echo "[3/8] 解析安装源镜像 (免 loop 挂载支持 >4 GiB UDF ISO / WIM / ESD)..."
+echo "[3/8] 解析安装源镜像 (免 loop 挂载原生支持 >4 GiB UDF 1.02..2.60 ISO / WIM / ESD)..."
 WIM_SRC="${IMG_PATH}"
 case "${IMG_PATH}" in
   *.iso|*.ISO)
-    ISO_ENTRY="$("${BSDTAR_BIN}" -tf "${IMG_PATH}" | awk '{ p=$0; sub(/^\.\//, "", p); if (tolower(p) ~ /^sources\/install\.(wim|esd)$/ && found=="") found=$0 } END { if (found!="") print found }')"
-    if [ -z "${ISO_ENTRY}" ]; then
-      echo "[ERROR] 在 ISO (${IMG_PATH}) 中未找到 sources/install.wim 或 sources/install.esd！"
-      exit 1
-    fi
     STAGE_PARENT="$(dirname "${STAGE}")"
-    FREE_KB="$(df -k "${STAGE_PARENT}" 2>/dev/null | awk 'END {print $(NF-2)}')"
-    case "${FREE_KB}" in
-      ''|*[!0-9]*) FREE_KB="" ;;
-    esac
-    if [ -n "${FREE_KB}" ] && [ "${FREE_KB}" -lt 6291456 ]; then
-      echo "[ERROR] ${STAGE_PARENT} 剩余空间不足 6 GiB ($((FREE_KB / 1048576)) GiB)，无法解包 ISO 内的 ${ISO_ENTRY}。"
-      echo "        建议清理空间，或直接提供解包后的 install.wim / install.esd。"
-      exit 1
-    fi
     TEMP_WIM="${STAGE_PARENT}/bixi_extracted_install.wim"
-    echo "  正在从 UDF ISO 流式提取 ${ISO_ENTRY} -> ${TEMP_WIM} (耗时约 20~45 秒)..."
-    "${BSDTAR_BIN}" -xOf "${IMG_PATH}" "${ISO_ENTRY}" > "${TEMP_WIM}"
-    WIM_SRC="${TEMP_WIM}"
+    UDF_RC=0
+    "${UDF_BIN}" extract-install "${IMG_PATH}" "${TEMP_WIM}" || UDF_RC=$?
+    if [ "${UDF_RC}" -eq 0 ]; then
+      WIM_SRC="${TEMP_WIM}"
+    elif [ "${UDF_RC}" -eq 2 ]; then
+      # Fallback for pure ISO-9660 non-UDF images
+      ISO_ENTRY="$("${BSDTAR_BIN}" -tf "${IMG_PATH}" 2>/dev/null | awk '{ p=$0; sub(/^\.\//, "", p); if (tolower(p) ~ /^sources\/install\.(wim|esd)$/ && found=="") found=$0 } END { if (found!="") print found }')"
+      if [ -z "${ISO_ENTRY}" ]; then
+        echo "[ERROR] 在 ISO (${IMG_PATH}) 中未找到 sources/install.wim 或 sources/install.esd！"
+        exit 1
+      fi
+      echo "  [ISO9660] 正在流式提取 ${ISO_ENTRY} -> ${TEMP_WIM}..."
+      "${BSDTAR_BIN}" -xOf "${IMG_PATH}" "${ISO_ENTRY}" 2>/dev/null > "${TEMP_WIM}"
+      WIM_SRC="${TEMP_WIM}"
+    else
+      exit "${UDF_RC}"
+    fi
     ;;
 esac
 
@@ -344,7 +355,7 @@ else
     /^(Name|Display Name):[ \t]+/ {
       line = tolower($0)
       if ((index(line, "pro") > 0 && index(line, "education") == 0 && index(line, "workstation") == 0) ||
-          index($0, "专业版") > 0) {
+          (index($0, "专业版") > 0 && index($0, "教育") == 0 && index($0, "工作站") == 0)) {
         if (best == "") best = idx
       }
     }
@@ -383,12 +394,17 @@ echo "[4/8] 预提取 UEFI BootMgr 与离线注册表配置单元 (SOFTWARE / SY
   --preserve-dir-structure \
   --no-acls --no-attributes --nullglob >/dev/null
 
-if [ ! -f "${STAGE}/boot_extract/Windows/Boot/EFI/bootmgfw.efi" ] || \
-   [ ! -f "${STAGE}/boot_extract/Windows/System32/config/SOFTWARE" ] || \
-   [ ! -f "${STAGE}/boot_extract/Windows/System32/config/SYSTEM" ]; then
+BOOTMGFW_EXT="$(find "${STAGE}/boot_extract" -type f -iname "bootmgfw.efi" | head -n 1 || true)"
+SW_HIVE="$(find "${STAGE}/boot_extract" -type f -iname "SOFTWARE" | head -n 1 || true)"
+SYS_HIVE="$(find "${STAGE}/boot_extract" -type f -iname "SYSTEM" | head -n 1 || true)"
+
+if [ -z "${BOOTMGFW_EXT}" ] || [ -z "${SW_HIVE}" ] || [ -z "${SYS_HIVE}" ]; then
   echo "[ERROR] 从 WIM 提取 bootmgfw.efi 或 SOFTWARE/SYSTEM 注册表失败！"
   exit 1
 fi
+BOOT_EFI_DIR="$(dirname "${BOOTMGFW_EXT}")"
+BOOT_FONTS_DIR="$(find "${STAGE}/boot_extract" -type d -iname "Fonts" | head -n 1 || true)"
+BOOT_RES_DIR="$(find "${STAGE}/boot_extract" -type d -iname "Resources" | head -n 1 || true)"
 
 echo "[5/8] 快速格式化 ${WIN_OS_DEV} (NTFS, 扇区=${SECTOR_SIZE}B, 簇=4096B, 卷标=BIXI_WIN)..."
 "${MKNTFS_BIN}" -F -Q -s "${SECTOR_SIZE}" -c 4096 -L BIXI_WIN "${WIN_OS_DEV}" >/dev/null
@@ -403,9 +419,6 @@ if [ -n "${TEMP_WIM}" ] && [ -f "${TEMP_WIM}" ]; then
 fi
 
 echo "[7/8] 离线配置注册表并注入 BixiUfsAdapt (HS-Gear5) + S3910 触控 + 零 OTG 自动应答..."
-SW_HIVE="${STAGE}/boot_extract/Windows/System32/config/SOFTWARE"
-SYS_HIVE="${STAGE}/boot_extract/Windows/System32/config/SYSTEM"
-
 "${HIVE_BIN}" inject-cert "${SW_HIVE}" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
 "${HIVE_BIN}" prep-system "${SYS_HIVE}"
 
@@ -443,12 +456,12 @@ mkdir -p "${ESP_MNT}/EFI/bixi-woa" \
          "${ESP_MNT}/EFI/Microsoft/Boot/Resources" \
          "${ESP_MNT}/EFI/Microsoft/Recovery"
 
-cp -rf "${STAGE}/boot_extract/Windows/Boot/EFI/"* "${ESP_MNT}/EFI/Microsoft/Boot/"
-if [ -d "${STAGE}/boot_extract/Windows/Boot/Fonts" ]; then
-  cp -rf "${STAGE}/boot_extract/Windows/Boot/Fonts/"* "${ESP_MNT}/EFI/Microsoft/Boot/Fonts/" 2>/dev/null || true
+cp -rf "${BOOT_EFI_DIR}/"* "${ESP_MNT}/EFI/Microsoft/Boot/"
+if [ -n "${BOOT_FONTS_DIR}" ] && [ -d "${BOOT_FONTS_DIR}" ]; then
+  cp -rf "${BOOT_FONTS_DIR}/"* "${ESP_MNT}/EFI/Microsoft/Boot/Fonts/" 2>/dev/null || true
 fi
-if [ -d "${STAGE}/boot_extract/Windows/Boot/Resources" ]; then
-  cp -rf "${STAGE}/boot_extract/Windows/Boot/Resources/"* "${ESP_MNT}/EFI/Microsoft/Boot/Resources/" 2>/dev/null || true
+if [ -n "${BOOT_RES_DIR}" ] && [ -d "${BOOT_RES_DIR}" ]; then
+  cp -rf "${BOOT_RES_DIR}/"* "${ESP_MNT}/EFI/Microsoft/Boot/Resources/" 2>/dev/null || true
 fi
 cp -f "${STAGE}/BCD" "${ESP_MNT}/EFI/Microsoft/Boot/BCD"
 cp -f "${WOA_CACHE}/BixiWoaLoader.efi" "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi"
