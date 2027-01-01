@@ -10,6 +10,9 @@
 set -eu
 unset LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
 export PATH="/system/bin:/system/xbin:${PATH:-}"
+LC_ALL=C
+LANG=C
+export LC_ALL LANG
 
 if [ "$(id -u)" != "0" ]; then
   echo "[ERROR] 请在手机端使用 root 权限运行本脚本 (su -c ...)"
@@ -91,14 +94,17 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
       "/Windows/Temp/bixi_win11_boot_report.txt" \
       "/Windows/Temp/bixi_ufs_adapt.txt" \
       "/Windows/Temp/bixi_touch.log" \
-      "/Windows/Panther/setuperr.log"
+      "/Windows/Panther/setuperr.log" \
+      "/Windows/Panther/UnattendGC/setuperr.log" \
+      "/Windows/Panther/UnattendGC/setupact.log" \
+      "/Windows/Panther/setupact.log"
     do
       echo ""
       echo "===================================================================="
       echo " NTFS (win_os ${WIN_OS_DEV} RO): ${nf}"
       echo "===================================================================="
       if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" "${nf}" > /data/local/tmp/.bixi_ntfscat_tmp 2>/dev/null; then
-        tr -d '\r' < /data/local/tmp/.bixi_ntfscat_tmp
+        tr -d '\r\000' < /data/local/tmp/.bixi_ntfscat_tmp | tail -n 220
       else
         echo "(not present)"
       fi

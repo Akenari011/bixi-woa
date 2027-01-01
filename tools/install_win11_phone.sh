@@ -23,6 +23,9 @@
 set -eu
 unset LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
 export PATH="/system/bin:/system/xbin:${PATH:-}"
+LC_ALL=C
+LANG=C
+export LC_ALL LANG
 
 if [ "$(id -u)" != "0" ]; then
   echo "[ERROR] 请在手机端使用 root 权限运行本脚本 (su -c ...)"
@@ -123,7 +126,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.7-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.8-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -413,13 +416,15 @@ fi
 
 echo "  [选定版本] Index=${WIM_INDEX} (${WIM_NAME:-Windows 11 ARM64}), Arch=${WIM_ARCH:-ARM64}, Locale=${WIN_LOCALE}"
 
-echo "[4/8] 预提取 UEFI BootMgr 与离线注册表配置单元 (SOFTWARE / SYSTEM)..."
+echo "[4/8] 预提取 UEFI BootMgr、Sysprep 动作表与离线注册表配置单元 (SOFTWARE / SYSTEM)..."
 "${WIM_NTFS_BIN}" extract "${WIM_SRC}" "${WIM_INDEX}" \
   /Windows/Boot/EFI \
   /Windows/Boot/Fonts \
   /Windows/Boot/Resources \
   /Windows/System32/config/SOFTWARE \
   /Windows/System32/config/SYSTEM \
+  /Windows/System32/Sysprep/ActionFiles/Specialize.xml \
+  /Windows/System32/Sysprep/ActionFiles/Oobe.xml \
   --dest-dir="${STAGE}/boot_extract" \
   --preserve-dir-structure \
   --no-acls --no-attributes --nullglob >/dev/null
@@ -427,9 +432,11 @@ echo "[4/8] 预提取 UEFI BootMgr 与离线注册表配置单元 (SOFTWARE / SY
 BOOTMGFW_EXT="$(find "${STAGE}/boot_extract" -type f -iname "bootmgfw.efi" | head -n 1 || true)"
 SW_HIVE="$(find "${STAGE}/boot_extract" -type f -iname "SOFTWARE" | head -n 1 || true)"
 SYS_HIVE="$(find "${STAGE}/boot_extract" -type f -iname "SYSTEM" | head -n 1 || true)"
+SPEC_XML="$(find "${STAGE}/boot_extract" -type f -iname "Specialize.xml" | head -n 1 || true)"
+OOBE_XML="$(find "${STAGE}/boot_extract" -type f -iname "Oobe.xml" | head -n 1 || true)"
 
-if [ -z "${BOOTMGFW_EXT}" ] || [ -z "${SW_HIVE}" ] || [ -z "${SYS_HIVE}" ]; then
-  echo "[ERROR] 从 WIM 提取 bootmgfw.efi 或 SOFTWARE/SYSTEM 注册表失败！"
+if [ -z "${BOOTMGFW_EXT}" ] || [ -z "${SW_HIVE}" ] || [ -z "${SYS_HIVE}" ] || [ -z "${SPEC_XML}" ]; then
+  echo "[ERROR] 从 WIM 提取 bootmgfw.efi、SOFTWARE/SYSTEM 或 Specialize.xml 失败！"
   exit 1
 fi
 BOOT_EFI_DIR="$(dirname "${BOOTMGFW_EXT}")"
@@ -463,14 +470,27 @@ if [ -n "${TEMP_WIM}" ] && [ -f "${TEMP_WIM}" ]; then
   echo "  [清理] 已释放临时提取的 ISO WIM 缓存文件"
 fi
 
-echo "[7/8] 离线配置注册表并注入 BixiUfsAdapt (HS-Gear5) + S3910 触控 + 零 OTG 自动应答..."
+echo "[7/8] 离线配置注册表、移除 SpBcd 非标 ESP 0xC0000452 阻断并注入 UFS/触控/免联网 OOBE..."
 "${HIVE_BIN}" inject-cert "${SW_HIVE}" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
 "${HIVE_BIN}" prep-system "${SYS_HIVE}"
+"${HIVE_BIN}" strip-spbcd "${SPEC_XML}"
+if [ -n "${OOBE_XML}" ] && [ -f "${OOBE_XML}" ]; then
+  "${HIVE_BIN}" strip-spbcd "${OOBE_XML}" --optional
+fi
 
 sed "s/__BIXI_LOCALE__/${WIN_LOCALE}/g" "${WOA_CACHE}/unattend_template.xml" > "${STAGE}/unattend.xml"
 
-"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SW_HIVE}"                         /Windows/System32/config/SOFTWARE
-"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SYS_HIVE}"                        /Windows/System32/config/SYSTEM
+SW_NTFS_PATH="${SW_HIVE#${STAGE}/boot_extract}"
+SYS_NTFS_PATH="${SYS_HIVE#${STAGE}/boot_extract}"
+SPEC_NTFS_PATH="${SPEC_XML#${STAGE}/boot_extract}"
+
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SW_HIVE}"                         "${SW_NTFS_PATH}"
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SYS_HIVE}"                        "${SYS_NTFS_PATH}"
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${SPEC_XML}"                        "${SPEC_NTFS_PATH}"
+if [ -n "${OOBE_XML}" ] && [ -f "${OOBE_XML}" ]; then
+  OOBE_NTFS_PATH="${OOBE_XML#${STAGE}/boot_extract}"
+  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${OOBE_XML}"                      "${OOBE_NTFS_PATH}"
+fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiUfsAdapt.sys"      /Windows/System32/drivers/BixiUfsAdapt.sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/bixi_testsign.cer"     /Windows/Temp/bixi_testsign.cer
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/Temp/BixiTouchS3910.sys

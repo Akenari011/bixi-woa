@@ -32,13 +32,12 @@
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
         <ProtectYourPC>3</ProtectYourPC>
-        <SkipMachineOOBE>true</SkipMachineOOBE>
-        <SkipUserOOBE>true</SkipUserOOBE>
       </OOBE>
       <UserAccounts>
         <LocalAccounts>
           <LocalAccount wcm:action="add">
             <Name>bixi</Name>
+            <DisplayName>bixi</DisplayName>
             <Group>Administrators</Group>
             <Password>
               <Value></Value>

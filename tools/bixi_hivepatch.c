@@ -569,10 +569,11 @@ static int cmd_prep_system(const char *sys_path) {
     hive_node_h ctrl = cs ? ensure_child(h, cs, "Control") : 0;
     hive_node_h pwr  = ctrl ? ensure_child(h, ctrl, "Power") : 0;
     hive_node_h crsh = ctrl ? ensure_child(h, ctrl, "CrashControl") : 0;
+    hive_node_h bde  = ctrl ? ensure_child(h, ctrl, "BitLocker") : 0;
     hive_node_h svcs = cs ? ensure_child(h, cs, "Services") : 0;
     hive_node_h ufs  = svcs ? ensure_child(h, svcs, "BixiUfsAdapt") : 0;
 
-    if (!pwr || !crsh || !ufs) {
+    if (!pwr || !crsh || !bde || !ufs) {
         rc = 1;
     } else {
         rc |= set_dword(h, pwr, "HibernateEnabled", 0);
@@ -580,6 +581,8 @@ static int cmd_prep_system(const char *sys_path) {
         rc |= set_dword(h, crsh, "AutoReboot", 0);
         rc |= set_dword(h, crsh, "DisplayParameters", 1);
         rc |= set_dword(h, crsh, "CrashDumpEnabled", 3);
+        /* Prevent Windows 11 24H2/25H2/26H2 automatic BitLocker pre-encryption on win_os */
+        rc |= set_dword(h, bde, "PreventDeviceEncryption", 1);
 
         rc |= set_dword(h, ufs, "Type", 1);          /* SERVICE_KERNEL_DRIVER */
         rc |= set_dword(h, ufs, "Start", 1);         /* SERVICE_SYSTEM_START */
@@ -594,9 +597,219 @@ static int cmd_prep_system(const char *sys_path) {
     }
     hivex_close(h);
     if (rc == 0) {
-        printf("  [OK] Configured SYSTEM hive (Hibernate=0, CrashControl, BixiUfsAdapt=SYSTEM_START)\n");
+        printf("  [OK] Configured SYSTEM hive (Hibernate=0, BitLockerOff=1, CrashControl, BixiUfsAdapt=SYSTEM_START)\n");
     }
     return rc ? 1 : 0;
+}
+
+static const char *find_ci_range(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay_len < nlen) return NULL;
+    for (size_t i = 0; i <= hay_len - nlen; i++) {
+        if (strncasecmp(hay + i, needle, nlen) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Strips <imaging ...>...</imaging> provider block(s) referencing spbcd.dll
+ * ("Microsoft-Windows-Sysprep-SpBcd") from Sysprep ActionFiles\Specialize.xml.
+ *
+ * Rationale:
+ *   On BL-locked bixi where win_esp (sda35) carries non-standard GPT Type GUID
+ *   C12A7328-F81F-11D2-BA4B-00A0C93BC93B (0x3B instead of 0x3E) and the physical
+ *   UFS GPT table must never be modified, spbcd.dll::Sysprep_Online_Specialize_Bcd
+ *   calls BcdOpenSystemStore() -> BiGetSystemPartition() which fails with
+ *   STATUS_SYSTEM_DEVICE_NOT_FOUND (0xC0000452). Because make-os-bcd already
+ *   populates win_esp:\EFI\Microsoft\Boot\BCD with exact GPT Disk/Partition GUIDs,
+ *   skipping SpBcd allows Specialize.xml to complete cleanly with zero GPT edits.
+ */
+static int cmd_strip_spbcd(const char *xml_path, int optional) {
+    FILE *fp = fopen(xml_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "[ERROR] Cannot open '%s': %s\n", xml_path, strerror(errno));
+        return 1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 1;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || fsz > 16 * 1024 * 1024L || fseek(fp, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "[ERROR] Invalid XML file size %ld for '%s'\n", fsz, xml_path);
+        fclose(fp);
+        return 1;
+    }
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw || fread(raw, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(raw);
+        fclose(fp);
+        return 1;
+    }
+    fclose(fp);
+
+    int is_utf16le = 0;
+    int has_utf8_bom = 0;
+    size_t pay_off = 0;
+    if (fsz >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        is_utf16le = 1;
+        pay_off = 2;
+    } else if (fsz >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        has_utf8_bom = 1;
+        pay_off = 3;
+    }
+
+    char *utf8 = NULL;
+    size_t utf8_len = 0;
+    if (is_utf16le) {
+        size_t in_left = (size_t)fsz - pay_off;
+        size_t cap = in_left * 2 + 4;
+        utf8 = (char *)malloc(cap);
+        if (!utf8) {
+            free(raw);
+            return 1;
+        }
+        iconv_t cd = iconv_open("UTF-8", "UTF-16LE");
+        char *in_p = (char *)(raw + pay_off);
+        char *out_p = utf8;
+        size_t out_left = cap - 1;
+        if (iconv(cd, &in_p, &in_left, &out_p, &out_left) == (size_t)-1) {
+            fprintf(stderr, "[ERROR] UTF-16LE decode failed on '%s'\n", xml_path);
+            iconv_close(cd);
+            free(utf8);
+            free(raw);
+            return 1;
+        }
+        iconv_close(cd);
+        utf8_len = (size_t)(out_p - utf8);
+        utf8[utf8_len] = '\0';
+    } else {
+        utf8_len = (size_t)fsz - pay_off;
+        utf8 = (char *)malloc(utf8_len + 1);
+        if (!utf8) {
+            free(raw);
+            return 1;
+        }
+        memcpy(utf8, raw + pay_off, utf8_len);
+        utf8[utf8_len] = '\0';
+    }
+    free(raw);
+
+    char *out = (char *)malloc(utf8_len + 1);
+    if (!out) {
+        free(utf8);
+        return 1;
+    }
+
+    size_t cur = 0, out_len = 0;
+    int removed = 0;
+    while (cur < utf8_len) {
+        const char *tag = find_ci_range(utf8 + cur, utf8_len - cur, "<imaging");
+        if (!tag) {
+            memcpy(out + out_len, utf8 + cur, utf8_len - cur);
+            out_len += utf8_len - cur;
+            break;
+        }
+        size_t tag_off = (size_t)(tag - utf8);
+        char next_ch = (tag_off + 8 < utf8_len) ? utf8[tag_off + 8] : '\0';
+        if (next_ch != ' ' && next_ch != '\t' && next_ch != '\r' && next_ch != '\n' && next_ch != '>') {
+            size_t adv = (tag_off - cur) + 8;
+            memcpy(out + out_len, utf8 + cur, adv);
+            out_len += adv;
+            cur += adv;
+            continue;
+        }
+
+        const char *end_tag = find_ci_range(utf8 + tag_off, utf8_len - tag_off, "</imaging>");
+        if (!end_tag) {
+            memcpy(out + out_len, utf8 + cur, utf8_len - cur);
+            out_len += utf8_len - cur;
+            break;
+        }
+        size_t block_end = (size_t)(end_tag - utf8) + 10;
+        size_t block_len = block_end - tag_off;
+
+        if (find_ci_range(utf8 + tag_off, block_len, "spbcd.dll") != NULL ||
+            find_ci_range(utf8 + tag_off, block_len, "Microsoft-Windows-Sysprep-SpBcd") != NULL) {
+            /* Trim leading horizontal indent on the same line and trailing newline */
+            size_t pre_end = tag_off;
+            while (pre_end > cur && (utf8[pre_end - 1] == ' ' || utf8[pre_end - 1] == '\t')) {
+                pre_end--;
+            }
+            if (pre_end > cur) {
+                memcpy(out + out_len, utf8 + cur, pre_end - cur);
+                out_len += pre_end - cur;
+            }
+            if (block_end < utf8_len && utf8[block_end] == '\r') block_end++;
+            if (block_end < utf8_len && utf8[block_end] == '\n') block_end++;
+            cur = block_end;
+            removed++;
+        } else {
+            memcpy(out + out_len, utf8 + cur, block_end - cur);
+            out_len += block_end - cur;
+            cur = block_end;
+        }
+    }
+    free(utf8);
+
+    if (removed == 0 && !optional) {
+        fprintf(stderr, "[ERROR] No spbcd.dll <imaging> block found in '%s'\n", xml_path);
+        free(out);
+        return 1;
+    }
+
+    FILE *wfp = fopen(xml_path, "wb");
+    if (!wfp) {
+        fprintf(stderr, "[ERROR] Cannot write '%s': %s\n", xml_path, strerror(errno));
+        free(out);
+        return 1;
+    }
+
+    int wrc = 0;
+    if (is_utf16le) {
+        const uint8_t bom16[2] = { 0xFF, 0xFE };
+        size_t cap16 = out_len * 4 + 4;
+        uint8_t *buf16 = (uint8_t *)malloc(cap16);
+        if (!buf16) {
+            wrc = 1;
+        } else {
+            iconv_t cd = iconv_open("UTF-16LE", "UTF-8");
+            char *in_p = out;
+            size_t in_left = out_len;
+            char *out_p = (char *)buf16;
+            size_t out_left = cap16;
+            if (iconv(cd, &in_p, &in_left, &out_p, &out_left) == (size_t)-1) {
+                wrc = 1;
+            } else {
+                size_t bytes16 = (size_t)(out_p - (char *)buf16);
+                if (fwrite(bom16, 1, 2, wfp) != 2 || fwrite(buf16, 1, bytes16, wfp) != bytes16) {
+                    wrc = 1;
+                }
+            }
+            iconv_close(cd);
+            free(buf16);
+        }
+    } else {
+        if (has_utf8_bom) {
+            const uint8_t bom8[3] = { 0xEF, 0xBB, 0xBF };
+            if (fwrite(bom8, 1, 3, wfp) != 3) wrc = 1;
+        }
+        if (wrc == 0 && out_len > 0 && fwrite(out, 1, out_len, wfp) != out_len) {
+            wrc = 1;
+        }
+    }
+    if (fclose(wfp) != 0) wrc = 1;
+    free(out);
+
+    if (wrc != 0) {
+        fprintf(stderr, "[ERROR] Failed writing patched XML '%s'\n", xml_path);
+        return 1;
+    }
+    printf("  [OK] Stripped %d spbcd.dll <imaging> provider(s) from %s\n", removed, xml_path);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -613,12 +826,17 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "prep-system") == 0) {
         return cmd_prep_system(argv[2]);
     }
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
+        int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
+        return cmd_strip_spbcd(argv[2], opt);
+    }
     fprintf(stderr,
             "Usage:\n"
             "  %s patch-bcd <BCD>\n"
             "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
             "  %s inject-cert <SOFTWARE> <SHA1_THUMB> <regblob>\n"
-            "  %s prep-system <SYSTEM>\n",
-            argv[0], argv[0], argv[0], argv[0]);
+            "  %s prep-system <SYSTEM>\n"
+            "  %s strip-spbcd <Specialize.xml> [--optional]\n",
+            argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }
