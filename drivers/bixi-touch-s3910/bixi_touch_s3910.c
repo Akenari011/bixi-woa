@@ -383,6 +383,8 @@ typedef struct _BIXI_TOUCH_CTX {
     BIXI_MT_SLOT PrevSlots[SYNA_MAX_OBJECTS];
     ULONG        ActiveFingers;
     ULONG        TouchLogCount;
+    ULONG        ReadIrpLogCount;
+    ULONG        IrpDoneLogCount;
 
     /* Worker thread control */
     volatile LONG StopRequested;
@@ -507,6 +509,11 @@ static void BixiSubmitTouchReport(BIXI_TOUCH_CTX *ctx, const BIXI_HID_TOUCH_REPO
             BixiMemCopy(irp->UserBuffer, rep, sizeof(*rep));
             irp->IoStatus.Status = STATUS_SUCCESS;
             irp->IoStatus.Information = sizeof(*rep);
+            if (ctx->IrpDoneLogCount < 2U) {
+                ctx->IrpDoneLogCount++;
+                BixiLog("hid: delivered READ_REPORT #%u (id=%u cnt=%u outLen=%u)",
+                        ctx->IrpDoneLogCount, rep->ReportId, rep->ContactCount, outLen);
+            }
         } else {
             irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
             irp->IoStatus.Information = 0;
@@ -1731,6 +1738,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             BixiMemCopy(Irp->UserBuffer, g_HidReportDescriptor, sizeof(g_HidReportDescriptor));
             info = sizeof(g_HidReportDescriptor);
         }
+        BixiLog("hid: GET_REPORT_DESCRIPTOR outLen=%u -> st=0x%08x info=%u", outLen, (ULONG)st, (ULONG)info);
         break;
 
     case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
@@ -1741,8 +1749,8 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             BixiMemZero(&attr, sizeof(attr));
             attr.Size = sizeof(HID_DEVICE_ATTRIBUTES);
             attr.VendorID = 0x06CB;      /* Synaptics */
-            attr.ProductID = 0x3910;     /* S3910 on MIX Flip 2 */
-            attr.VersionNumber = 0x0002; /* v2: Native 10-point multi-touch digitizer */
+            attr.ProductID = 0x3911;     /* S3910 10-pt Multi-Touch (distinct from v0.3 mouse PID 0x3910) */
+            attr.VersionNumber = 0x0004; /* v0.4.1: Native 10-point multi-touch digitizer */
             BixiMemCopy(Irp->UserBuffer, &attr, sizeof(attr));
             info = sizeof(attr);
         }
@@ -1751,7 +1759,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     case IOCTL_HID_GET_STRING: {
         static const WCHAR sMfg[] = {'X','i','a','o','m','i','/','b','i','x','i','-','w','o','a',0};
         static const WCHAR sPrd[] = {'S','y','n','a','p','t','i','c','s',' ','S','3','9','1','0',' ','M','u','l','t','i','-','T','o','u','c','h',0};
-        static const WCHAR sSer[] = {'B','I','X','I','3','9','1','0',0};
+        static const WCHAR sSer[] = {'B','I','X','I','3','9','1','1',0};
         ULONG strId = (ULONG)((ULONG_PTR)sp->Parameters.DeviceIoControl.Type3InputBuffer & 0xFFFFU);
         const WCHAR *src = NULL;
         ULONG bytes = 0;
@@ -1794,6 +1802,8 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         } else {
             st = STATUS_INVALID_PARAMETER;
         }
+        BixiLog("hid: GET_FEATURE id=%u bufLen=%u -> st=0x%08x info=%u",
+                pkt ? pkt->reportId : 0U, pkt ? pkt->reportBufferLen : 0U, (ULONG)st, (ULONG)info);
         break;
     }
 
@@ -1803,6 +1813,10 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         break;
 
     case IOCTL_HID_READ_REPORT: {
+        if (ctx->ReadIrpLogCount < 2U) {
+            ctx->ReadIrpLogCount++;
+            BixiLog("hid: READ_REPORT #%u outLen=%u", ctx->ReadIrpLogCount, outLen);
+        }
         if (!Irp->UserBuffer || outLen < sizeof(BIXI_HID_TOUCH_REPORT)) {
             st = STATUS_BUFFER_TOO_SMALL;
             break;
@@ -1858,7 +1872,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
 static PVOID volatile g_BixiRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.0, anchor=%p)", g_BixiRelocAnchor);
+    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.1, anchor=%p)", g_BixiRelocAnchor);
 
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = BixiInternalIoctlDispatch;
     DriverObject->MajorFunction[IRP_MJ_PNP]                     = BixiPnpDispatch;

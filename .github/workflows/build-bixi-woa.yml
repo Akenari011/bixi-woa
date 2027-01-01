@@ -231,11 +231,15 @@ jobs:
               (cs,) = struct.unpack_from("<I", rh, 508)
               assert s1 == s2 and cs == regf_csum(rh)
 
-              # Test finish-oobe & add-oneshot-svc on SYSTEM hive
+              # Test finish-oobe, add-oneshot-svc & arm-setup-cmd on SYSTEM hive
               subprocess.check_call([".work/bixi_hivepatch_host", "finish-oobe", sys_p])
               subprocess.check_call([
                   ".work/bixi_hivepatch_host", "add-oneshot-svc", sys_p,
                   "BixiStage3B", r"C:\Windows\System32\cmd.exe /c C:\Windows\Temp\BixiStage3BSetup.cmd"
+              ])
+              subprocess.check_call([
+                  ".work/bixi_hivepatch_host", "arm-setup-cmd", sys_p,
+                  r"cmd.exe /c C:\Windows\Temp\BixiStage3BSetup.cmd"
               ])
               rh2 = open(sys_p, "rb").read(512)
               s1b, s2b = struct.unpack_from("<II", rh2, 4)

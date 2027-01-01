@@ -1622,6 +1622,88 @@ static int cmd_inject_cert_recover(const char *sw_path,
     return rc;
 }
 
+/*
+ * Arms a one-shot SetupType=2 (SETUPTYPE_NOREBOOT) command in HKLM\SYSTEM\Setup
+ * executed by winlogon.exe as NT AUTHORITY\SYSTEM BEFORE Explorer starts, with
+ * zero SCM startup lock deadlock and zero UAC prompts.
+ * Also removes any legacy BixiStage3B SCM service and stale mouse-bound
+ * Enum\HID\BIXI3910 / VID_06CB&PID_3910 child PDO entries so Windows cleanly
+ * binds the native 10-point multi-touch HID class driver on boot.
+ */
+static int cmd_arm_setup_cmd(const char *sys_path,
+                             const char *cmd_line,
+                             const char *const *logs,
+                             size_t nlogs)
+{
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(sys_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
+
+    hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+
+    hive_node_h root = hivex_root(h);
+    uint32_t cur_cs = 1;
+    hive_node_h sel = hivex_node_get_child(h, root, "Select");
+    if (sel) {
+        hive_value_h cv = hivex_node_get_value(h, sel, "Current");
+        if (cv) {
+            int32_t dv = hivex_value_dword(h, cv);
+            if (dv >= 1 && dv <= 9) cur_cs = (uint32_t)dv;
+        }
+    }
+
+    /* Clean up legacy SCM service and stale mouse-mode HID child PDO entries */
+    const uint32_t targets[2] = { 1U, cur_cs };
+    for (size_t i = 0; i < 2; i++) {
+        if (i == 1 && targets[1] == targets[0]) continue;
+        char cs_name[32];
+        snprintf(cs_name, sizeof(cs_name), "ControlSet%03u", targets[i]);
+        hive_node_h cs = hivex_node_get_child(h, root, cs_name);
+        if (!cs) continue;
+        hive_node_h svcs = hivex_node_get_child(h, cs, "Services");
+        if (svcs) {
+            delete_child_if_present(h, svcs, "BixiStage3B");
+        }
+        hive_node_h en = hivex_node_get_child(h, cs, "Enum");
+        hive_node_h hid = en ? hivex_node_get_child(h, en, "HID") : 0;
+        if (hid) {
+            delete_child_if_present(h, hid, "BIXI3910");
+            delete_child_if_present(h, hid, "VID_06CB&PID_3910");
+        }
+    }
+
+    hive_node_h setup = ensure_child(h, root, "Setup");
+    int rc = 0;
+    if (!setup) {
+        rc = 1;
+    } else {
+        rc |= set_dword(h, setup, "SetupType", 2);              /* SETUPTYPE_NOREBOOT */
+        rc |= set_dword(h, setup, "SystemSetupInProgress", 1);  /* Invoke CmdLine as SYSTEM */
+        rc |= set_dword(h, setup, "OOBEInProgress", 0);
+        rc |= set_dword(h, setup, "SetupPhase", 0);
+        rc |= set_dword(h, setup, "RestartSetup", 0);
+        rc |= set_dword(h, setup, "SetupShutdownRequired", 0);
+        rc |= set_utf16_str(h, setup, "CmdLine", hive_t_REG_SZ, cmd_line);
+    }
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", sys_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        sync_committed_regf_header(sys_path);
+        printf("  [OK] Armed SetupType=2 CmdLine='%s' & purged stale HID/BIXI3910 cache (seq=0x%x, recovered=%d)\n",
+               cmd_line, seq, recovered);
+    }
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "patch-bcd") == 0) {
         return cmd_patch_bcd(argv[2]);
@@ -1656,6 +1738,10 @@ int main(int argc, char **argv) {
         return cmd_add_oneshot_svc(argv[2], argv[3], argv[4],
                                    (const char *const *)(argv + 5), (size_t)(argc - 5));
     }
+    if (argc >= 4 && argc <= 7 && strcmp(argv[1], "arm-setup-cmd") == 0) {
+        return cmd_arm_setup_cmd(argv[2], argv[3],
+                                 (const char *const *)(argv + 4), (size_t)(argc - 4));
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
         return cmd_strip_spbcd(argv[2], opt);
@@ -1671,8 +1757,9 @@ int main(int argc, char **argv) {
             "  %s finish-specialize <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s finish-oobe <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s add-oneshot-svc <SYSTEM> <SvcName> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
+            "  %s arm-setup-cmd <SYSTEM> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0],
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
             argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }
