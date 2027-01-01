@@ -42,13 +42,21 @@
 #include "BixiAcpiBlobs.h"
 #include "BixiRtVarDxeBlob.h"
 
-#define BIXI_LOADER_VER        "v0.3.13-stage3a-ufs"
+#define BIXI_LOADER_VER        "v0.3.14-stage3a-ufs"
 #define LOG_BUF_CAP            (64 * 1024)
 #define ACPI_POOL_PAGES        8
 #define BIXI_XSDT_MAX_ENTRIES  8
 #define VIRT_DISK_SECTOR_SZ    512U
 #define VIRT_DISK_OFFSET_BYTES (1024ULL * 1024ULL)  // Preserve stock 1 MiB Raw_Dmp! header
 #define VIRT_BOUNCE_PAGES      16                   // 64 KiB 4K-aligned bounce buffer
+
+// Verified SM8750 (bixi / O8) TLMM physical base & outer OLED (DSI-1) reset pin:
+//   - Outer panel (xiaomi,bixi-sec-42-02-0a, 1208x1392): qcom,platform-sec-reset-gpio = TLMM GPIO 110 (active-low)
+//   - Inner panel (xiaomi,bixi-prim-42-02-0a, 1224x2912): qcom,platform-reset-gpio = TLMM GPIO 117 (untouched!)
+#define BIXI_TLMM_BASE              0x0F100000ULL
+#define BIXI_GPIO_OUTER_DISP_RST    110U
+#define BIXI_TLMM_GPIO_CFG_ADDR(n)  (BIXI_TLMM_BASE + ((UINT64)(n) * 0x1000ULL) + 0x0ULL)
+#define BIXI_TLMM_GPIO_IO_ADDR(n)   (BIXI_TLMM_BASE + ((UINT64)(n) * 0x1000ULL) + 0x4ULL)
 
 STATIC EFI_GUID  mBixiFdtTableGuid = {
   0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
@@ -107,6 +115,11 @@ typedef struct {
   VENDOR_DEVICE_PATH        Vendor;
   EFI_DEVICE_PATH_PROTOCOL  End;
 } BIXI_VIRT_DISK_DP;
+
+typedef struct {
+  MEMMAP_DEVICE_PATH        MemMap;
+  EFI_DEVICE_PATH_PROTOCOL  End;
+} BIXI_MEMMAP_DP;
 #pragma pack()
 
 typedef struct {
@@ -1479,6 +1492,42 @@ SelfHealBootMenuOnOwnVolume (
 }
 
 STATIC
+VOID
+BlankOuterDisplayForBurnInProtection (
+  VOID
+  )
+{
+  volatile UINT32  *CfgReg = (volatile UINT32 *)(UINTN)BIXI_TLMM_GPIO_CFG_ADDR (BIXI_GPIO_OUTER_DISP_RST);
+  volatile UINT32  *IoReg  = (volatile UINT32 *)(UINTN)BIXI_TLMM_GPIO_IO_ADDR (BIXI_GPIO_OUTER_DISP_RST);
+  UINT32           OldCfg;
+  UINT32           OldIo;
+  UINT32           NewCfg;
+  UINT32           NewIo;
+
+  MemoryFence ();
+  OldCfg = *CfgReg;
+  OldIo  = *IoReg;
+  MemoryFence ();
+
+  // Assert active-low outer OLED reset (TLMM GPIO 110, qcom,platform-sec-reset-gpio):
+  //   IN_OUT = 0 (LOW), CFG = OE(1<<9) | 2mA | func=0 | no-pull.
+  // Inner panel uses a completely separate pin (TLMM GPIO 117) and DSI-0 pipeline.
+  *IoReg  = 0x0U;
+  MemoryFence ();
+  *CfgReg = (1U << 9);
+  MemoryFence ();
+
+  gBS->Stall (2000);
+
+  NewCfg = *CfgReg;
+  NewIo  = *IoReg;
+  MemoryFence ();
+
+  LogPrint ("  [OLED] Outer screen (DSI-1, TLMM GPIO 110) powered OFF for burn-in protection (CFG 0x%08x->0x%08x, IO 0x%08x->0x%08x)\r\n",
+            OldCfg, NewCfg, OldIo, NewIo);
+}
+
+STATIC
 BIXI_RTVAR_CONTROL_PROTOCOL *
 ArmRtVarEmulator (
   IN EFI_HANDLE    ImageHandle,
@@ -1489,6 +1538,7 @@ ArmRtVarEmulator (
   STATIC EFI_GUID              RtCtrlGuid = BIXI_RTVAR_CONTROL_PROTOCOL_GUID;
   BIXI_RTVAR_CONTROL_PROTOCOL  *Ctrl      = NULL;
   EFI_HANDLE                   RtImg      = NULL;
+  BIXI_MEMMAP_DP               MemDp;
   EFI_STATUS                   St;
   UINT32                       SnapCnt    = 0;
   UINT32                       UsedBytes  = 0;
@@ -1497,10 +1547,19 @@ ArmRtVarEmulator (
 
   St = gBS->LocateProtocol (&RtCtrlGuid, NULL, (VOID **)&Ctrl);
   if (EFI_ERROR (St) || (Ctrl == NULL)) {
+    ZeroMem (&MemDp, sizeof (MemDp));
+    MemDp.MemMap.Header.Type     = HARDWARE_DEVICE_PATH;
+    MemDp.MemMap.Header.SubType  = HW_MEMMAP_DP;
+    SetDevicePathNodeLength (&MemDp.MemMap.Header, sizeof (MEMMAP_DEVICE_PATH));
+    MemDp.MemMap.MemoryType      = EfiBootServicesData;
+    MemDp.MemMap.StartingAddress = (EFI_PHYSICAL_ADDRESS)(UINTN)mBixiRtVarDxeBlob;
+    MemDp.MemMap.EndingAddress   = (EFI_PHYSICAL_ADDRESS)(UINTN)mBixiRtVarDxeBlob + sizeof (mBixiRtVarDxeBlob) - 1;
+    SetDevicePathEndNode (&MemDp.End);
+
     St = gBS->LoadImage (
                 FALSE,
                 ImageHandle,
-                NULL,
+                (EFI_DEVICE_PATH_PROTOCOL *)&MemDp,
                 (VOID *)mBixiRtVarDxeBlob,
                 sizeof (mBixiRtVarDxeBlob),
                 &RtImg
@@ -1733,6 +1792,9 @@ UefiMain (
   } else {
     LogPrint ("  LoadImage OK\r\n");
   }
+
+  // Turn off outer OLED display (DSI-1, TLMM GPIO 110) before handing off to Windows to prevent static-logo burn-in
+  BlankOuterDisplayForBurnInProtection ();
 
   // Arm zero-flash in-RAM UEFI Runtime Variable Emulator (BootCurrent/BootOrder/Boot0000 + runtime SetVariable)
   RtVarCtrl = ArmRtVarEmulator (ImageHandle, WinVol, WinPath);

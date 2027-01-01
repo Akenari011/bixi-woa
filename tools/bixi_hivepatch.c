@@ -1485,6 +1485,56 @@ static int cmd_finish_specialize(const char *sys_path, const char *const *logs, 
     return rc ? 1 : 0;
 }
 
+/*
+ * Configures HKLM\SYSTEM\Setup to execute C:\Windows\Temp\BixiFinishOobe.cmd
+ * as elevated SYSTEM under SETUPTYPE_NOREBOOT (SetupType=2) so Windows 11 26H2
+ * bypasses the broken msoobe.exe PrepareUserOOBE (hr=0x80070015) reboot loop,
+ * creates/activates local admin 'bixi', marks IMAGE_STATE_COMPLETE, clears
+ * SystemSetupInProgress=0, and transitions directly to the Windows 11 Desktop.
+ */
+static int cmd_finish_oobe(const char *sys_path, const char *const *logs, size_t nlogs) {
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(sys_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
+
+    hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+    hive_node_h root   = hivex_root(h);
+    hive_node_h setup  = ensure_child(h, root, "Setup");
+    hive_node_h status = setup ? ensure_child(h, setup, "Status") : 0;
+    hive_node_h child  = status ? ensure_child(h, status, "ChildCompletion") : 0;
+    int rc = 0;
+    if (!setup || !child) {
+        rc = 1;
+    } else {
+        rc |= set_dword(h, child, "setup.exe", 3);
+        rc |= set_dword(h, setup, "SetupType", 2);              /* SETUPTYPE_NOREBOOT */
+        rc |= set_dword(h, setup, "SystemSetupInProgress", 1);  /* Invoke CmdLine via winlogon */
+        rc |= set_dword(h, setup, "OOBEInProgress", 0);
+        rc |= set_dword(h, setup, "SetupPhase", 0);
+        rc |= set_dword(h, setup, "RestartSetup", 0);
+        rc |= set_dword(h, setup, "SetupShutdownRequired", 0);
+        rc |= set_utf16_str(h, setup, "CmdLine", hive_t_REG_SZ,
+                            "cmd.exe /c C:\\Windows\\Temp\\BixiFinishOobe.cmd");
+    }
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", sys_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        sync_committed_regf_header(sys_path);
+        printf("  [OK] Armed direct-to-Desktop OOBE finalizer (SetupType=2, CmdLine=BixiFinishOobe.cmd, seq=0x%x, recovered=%d)\n",
+               seq, recovered);
+    }
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "patch-bcd") == 0) {
         return cmd_patch_bcd(argv[2]);
@@ -1508,6 +1558,9 @@ int main(int argc, char **argv) {
     if (argc >= 3 && argc <= 6 && strcmp(argv[1], "finish-specialize") == 0) {
         return cmd_finish_specialize(argv[2], (const char *const *)(argv + 3), (size_t)(argc - 3));
     }
+    if (argc >= 3 && argc <= 6 && strcmp(argv[1], "finish-oobe") == 0) {
+        return cmd_finish_oobe(argv[2], (const char *const *)(argv + 3), (size_t)(argc - 3));
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
         return cmd_strip_spbcd(argv[2], opt);
@@ -1520,7 +1573,8 @@ int main(int argc, char **argv) {
             "  %s inject-cert <SOFTWARE> <ROOT_SHA1> <root_regblob> [<PUB_SHA1> <pub_regblob>]\n"
             "  %s prep-system <SYSTEM>\n"
             "  %s finish-specialize <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
+            "  %s finish-oobe <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }
