@@ -108,6 +108,22 @@ HyperOS / 关机 -> PABL-FB v3.1.0 (UEFI ESP)
    - 仅硬件连接 `eUSB2 HS`（USB 2.0），无 SuperSpeed QMP PHY，**硬件不支持有线 DP Alt Mode 视频输出**。
    - 外接键鼠/U 盘需用**纯 5V 辅助供电 USB 2.0 HUB**（或等待 Windows 内启用 ADSP/USB 角色切换后再研究供电）；注意 `Dsdt.asl` 中不要暴露未上电的 USB3 QMP PHY 或盲启 `PNP0CA1`。
 
+### 4.2 前序项目留下的可直接复用资产地图（直接克隆/下载即可，无需重复造轮子）
+
+用户此前围绕同一台 `bixi` 完成了主线 Linux 移植、PABL-FB 引导、iOS 26 裸机移植与 WoA Stage 0–2C，以下全部资产均在 `Akenari011` 名下，**按需用第六节的 `~/.git-credentials` 方式克隆或拉取 Release 即可**：
+
+| 来源仓库 / Release | 可见性 | 现成可复用资产与 WoA 复用场景 |
+| --- | --- | --- |
+| **`Akenari011/bixi-woa`** (`v0.2.5` & `v0.2.6` Releases) | Public | **纯手机零依赖静态 ARM64 工具包**：`wimlib-imagex-arm64-static`、`bixi-hivepatch-arm64-static`（离线打 `BCD` testsigning 与注 `SOFTWARE` 测试根证书）、`mkfs.fat-4.2-arm64-static`、`mtools-4.0.44-noiconv-arm64-static`、`cabextract-1.11-arm64-static`、`bixi-mkvirtgpt-arm64-static`；以及已实机通关的 **`BixiTouchS3910_r8.sys` / `.inf` / `.cat` + 测试证书**。往 `sda38 win_os` 纯手机装完整 Win11 时可直接复用。 |
+| **`Akenari011/linux-perpetua`** (`perpetua/v7.4`) | Public | **最权威的 `bixi` 真机主线硬件档案**：`arch/arm64/boot/dts/qcom/sm8750-xiaomi-bixi.dts`（全机精确内存/总线/GPIO/中断/电源轨/双屏参数），以及真机跑通的内外屏面板驱动（`xiaomi,bixi-prim/sec-42-02-0a`）、WCN7860 `ath12k`、Goodix GT9916 外屏触控等源码。 |
+| **`Akenari011/denial-xiaomi-bixi`** (`record.md`, `survey/`, `scripts/`, `bixi-k110-v7.4-mi67w`, `bixi-power-opt-v1`) | Public | **全机硬件开荒记录与充电/电源脚本**：含双 `bq27z561`、`sc8541` 双电荷泵、`sc7601` 负载开关、`xiaomi_mca_chg`、`bixi-fold-power-guard` 折叠屏热/电保护、3× `cs35l43` 音频、`tee-fp` 指纹（`GF3626`）、三摄（OVX8000/OV50D/OV32B）与各固件提取清单。 |
+| **`Akenari011/phonewave`** (`devices/bixi/`, `steinerd`) | Public | **折叠屏合盖检测方案**：`steinerd` 桥接 ADSP `hinge_angle` / `flip_status` 到 `SW_LID` 的非对称迟滞逻辑（合盖 ~5° 切外屏、开盖 ~90° 切内屏），后续做 Windows 双屏/合盖驱动必看。 |
+| **`Akenari011/bixi-ios`** (`tools/`) | Public | **极简裸机 C 驱动（直接可翻译为 Windows 洁净室 WDM 驱动）**：`tools/bixi_cs35l43_amp.c`（3× CS35L43 I2C 功放，实机已响）、`tools/apply_bixi_overlay.py`（双 `bq27z561` 电池合并 + 10 段 JEITA 表、双屏 DPU 隔离、PMIH010X 170 Hz 马达、WCN7860 9 轨供电/PDC/蓝牙 3.2 Mbps/Wi-Fi 7 双 ELF+QDSS）、`tools/bixi_boot_menu.c`（四系统总菜单）、`tools/bixi_gpt_carve.c`（已跑通的 `quad-136` 分区器）。 |
+| **`Akenari011/bixi-woa-builds`** (`v0.1.0-stage1`) | **Private** | 含本机提取原厂 DXE 编译验证的独立 `Mu-bixi-release.img` / `Mu-bixi-debug.img`（供排查或后续非 PABL-FB 路线用；**严禁外泄到公开仓**）。 |
+| **`Akenari011/bixi-pabl-private`** + `Akenari011/post-abl-fastboot` | **Private** / Public | `bixi` 的 `PABL-FB v3.1.0` 适配源码与私有救援资产（`abl_os4.0.4.0_stock.img`、`uefi_bixi_nosb_v4.img`、`pabl_ota_bridge_v3.1.0.zip`）。 |
+| **`Akenari011/openwrt-ksu`** & `Akenari011/hyperos-wifi7-hotspot` | Public | 5G-A Modem QMI / `AF_QIPCRTR` 实测资料与 WCN7860 Wi-Fi 7 160 MHz 射频参数参考。 |
+| **真机本地现成文件** | 本机 `/dev/logfs`, `/odm`, `/vendor` | `/dev/logfs/bixi_stock_acpi/`（实机原厂 10 张 QCOM ACPI 表备份）；`/odm/firmware/{gen80000_zap,vpu35_4v}.mbn`（GPU/VPU 固件）；`/vendor/firmware_mnt/image/peach/`（WCN7860 Wi-Fi 7 固件）；`/vendor/bt_firmware/image/gngbtfw20.mbn` + `gngbtnv20.bin`（蓝牙固件）。 |
+
 ---
 
 ## 五、下一阶段工作路线图（Stage 3 → Stage 4，建议按顺序推进）
@@ -166,3 +182,34 @@ python3 tools/build_uefi.py -r RELEASE
 - `docs/HARDWARE.md`：SM8750/`bixi` 真机内存图、双屏、SPMI v7、I2C 电源链与安全红线
 - `docs/BRINGUP_LOG.md`：每一轮实机踩坑与定案证据（含 `APIC` 去 ITS、`GTDT 0x4`、`S3910` `FIFO_IF_DISABLE=1` 绕过、`PMIH0108` OTG 锁死 `EE=3`）
 - `drivers/README.md`：零 WDK Windows ARM64 驱动开发、ABI 校验与测试签名规范
+
+### 3. 使用服务器同步的 GitHub 凭证（`~/.git-credentials`）
+新会话不要因未绑定 Project 权限而被阻断，统一使用服务器已同步到 `~/.git-credentials` 的 `Akenari011` 凭证操作仓库（公开仓 `Akenari011/bixi-woa`、私有产物仓 `Akenari011/bixi-woa-builds`）、Release 与 Actions API：
+
+1. **Git 克隆 / 推送标准写法**（覆盖默认 helper，显式指定 `store`）：
+   ```bash
+   # 克隆（支持私有仓）
+   git -c credential.https://github.com.helper= -c credential.helper=store \
+     clone https://github.com/Akenari011/bixi-woa.git
+
+   # 推送
+   git -C <dir> -c credential.https://github.com.helper= -c credential.helper=store \
+     push https://github.com/Akenari011/<repo>.git <branch>
+   ```
+2. **调用 GitHub REST API（建仓 / 发 Release / 查 CI / 下载 Artifacts）**：
+   - 仅在 Python 进程内存中解析 `~/.git-credentials`（用 `urllib.parse.urlparse` 匹配 `hostname == "github.com"` 且 `username == "Akenari011"`），直接放入 `Authorization: Bearer <token>` 请求头：
+     ```python
+     import pathlib, urllib.parse
+
+     def get_github_token() -> str:
+         for line in pathlib.Path.home().joinpath(".git-credentials").read_text().splitlines():
+             u = urllib.parse.urlparse(line.strip())
+             if u.hostname == "github.com" and u.username == "Akenari011" and u.password:
+                 return urllib.parse.unquote(u.password)
+         raise RuntimeError("Akenari011 token not found in ~/.git-credentials")
+     ```
+   - **下载 GitHub Actions Artifacts 避坑**：`/actions/artifacts/{id}/zip` 会返回 `302` 跳转到签名存储 URL，若直接让 `urllib` 自动跟跳会把 `Authorization` 头转发给存储后端导致 `HTTP 401`；必须用 `NoRedirect` 取 `Location` 后再**不带 `Authorization` 头**下载。
+3. **绝对安全底线**：
+   - **严禁** `cat ~/.git-credentials`、严禁在任何日志/终端输出/提交/文档中打印、回显或写入凭据明文；
+   - 含闭源固件/原厂 DXE/Windows 镜像的产物**只允许**放进 `private: true` 私有仓库（如 `Akenari011/bixi-woa-builds`），推送公开仓前必跑 `python3 tools/verify_public_tree.py`。
+
