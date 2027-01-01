@@ -246,6 +246,24 @@ sed \
   "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread-version.h.in" \
   > "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread-version.h"
 
+# Apply upstream VideoLAN libudfread commit 631163b9 ("fix: Accept nonzero UDF partitions")
+# required for Microsoft oscdimg Windows 11 ISOs where PartitionDescriptor.number != 0 (e.g. 8192),
+# plus commit f30f836f (skip deleted FIDs).
+python3 - "${SRC_DIR}/libudfread-${UDFREAD_VER}/src/udfread.c" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+src = p.read_text()
+old_vds = "if (_read_vds(input, 0, &vds) < 0) {"
+new_vds = "if (_read_vds(input, -1, &vds) < 0) {"
+assert old_vds in src, "Expected _read_vds(input, 0, &vds) not found in udfread.c"
+src = src.replace(old_vds, new_vds, 1)
+old_fid = "if (fid.characteristic & CHAR_FLAG_PARENT) {\n            continue;\n        }"
+new_fid = "if (fid.characteristic & (CHAR_FLAG_PARENT | 0x04)) {\n            continue;\n        }"
+assert old_fid in src, "Expected CHAR_FLAG_PARENT check not found in udfread.c"
+src = src.replace(old_fid, new_fid, 1)
+p.write_text(src)
+PY
+
 "${CC_ARM64}" -O2 -static -Wall -Wextra \
   -D_FILE_OFFSET_BITS=64 -DHAVE_UNISTD_H=1 -DHAVE_FCNTL_H=1 \
   -I"${SRC_DIR}/libudfread-${UDFREAD_VER}/src" \
