@@ -10,7 +10,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = BixiUfsAdapt.cat
-DriverVer   = 01/01/2024,1.0.3.9
+DriverVer   = 01/01/2024,1.0.3.10
 PnpLockdown = 1
 
 [DestinationDirs]

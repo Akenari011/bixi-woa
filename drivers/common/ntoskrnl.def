@@ -3,9 +3,15 @@ EXPORTS
     DbgPrint
     ExAllocatePoolWithTag
     ExFreePoolWithTag
+    IoAttachDeviceToDeviceStack
+    IoBuildDeviceIoControlRequest
+    IoBuildSynchronousFsdRequest
+    IoCreateDevice
     IoCsqInitialize
     IoCsqInsertIrp
     IoCsqRemoveNextIrp
+    IoDeleteDevice
+    IoDetachDevice
     IofCallDriver
     IofCompleteRequest
     KeAcquireSpinLockRaiseToDpc
@@ -19,6 +25,7 @@ EXPORTS
     KeStallExecutionProcessor
     KeWaitForSingleObject
     MmMapIoSpace
+    MmMapLockedPagesSpecifyCache
     MmUnmapIoSpace
     ObReferenceObjectByHandle
     ObfDereferenceObject

@@ -126,7 +126,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.9-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.10-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -158,6 +158,7 @@ CAB_BCD="13334584cdbf659a8dd105fc34851ea3.cab"
 SHA_CAB_BCD="9373cdbf85d192437b2b7f8fd003ba5e97c9c4265b568d26ef63a2d94034abfb"
 SHA_BCD_FILE="18582af647e3d089ff560500fa90ac8bf3cd55ba56011ed9707647f73bfa6e6c"
 
+CI_PINNED_ROOT_THUMB="__CI_ROOT_THUMB__"
 CI_PINNED_CERT_THUMB="__CI_CERT_THUMB__"
 SHA_MANIFEST_FILE="${WOA_CACHE}/SHA256SUMS.txt"
 
@@ -196,6 +197,18 @@ load_release_manifest() {
   else
     curl -fsSL "${GH_BASE}/SHA256SUMS.txt" -o "${SHA_MANIFEST_FILE}"
   fi
+  case "${CI_PINNED_ROOT_THUMB}" in
+    __CI_*|"")
+      if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/bixi_root_ca.sha1" ]; then
+        ROOT_THUMB="$(tr -d ' \r\n' < "${BIXI_LOCAL_ASSET_DIR}/bixi_root_ca.sha1")"
+      else
+        ROOT_THUMB="$(curl -fsSL "${GH_BASE}/bixi_root_ca.sha1" | tr -d ' \r\n')"
+      fi
+      ;;
+    *)
+      ROOT_THUMB="${CI_PINNED_ROOT_THUMB}"
+      ;;
+  esac
   case "${CI_PINNED_CERT_THUMB}" in
     __CI_*|"")
       if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/bixi_testsign.sha1" ]; then
@@ -208,8 +221,8 @@ load_release_manifest() {
       CERT_THUMB="${CI_PINNED_CERT_THUMB}"
       ;;
   esac
-  if [ "${#CERT_THUMB}" -ne 40 ]; then
-    echo "[ERROR] 无效的驱动签名证书指纹: ${CERT_THUMB}"
+  if [ "${#ROOT_THUMB}" -ne 40 ] || [ "${#CERT_THUMB}" -ne 40 ]; then
+    echo "[ERROR] 无效的驱动签名证书指纹: ROOT=${ROOT_THUMB} PUB=${CERT_THUMB}"
     exit 1
   fi
 }
@@ -278,10 +291,13 @@ fetch_cached "${GH_BASE}/ntfscp-arm64-static"               "${NTFSCP_BIN}"     
 fetch_cached "${GH_BASE}/ntfscat-arm64-static"              "${NTFSCAT_BIN}"                     "$(manifest_sha ntfscat-arm64-static)"
 fetch_cached "${GH_BASE}/ntfsls-arm64-static"               "${NTFSLS_BIN}"                      "$(manifest_sha ntfsls-arm64-static)"
 fetch_cached "${GH_BASE}/wimlib-imagex-ntfs-arm64-static"   "${WIM_NTFS_BIN}"                    "$(manifest_sha wimlib-imagex-ntfs-arm64-static)"
+fetch_cached "${GH_BASE}/BixiEspFix.sys"                    "${WOA_CACHE}/BixiEspFix.sys"        "$(manifest_sha BixiEspFix.sys)"
 fetch_cached "${GH_BASE}/BixiUfsAdapt.sys"                  "${WOA_CACHE}/BixiUfsAdapt.sys"      "$(manifest_sha BixiUfsAdapt.sys)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.sys"                "${WOA_CACHE}/BixiTouchS3910.sys"    "$(manifest_sha BixiTouchS3910.sys)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"                "${WOA_CACHE}/BixiTouchS3910.inf"    "$(manifest_sha BixiTouchS3910.inf)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.cat"                "${WOA_CACHE}/BixiTouchS3910.cat"    "$(manifest_sha BixiTouchS3910.cat)"
+fetch_cached "${GH_BASE}/bixi_root_ca.cer"                  "${WOA_CACHE}/bixi_root_ca.cer"      "$(manifest_sha bixi_root_ca.cer)"
+fetch_cached "${GH_BASE}/bixi_root_ca.regblob"              "${WOA_CACHE}/bixi_root_ca.regblob"  "$(manifest_sha bixi_root_ca.regblob)"
 fetch_cached "${GH_BASE}/bixi_testsign.cer"                 "${WOA_CACHE}/bixi_testsign.cer"     "$(manifest_sha bixi_testsign.cer)"
 fetch_cached "${GH_BASE}/bixi_testsign.regblob"             "${WOA_CACHE}/bixi_testsign.regblob" "$(manifest_sha bixi_testsign.regblob)"
 fetch_cached "${GH_BASE}/SetupComplete.cmd"                 "${WOA_CACHE}/SetupComplete.cmd"     "$(manifest_sha SetupComplete.cmd)"
@@ -470,8 +486,8 @@ if [ -n "${TEMP_WIM}" ] && [ -f "${TEMP_WIM}" ]; then
   echo "  [清理] 已释放临时提取的 ISO WIM 缓存文件"
 fi
 
-echo "[7/8] 离线配置注册表、移除 SpBcd 非标 ESP 0xC0000452 阻断并注入 UFS/触控/免联网 OOBE..."
-"${HIVE_BIN}" inject-cert "${SW_HIVE}" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
+echo "[7/8] 离线配置注册表、注入零写盘内存态 BixiEspFix / UFS 4.0 / 双层证书链 / 触控与免联网 OOBE..."
+"${HIVE_BIN}" inject-cert "${SW_HIVE}" "${ROOT_THUMB}" "${WOA_CACHE}/bixi_root_ca.regblob" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
 "${HIVE_BIN}" prep-system "${SYS_HIVE}"
 "${HIVE_BIN}" strip-spbcd "${SPEC_XML}"
 if [ -n "${OOBE_XML}" ] && [ -f "${OOBE_XML}" ]; then
@@ -491,7 +507,9 @@ if [ -n "${OOBE_XML}" ] && [ -f "${OOBE_XML}" ]; then
   OOBE_NTFS_PATH="${OOBE_XML#${STAGE}/boot_extract}"
   "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${OOBE_XML}"                      "${OOBE_NTFS_PATH}"
 fi
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiEspFix.sys"        /Windows/System32/drivers/BixiEspFix.sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiUfsAdapt.sys"      /Windows/System32/drivers/BixiUfsAdapt.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/bixi_root_ca.cer"      /Windows/Temp/bixi_root_ca.cer
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/bixi_testsign.cer"     /Windows/Temp/bixi_testsign.cer
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.sys"    /Windows/Temp/BixiTouchS3910.sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiTouchS3910.inf"    /Windows/Temp/BixiTouchS3910.inf

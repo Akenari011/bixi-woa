@@ -95,6 +95,7 @@ jobs:
         run: |
           python3 tools/build_win_driver.py --driver bixi-touch-s3910 --name BixiTouchS3910 --hwid 'ACPI\BIXI3910'
           python3 tools/build_win_driver.py --driver bixi-ufs-adapt   --name BixiUfsAdapt   --hwid 'ROOT\BIXIUFSADAPT'
+          python3 tools/build_win_driver.py --driver bixi-esp-fix     --name BixiEspFix     --hwid 'ROOT\BIXIESPFIX'
 
       - name: Build static ARM64 on-phone deployment utilities
         run: bash tools/build_phone_tools.sh out/phone_tools
@@ -109,7 +110,7 @@ jobs:
               gpt_img = os.path.join(td, "fake_sda.img")
               sec = 4096
               disk_guid = bytes.fromhex("00112233445566778899aabbccddeeff")
-              esp_type  = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+              esp_type  = bytes.fromhex("28732ac11ff8d211ba4b00a0c93bc93b")
               data_type = bytes.fromhex("a2a0d0ebe5b9334487c068b6b72699c7")
               esp_guid  = bytes.fromhex("11111111222233334444555566667777")
               os_guid   = bytes.fromhex("888888889999aaaabbbbccccddddeeee")
@@ -152,21 +153,28 @@ jobs:
           cp -f .work/driver_build/BixiTouchS3910/BixiTouchS3910.sys dist/
           cp -f .work/driver_build/BixiTouchS3910/BixiTouchS3910.inf dist/
           cp -f .work/driver_build/BixiTouchS3910/BixiTouchS3910.cat dist/
+          cp -f .work/driver_build/BixiTouchS3910/bixi_root_ca.cer dist/
+          cp -f .work/driver_build/BixiTouchS3910/bixi_root_ca.regblob dist/
+          cp -f .work/driver_build/BixiTouchS3910/bixi_root_ca.sha1 dist/
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.cer dist/
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.regblob dist/
           cp -f .work/driver_build/BixiTouchS3910/bixi_testsign.sha1 dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.sys dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.inf dist/
           cp -f .work/driver_build/BixiUfsAdapt/BixiUfsAdapt.cat dist/
+          cp -f .work/driver_build/BixiEspFix/BixiEspFix.sys dist/
+          cp -f .work/driver_build/BixiEspFix/BixiEspFix.inf dist/
+          cp -f .work/driver_build/BixiEspFix/BixiEspFix.cat dist/
           cp -f out/phone_tools/*-arm64-static dist/
           cp -f tools/winpe/startnet_stage3a_ufs.cmd dist/
           cp -f tools/win11/SetupComplete.cmd dist/
           cp -f tools/win11/unattend_template.xml dist/
           cp -f tools/collect_woa_logs_phone.sh dist/
 
+          ROOT_THUMB="$(tr -d ' \r\n' < dist/bixi_root_ca.sha1)"
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"
-          sed "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/probe_ufs_winpe_phone.sh > dist/probe_ufs_winpe_phone.sh
-          sed "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/install_win11_phone.sh   > dist/install_win11_phone.sh
+          sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/probe_ufs_winpe_phone.sh > dist/probe_ufs_winpe_phone.sh
+          sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/install_win11_phone.sh   > dist/install_win11_phone.sh
           chmod 0755 dist/*.sh
 
           (cd dist && rm -f SHA256SUMS.txt && sha256sum * | sort -k2 > ../.work/SHA256SUMS.txt)
@@ -194,14 +202,15 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 存储 + 纯手机端零 OTG 直装工具链
+          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 存储 + 零写盘内存态 ESP 过滤 + 纯手机端零 OTG 直装工具链
 
           全部二进制资产均由 GitHub Actions (\`ubuntu-24.04\`) 从开源代码自动构建、PE32+ 审计并签名，不含任何高通/小米闭源固件或微软私有二进制：
 
           - **\`BixiWoaLoader.efi\`**: 适配现网四系统菜单 \`BixiBootMenu.efi\` (\`win_esp:\\EFI\\bixi-woa\\BixiWoaLoader.efi\`)，在 \`<4 GiB\` 内存注入干净 SM8750 DSDT (\`UFS0 = ACPI\\QCOM24A5\`, \`0x01D84000..0x01DA7000\`, \`GSI 297\`, \`_CCA=1\`) 并保留 \`apps_smmu\` 1:1 DMA 映射。
+          - **\`BixiEspFix.{sys,inf,cat}\`**: Clean-room \`BOOT_START\` \`DiskDrive\` 过滤驱动（挂在 \`partmgr.sys\` 下方），**纯内存态**将 \`sda35 (win_esp)\` 非标类型 GUID (\`...3BC93B\`) 虚拟为标准 EFI 系统分区 (\`...3EC93B\`) 并重算 GPT CRC-32，同时拦截任何对物理 UFS GPT 元数据扇区的写入（**零物理 GPT 写入**），彻底解决 \`windeploy.exe\` / \`oobe\\setup.exe\` \`0xC0000452\` 启动配置报错。
           - **\`BixiUfsAdapt.{sys,inf,cat}\`**: Clean-room UFS 4.0 HS-Gear5 Rate-B 链路初始均衡 (\`PA_INITIAL_ADAPT\`) \`SYSTEM_START\` 内核驱动，配合系统内置 \`storufs.sys\` 稳定挂载 \`sda38 (win_os)\`。
-          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（与 \`BixiUfsAdapt\` 共用本次 CI 构建生成的测试签名 CA，指纹见 \`bixi_testsign.sha1\`）。
-          - **静态 ARM64 手机端工具集**: \`wimlib-imagex-ntfs-arm64-static\` (内置 \`libntfs-3g\`)、\`bsdtar-arm64-static\` (免 loop 解包 >4 GiB UDF ISO)、\`mkntfs\`/\`ntfscp\`/\`ntfscat\`/\`ntfsls\`、\`bixi-wingpt-arm64-static\`、\`bixi-hivepatch-arm64-static\`。
+          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（标准双层 PKI 签名链：\`bixi_root_ca.cer\` \`CA:TRUE\` + \`bixi_testsign.cer\` \`CA:FALSE\`）。
+          - **静态 ARM64 手机端工具集**: \`wimlib-imagex-ntfs-arm64-static\`、\`bixi-udfextract-arm64-static\`、\`mkntfs\`/\`ntfscp\`/\`ntfscat\`/\`ntfsls\`、\`bixi-wingpt-arm64-static\`、\`bixi-hivepatch-arm64-static\`。
           - **纯手机端零 OTG 一键脚本**: \`probe_ufs_winpe_phone.sh\`、\`install_win11_phone.sh\`、\`collect_woa_logs_phone.sh\`。
           EOF
 

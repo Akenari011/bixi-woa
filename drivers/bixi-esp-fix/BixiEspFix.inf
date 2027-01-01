@@ -1,0 +1,53 @@
+;
+; Xiaomi MIX Flip 2 (bixi / SM8750-AB) Zero-Disk-Write In-RAM ESP Type GUID Filter
+; Clean-room open-source Windows 11 ARM64 BOOT_START DiskDrive UpperFilter
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = DiskDrive
+ClassGuid   = {4d36e967-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = BixiEspFix.cat
+DriverVer   = 01/01/2024,1.0.3.10
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+BixiEspFix.sys = 1,,
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = BixiEspFix_Install, Root\BixiEspFix
+
+[BixiEspFix_Install.NTARM64]
+CopyFiles = BixiEspFix_CopyFiles
+
+[BixiEspFix_CopyFiles]
+BixiEspFix.sys
+
+[BixiEspFix_Install.NTARM64.Services]
+AddService = BixiEspFix, 0x00000002, BixiEspFix_Service_Inst
+
+[BixiEspFix_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 0
+LoadOrderGroup = System Bus Extender
+ServiceBinary  = %12%\BixiEspFix.sys
+
+[Strings]
+ProviderName = "bixi-woa Open Source Project"
+MfgName      = "bixi-woa (SM8750)"
+DiskName     = "bixi-woa In-RAM ESP Type GUID Filter Disk"
+DeviceDesc   = "Xiaomi MIX Flip 2 Zero-Write In-RAM ESP Type GUID Filter"
+ServiceDesc  = "bixi-woa Zero-Write In-RAM ESP Type GUID Filter"

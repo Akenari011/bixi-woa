@@ -25,25 +25,35 @@ WORK_DIR = REPO / ".work" / "driver_build"
 CERT_DIR = REPO / ".work" / "test_cert"
 
 
-def ensure_test_cert() -> tuple[Path, Path, Path]:
-    """Ensure a long-lived (2020..2050) self-signed code-signing test cert exists in .work/test_cert/."""
-    CERT_DIR.mkdir(parents=True, exist_ok=True)
-    key_pem = CERT_DIR / "bixi_testsign.key"
-    cert_pem = CERT_DIR / "bixi_testsign.pem"
-    cert_der = CERT_DIR / "bixi_testsign.cer"
-    cnf = CERT_DIR / "bixi_testsign.cnf"
+def ensure_test_cert() -> tuple[Path, Path, Path, Path, Path]:
+    """Ensure a 2-cert PKI chain (Root CA CA:TRUE -> Leaf Publisher CA:FALSE) exists in .work/test_cert/.
 
-    if key_pem.is_file() and cert_pem.is_file() and cert_der.is_file():
-        cert_txt = subprocess.check_output(
-            ["openssl", "x509", "-in", str(cert_pem), "-noout", "-text"],
+    Windows CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_AUTHENTICODE) rejects end-entity
+    code-signing certificates that assert BasicConstraints CA:TRUE (TRUST_E_BASIC_CONSTRAINTS).
+    Using a proper Root CA (in ROOT store) + CA:FALSE Leaf Code-Signing Publisher (in TrustedPublisher)
+    satisfies both Windows WinVerifyTrust/SetupAPI and OpenSSL osslsigncode chain verification.
+    """
+    CERT_DIR.mkdir(parents=True, exist_ok=True)
+    ca_key = CERT_DIR / "bixi_root_ca.key"
+    ca_pem = CERT_DIR / "bixi_root_ca.pem"
+    ca_der = CERT_DIR / "bixi_root_ca.cer"
+    leaf_key = CERT_DIR / "bixi_testsign.key"
+    leaf_pem = CERT_DIR / "bixi_testsign.pem"
+    leaf_der = CERT_DIR / "bixi_testsign.cer"
+    chain_pem = CERT_DIR / "bixi_chain.pem"
+
+    if all(p.is_file() for p in (ca_key, ca_pem, ca_der, leaf_key, leaf_pem, leaf_der, chain_pem)):
+        leaf_txt = subprocess.check_output(
+            ["openssl", "x509", "-in", str(leaf_pem), "-noout", "-text"],
             text=True,
         )
-        if "1.3.6.1.4.1.311.10.3.6" not in cert_txt:
-            return key_pem, cert_pem, cert_der
+        if "CA:FALSE" in leaf_txt and "1.3.6.1.4.1.311.10.3.6" not in leaf_txt:
+            return leaf_key, chain_pem, ca_pem, ca_der, leaf_der
         shutil.rmtree(CERT_DIR)
         CERT_DIR.mkdir(parents=True, exist_ok=True)
 
-    cnf.write_text(
+    ca_cnf = CERT_DIR / "bixi_ca.cnf"
+    ca_cnf.write_text(
         "[ca]\n"
         "default_ca = ca_default\n"
         "[ca_default]\n"
@@ -53,7 +63,6 @@ def ensure_test_cert() -> tuple[Path, Path, Path]:
         "serial = $dir/serial\n"
         "default_md = sha256\n"
         "policy = policy_any\n"
-        "x509_extensions = v3_codesign\n"
         "default_startdate = 20180101000000Z\n"
         "default_enddate = 20491231235959Z\n"
         "[policy_any]\n"
@@ -61,57 +70,85 @@ def ensure_test_cert() -> tuple[Path, Path, Path]:
         "organizationName = optional\n"
         "organizationalUnitName = optional\n"
         "[req]\n"
-        "distinguished_name = dn\n"
-        "x509_extensions = v3_codesign\n"
+        "distinguished_name = dn_ca\n"
         "prompt = no\n"
-        "[dn]\n"
+        "[dn_ca]\n"
         "CN = bixi-woa Test Signing Root CA\n"
         "O = bixi-woa Open Source Project\n"
-        "OU = SM8750 ARM64 Kernel Drivers\n"
-        "[v3_codesign]\n"
-        "basicConstraints = critical,CA:TRUE\n"
-        "keyUsage = critical,digitalSignature,keyCertSign,cRLSign\n"
+        "OU = SM8750 ARM64 Trust Anchor\n"
+        "[v3_root_ca]\n"
+        "basicConstraints = critical,CA:TRUE,pathlen:0\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n"
+        "authorityKeyIdentifier = keyid:always\n"
+        "[v3_leaf_codesign]\n"
+        "basicConstraints = critical,CA:FALSE\n"
+        "keyUsage = critical,digitalSignature\n"
         "extendedKeyUsage = codeSigning\n"
         "subjectKeyIdentifier = hash\n"
         "authorityKeyIdentifier = keyid:always,issuer\n",
         encoding="utf-8",
     )
+    leaf_cnf = CERT_DIR / "bixi_leaf.cnf"
+    leaf_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn_leaf\n"
+        "prompt = no\n"
+        "[dn_leaf]\n"
+        "CN = bixi-woa Kernel Driver Publisher\n"
+        "O = bixi-woa Open Source Project\n"
+        "OU = SM8750 ARM64 Kernel Drivers\n",
+        encoding="utf-8",
+    )
 
-    csr_pem = CERT_DIR / "bixi_testsign.csr"
+    ca_csr = CERT_DIR / "bixi_root_ca.csr"
+    leaf_csr = CERT_DIR / "bixi_testsign.csr"
     (CERT_DIR / "index.txt").write_text("", encoding="utf-8")
     (CERT_DIR / "serial").write_text("01\n", encoding="utf-8")
 
+    # 1. Generate Root CA key & self-signed CA:TRUE certificate
     subprocess.run(
-        [
-            "openssl", "req", "-new",
-            "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(key_pem),
-            "-out", str(csr_pem),
-            "-config", str(cnf),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(ca_key), "-out", str(ca_csr), "-config", str(ca_cnf)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    key_pem.chmod(0o600)
+    ca_key.chmod(0o600)
     subprocess.run(
-        [
-            "openssl", "ca", "-batch", "-selfsign",
-            "-config", str(cnf),
-            "-keyfile", str(key_pem),
-            "-in", str(csr_pem),
-            "-out", str(cert_pem),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        ["openssl", "ca", "-batch", "-selfsign", "-config", str(ca_cnf),
+         "-extensions", "v3_root_ca", "-keyfile", str(ca_key),
+         "-in", str(ca_csr), "-out", str(ca_pem)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["openssl", "x509", "-in", str(cert_pem), "-outform", "DER", "-out", str(cert_der)],
+        ["openssl", "x509", "-in", str(ca_pem), "-outform", "DER", "-out", str(ca_der)],
         check=True,
     )
-    print(f"[CERT] Created test-signing cert in .work/test_cert/ (2018-01-01 .. 2049-12-31)")
-    return key_pem, cert_pem, cert_der
+
+    # 2. Generate Leaf Code-Signing key & CA:FALSE certificate signed by Root CA
+    subprocess.run(
+        ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(leaf_key), "-out", str(leaf_csr), "-config", str(leaf_cnf)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    leaf_key.chmod(0o600)
+    subprocess.run(
+        ["openssl", "ca", "-batch", "-config", str(ca_cnf),
+         "-extensions", "v3_leaf_codesign", "-cert", str(ca_pem), "-keyfile", str(ca_key),
+         "-in", str(leaf_csr), "-out", str(leaf_pem)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["openssl", "x509", "-in", str(leaf_pem), "-outform", "DER", "-out", str(leaf_der)],
+        check=True,
+    )
+
+    # 3. Write pure X.509 PEM chain (leaf first, then Root CA) for osslsigncode -certs
+    leaf_clean = subprocess.check_output(["openssl", "x509", "-in", str(leaf_pem)], text=True)
+    ca_clean = subprocess.check_output(["openssl", "x509", "-in", str(ca_pem)], text=True)
+    chain_pem.write_text(leaf_clean + ca_clean, encoding="utf-8")
+
+    print("[CERT] Created 2-cert PKI chain (Root CA CA:TRUE + Leaf Publisher CA:FALSE, 2018..2049)")
+    return leaf_key, chain_pem, ca_pem, ca_der, leaf_der
 
 
 def build_import_libs(lib_dir: Path) -> tuple[Path, Path]:
@@ -171,7 +208,7 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
 
     lib_dir = WORK_DIR / "libs"
     ntos_lib, hid_lib = build_import_libs(lib_dir)
-    key_pem, cert_pem, cert_der = ensure_test_cert()
+    leaf_key, chain_pem, ca_pem, ca_der, leaf_der = ensure_test_cert()
 
     srcs = sorted(driver_dir.glob("*.c"))
     if not srcs:
@@ -235,12 +272,12 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
     subprocess.run(link_cmd, check=True)
     audit_arm64_driver(unsigned_sys)
 
-    # Authenticode sign .sys with osslsigncode (pinned to 2024-01-01 UTC <= phone pre-NTP RTC)
+    # Authenticode sign .sys with 2-cert chain (pinned to 2024-01-01 UTC <= phone pre-NTP RTC)
     subprocess.run(
         [
             "osslsigncode", "sign",
-            "-certs", str(cert_pem),
-            "-key", str(key_pem),
+            "-certs", str(chain_pem),
+            "-key", str(leaf_key),
             "-h", "sha256",
             "-time", "1704067200",
             "-n", f"bixi-woa {name}",
@@ -251,7 +288,7 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    subprocess.run(["osslsigncode", "verify", "-CAfile", str(cert_pem), "-in", str(signed_sys)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["osslsigncode", "verify", "-CAfile", str(ca_pem), "-in", str(signed_sys)], check=True, stdout=subprocess.DEVNULL)
     unsigned_sys.unlink()
 
     # Copy INF and build signed Security Catalog (.cat)
@@ -263,15 +300,22 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
     build_and_sign_catalog(
         files=[(signed_sys, True), (inf_dst, False)],
         hwids=[hwid],
-        cert_pem=cert_pem,
-        key_pem=key_pem,
+        cert_pem=chain_pem,
+        key_pem=leaf_key,
         out_cat=cat_dst,
+        ca_cert_pem=ca_pem,
     )
 
-    # Also stage public .cer + pre-serialized Registry Blob for offline WinPE SOFTWARE injection
+    # Stage Root CA (for ROOT store) + Leaf Publisher (for TrustedPublisher store) .cer & .regblob
+    ca_dst = out_dir / "bixi_root_ca.cer"
+    shutil.copy2(ca_der, ca_dst)
+    ca_thumb, ca_blob = cert_der_to_reg_blob(ca_der.read_bytes())
+    (out_dir / "bixi_root_ca.sha1").write_text(ca_thumb + "\n", encoding="utf-8")
+    (out_dir / "bixi_root_ca.regblob").write_bytes(ca_blob)
+
     cer_dst = out_dir / "bixi_testsign.cer"
-    shutil.copy2(cert_der, cer_dst)
-    thumb, blob = cert_der_to_reg_blob(cert_der.read_bytes())
+    shutil.copy2(leaf_der, cer_dst)
+    thumb, blob = cert_der_to_reg_blob(leaf_der.read_bytes())
     (out_dir / "bixi_testsign.sha1").write_text(thumb + "\n", encoding="utf-8")
     (out_dir / "bixi_testsign.regblob").write_bytes(blob)
 
@@ -279,11 +323,13 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
     sys_sha = hashlib.sha256(signed_sys.read_bytes()).hexdigest()
     inf_sha = hashlib.sha256(inf_dst.read_bytes()).hexdigest()
     cat_sha = hashlib.sha256(cat_dst.read_bytes()).hexdigest()
+    ca_sha = hashlib.sha256(ca_dst.read_bytes()).hexdigest()
     cer_sha = hashlib.sha256(cer_dst.read_bytes()).hexdigest()
     print(f"[BUILD OK] {out_dir}")
     print(f"  {signed_sys.name}: {signed_sys.stat().st_size} B | sha256={sys_sha} | authenticode={pe_hash}")
     print(f"  {inf_dst.name}: {inf_dst.stat().st_size} B | sha256={inf_sha}")
     print(f"  {cat_dst.name}: {cat_dst.stat().st_size} B | sha256={cat_sha}")
+    print(f"  {ca_dst.name} : {ca_dst.stat().st_size} B | sha1={ca_thumb} | sha256={ca_sha}")
     print(f"  {cer_dst.name}: {cer_dst.stat().st_size} B | sha1={thumb} | sha256={cer_sha}")
     return out_dir
 

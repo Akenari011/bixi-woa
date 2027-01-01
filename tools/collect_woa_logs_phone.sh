@@ -94,6 +94,7 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
       "/Windows/Temp/bixi_win11_boot_report.txt" \
       "/Windows/Temp/bixi_ufs_adapt.txt" \
       "/Windows/Temp/bixi_touch.log" \
+      "/Windows/Inf/setupapi.dev.log" \
       "/Windows/Panther/setuperr.log" \
       "/Windows/Panther/UnattendGC/setuperr.log" \
       "/Windows/Panther/UnattendGC/setupact.log" \

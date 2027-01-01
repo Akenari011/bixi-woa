@@ -24,7 +24,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.9-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.10-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -54,8 +54,9 @@ SHA_GPT_VIRT_BIN="817753ce30515fa8dce63c211e798d6d8334eafac0a2bbfc68835cb4ffacb0
 SHA_MKFS_FAT_BIN="31d666cddcbcdb2a719e5cea0d20c772313e25f600c996a4731d8efab6ddff3a"
 SHA_MTOOLS_BIN="aa502e0754eedb9743dc2ba58f0eee4c7e30604091686e532dd8bd759031bdd4"
 
-# Stage 3A release SHA-256 manifest & cert thumbprint (auto-stamped by GitHub Actions on Release,
+# Stage 3A release SHA-256 manifest & cert thumbprints (auto-stamped by GitHub Actions on Release,
 # or fetched dynamically from ${GH_BASE}/SHA256SUMS.txt when run directly from main branch)
+CI_PINNED_ROOT_THUMB="__CI_ROOT_THUMB__"
 CI_PINNED_CERT_THUMB="__CI_CERT_THUMB__"
 SHA_MANIFEST_FILE="${WOA_CACHE}/SHA256SUMS.txt"
 
@@ -104,6 +105,18 @@ load_release_manifest() {
   else
     curl -fsSL "${GH_BASE}/SHA256SUMS.txt" -o "${SHA_MANIFEST_FILE}"
   fi
+  case "${CI_PINNED_ROOT_THUMB}" in
+    __CI_*|"")
+      if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/bixi_root_ca.sha1" ]; then
+        ROOT_THUMB="$(tr -d ' \r\n' < "${BIXI_LOCAL_ASSET_DIR}/bixi_root_ca.sha1")"
+      else
+        ROOT_THUMB="$(curl -fsSL "${GH_BASE}/bixi_root_ca.sha1" | tr -d ' \r\n')"
+      fi
+      ;;
+    *)
+      ROOT_THUMB="${CI_PINNED_ROOT_THUMB}"
+      ;;
+  esac
   case "${CI_PINNED_CERT_THUMB}" in
     __CI_*|"")
       if [ -n "${BIXI_LOCAL_ASSET_DIR:-}" ] && [ -f "${BIXI_LOCAL_ASSET_DIR}/bixi_testsign.sha1" ]; then
@@ -116,8 +129,8 @@ load_release_manifest() {
       CERT_THUMB="${CI_PINNED_CERT_THUMB}"
       ;;
   esac
-  if [ "${#CERT_THUMB}" -ne 40 ]; then
-    echo "[ERROR] 无效的驱动签名证书指纹: ${CERT_THUMB}"
+  if [ "${#ROOT_THUMB}" -ne 40 ] || [ "${#CERT_THUMB}" -ne 40 ]; then
+    echo "[ERROR] 无效的驱动签名证书指纹: ROOT=${ROOT_THUMB} PUB=${CERT_THUMB}"
     exit 1
   fi
 }
@@ -182,12 +195,14 @@ fetch_cached "${GH_BASE}/BixiWoaLoader.efi"                "${WOA_CACHE}/BixiWoa
 fetch_cached "${GH_BASE}/bixi-wingpt-arm64-static"         "${WINGPT_BIN}"                           "$(manifest_sha bixi-wingpt-arm64-static)"
 fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static"      "${HIVE_BIN}"                             "$(manifest_sha bixi-hivepatch-arm64-static)"
 fetch_cached "${GH_BASE}/wimlib-imagex-ntfs-arm64-static"  "${WIM_BIN}"                              "$(manifest_sha wimlib-imagex-ntfs-arm64-static)"
+fetch_cached "${GH_BASE}/BixiEspFix.sys"                   "${WOA_CACHE}/BixiEspFix.sys"             "$(manifest_sha BixiEspFix.sys)"
 fetch_cached "${GH_BASE}/BixiUfsAdapt.sys"                 "${WOA_CACHE}/BixiUfsAdapt.sys"           "$(manifest_sha BixiUfsAdapt.sys)"
 fetch_cached "${GH_BASE}/BixiUfsAdapt.inf"                 "${WOA_CACHE}/BixiUfsAdapt.inf"           "$(manifest_sha BixiUfsAdapt.inf)"
 fetch_cached "${GH_BASE}/BixiUfsAdapt.cat"                 "${WOA_CACHE}/BixiUfsAdapt.cat"           "$(manifest_sha BixiUfsAdapt.cat)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.sys"               "${WOA_CACHE}/BixiTouchS3910.sys"         "$(manifest_sha BixiTouchS3910.sys)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.inf"               "${WOA_CACHE}/BixiTouchS3910.inf"         "$(manifest_sha BixiTouchS3910.inf)"
 fetch_cached "${GH_BASE}/BixiTouchS3910.cat"               "${WOA_CACHE}/BixiTouchS3910.cat"         "$(manifest_sha BixiTouchS3910.cat)"
+fetch_cached "${GH_BASE}/bixi_root_ca.regblob"             "${WOA_CACHE}/bixi_root_ca.regblob"       "$(manifest_sha bixi_root_ca.regblob)"
 fetch_cached "${GH_BASE}/bixi_testsign.regblob"            "${WOA_CACHE}/bixi_testsign.regblob"      "$(manifest_sha bixi_testsign.regblob)"
 fetch_cached "${GH_BASE}/startnet_stage3a_ufs.cmd"         "${WOA_CACHE}/startnet_stage3a_ufs.cmd"   "$(manifest_sha startnet_stage3a_ufs.cmd)"
 
@@ -318,7 +333,7 @@ WIM_WORK="${STAGE}/boot.wim"
 mv -f "${STAGE}/ext/fil5f72e8ecdc1570b7c59ebb89c3be8355" "${WIM_WORK}"
 
 "${WIM_BIN}" extract "${WIM_WORK}" 1 /Windows/System32/config/SOFTWARE /Windows/System32/config/SYSTEM --dest-dir="${STAGE}" --no-acls --no-attributes >/dev/null
-"${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
+"${HIVE_BIN}" inject-cert "${STAGE}/SOFTWARE" "${ROOT_THUMB}" "${WOA_CACHE}/bixi_root_ca.regblob" "${CERT_THUMB}" "${WOA_CACHE}/bixi_testsign.regblob"
 "${HIVE_BIN}" prep-system "${STAGE}/SYSTEM"
 
 cp -f "${WOA_CACHE}/BixiTouchS3910.sys" "${STAGE}/touch/"
@@ -352,6 +367,7 @@ delete --force "/Windows/System32/config/SOFTWARE"
 add "${STAGE}/SOFTWARE" "/Windows/System32/config/SOFTWARE"
 delete --force "/Windows/System32/config/SYSTEM"
 add "${STAGE}/SYSTEM" "/Windows/System32/config/SYSTEM"
+add "${WOA_CACHE}/BixiEspFix.sys" "/Windows/System32/drivers/BixiEspFix.sys"
 add "${WOA_CACHE}/BixiUfsAdapt.sys" "/Windows/System32/drivers/BixiUfsAdapt.sys"
 delete --force "/Windows/System32/startnet.cmd"
 add "${WOA_CACHE}/startnet_stage3a_ufs.cmd" "/Windows/System32/startnet.cmd"

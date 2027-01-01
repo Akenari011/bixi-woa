@@ -249,6 +249,20 @@ struct _IO_STACK_LOCATION {
             PVOID AllocatedResourcesTranslated; /* +0x10 */
         } StartDevice;
         struct {
+            ULONG         Length;           /* +0x08 */
+            ULONG         PadLen;           /* +0x0C (64-bit POINTER_ALIGNMENT for Key) */
+            ULONG         Key;              /* +0x10 */
+            ULONG         Flags;            /* +0x14 */
+            LARGE_INTEGER ByteOffset;       /* +0x18 */
+        } Read;
+        struct {
+            ULONG         Length;           /* +0x08 */
+            ULONG         PadLen;           /* +0x0C (64-bit POINTER_ALIGNMENT for Key) */
+            ULONG         Key;              /* +0x10 */
+            ULONG         Flags;            /* +0x14 */
+            LARGE_INTEGER ByteOffset;       /* +0x18 */
+        } Write;
+        struct {
             PVOID Arg1;
             PVOID Arg2;
             PVOID Arg3;
@@ -260,6 +274,35 @@ struct _IO_STACK_LOCATION {
     PIO_COMPLETION_ROUTINE CompletionRoutine; /* +0x38 */
     PVOID                  Context;         /* +0x40 */
 };
+
+/* MDL (size 0x30 on 64-bit Windows) */
+typedef struct _MDL {
+    struct _MDL *Next;                      /* +0x00 */
+    SHORT        Size;                      /* +0x08 */
+    SHORT        MdlFlags;                  /* +0x0A */
+    USHORT       AllocationProcessorNumber; /* +0x0C */
+    USHORT       Reserved;                  /* +0x0E */
+    PVOID        Process;                   /* +0x10 */
+    PVOID        MappedSystemVa;            /* +0x18 */
+    PVOID        StartVa;                   /* +0x20 */
+    ULONG        ByteCount;                 /* +0x28 */
+    ULONG        ByteOffset;                /* +0x2C */
+} MDL, *PMDL;
+
+#define STATUS_MEDIA_WRITE_PROTECTED    ((NTSTATUS)0xC00000A2L)
+#define IRP_MJ_READ                     0x03
+#define IRP_MJ_WRITE                    0x04
+#define IRP_MN_DEVICE_USAGE_NOTIFICATION 0x16
+#define SL_OVERRIDE_VERIFY_VOLUME       0x02
+#define DO_BUFFERED_IO                  0x00000004UL
+#define DO_DIRECT_IO                    0x00000010UL
+#define DO_POWER_PAGABLE                0x00002000UL
+#define FILE_DEVICE_DISK                0x00000007UL
+#define FILE_DEVICE_SECURE_OPEN         0x00000100UL
+#define MDL_MAPPED_TO_SYSTEM_VA         0x0001
+#define MDL_SOURCE_IS_NONPAGED_POOL     0x0004
+#define NormalPagePriority              16UL
+#define MdlMappingNoExecute             0x40000000UL
 
 /* IRP (size 0xD0 on 64-bit) */
 struct _IRP {
@@ -421,9 +464,18 @@ _Static_assert(offsetof(DEVICE_OBJECT, Flags) == 0x30, "DEVICE_OBJECT.Flags offs
 _Static_assert(offsetof(DEVICE_OBJECT, DeviceExtension) == 0x40, "DEVICE_OBJECT.DeviceExtension offset");
 _Static_assert(offsetof(DEVICE_OBJECT, StackSize) == 0x4C, "DEVICE_OBJECT.StackSize offset");
 _Static_assert(sizeof(IO_STACK_LOCATION) == 0x48, "IO_STACK_LOCATION size mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Read.Length) == 0x08, "IOSL.Read.Length offset");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Read.Key) == 0x10, "IOSL.Read.Key offset");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Read.ByteOffset) == 0x18, "IOSL.Read.ByteOffset offset");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Write.ByteOffset) == 0x18, "IOSL.Write.ByteOffset offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.IoControlCode) == 0x18, "IOSL.IoControlCode offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.Type3InputBuffer) == 0x20, "IOSL.Type3InputBuffer offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, CompletionRoutine) == 0x38, "IOSL.CompletionRoutine offset");
+_Static_assert(sizeof(MDL) == 0x30, "MDL size mismatch");
+_Static_assert(offsetof(MDL, MdlFlags) == 0x0A, "MDL.MdlFlags offset");
+_Static_assert(offsetof(MDL, MappedSystemVa) == 0x18, "MDL.MappedSystemVa offset");
+_Static_assert(offsetof(MDL, ByteCount) == 0x28, "MDL.ByteCount offset");
+_Static_assert(offsetof(MDL, ByteOffset) == 0x2C, "MDL.ByteOffset offset");
 _Static_assert(sizeof(IRP) == 0xD0, "IRP size mismatch");
 _Static_assert(offsetof(IRP, IoStatus) == 0x30, "IRP.IoStatus offset");
 _Static_assert(offsetof(IRP, UserBuffer) == 0x70, "IRP.UserBuffer offset");
@@ -524,6 +576,13 @@ typedef ULONG_PTR (*PKIPI_BROADCAST_WORKER)(ULONG_PTR Argument);
 /* Kernel imports from ntoskrnl.exe */
 DECLSPEC_IMPORT PVOID NTAPI MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes, MEMORY_CACHING_TYPE CacheType);
 DECLSPEC_IMPORT VOID NTAPI MmUnmapIoSpace(PVOID BaseAddress, SIZE_T NumberOfBytes);
+DECLSPEC_IMPORT PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL MemoryDescriptorList, KPROCESSOR_MODE AccessMode, MEMORY_CACHING_TYPE CacheType, PVOID RequestedAddress, ULONG BugCheckOnFailure, ULONG Priority);
+DECLSPEC_IMPORT NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize, PUNICODE_STRING DeviceName, ULONG DeviceType, ULONG DeviceCharacteristics, BOOLEAN Exclusive, PDEVICE_OBJECT *DeviceObject);
+DECLSPEC_IMPORT PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT SourceDevice, PDEVICE_OBJECT TargetDevice);
+DECLSPEC_IMPORT VOID NTAPI IoDetachDevice(PDEVICE_OBJECT TargetDevice);
+DECLSPEC_IMPORT VOID NTAPI IoDeleteDevice(PDEVICE_OBJECT DeviceObject);
+DECLSPEC_IMPORT PIRP NTAPI IoBuildDeviceIoControlRequest(ULONG IoControlCode, PDEVICE_OBJECT DeviceObject, PVOID InputBuffer, ULONG InputBufferLength, PVOID OutputBuffer, ULONG OutputBufferLength, BOOLEAN InternalDeviceIoControl, PKEVENT Event, PIO_STATUS_BLOCK IoStatusBlock);
+DECLSPEC_IMPORT PIRP NTAPI IoBuildSynchronousFsdRequest(ULONG MajorFunction, PDEVICE_OBJECT DeviceObject, PVOID Buffer, ULONG Length, PLARGE_INTEGER StartingOffset, PKEVENT Event, PIO_STATUS_BLOCK IoStatusBlock);
 DECLSPEC_IMPORT ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER BroadcastFunction, ULONG_PTR Context);
 DECLSPEC_IMPORT NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 DECLSPEC_IMPORT VOID NTAPI KeStallExecutionProcessor(ULONG MicroSeconds);
@@ -561,6 +620,17 @@ DECLSPEC_IMPORT NTSTATUS NTAPI HidRegisterMinidriver(PHID_MINIDRIVER_REGISTRATIO
 #define IoCompleteRequest IofCompleteRequest
 #define IoCallDriver      IofCallDriver
 #define ObDereferenceObject ObfDereferenceObject
+
+static inline PVOID BixiGetSystemAddressForMdlSafe(PMDL Mdl) {
+    if (Mdl == NULL) {
+        return NULL;
+    }
+    if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) {
+        return Mdl->MappedSystemVa;
+    }
+    return MmMapLockedPagesSpecifyCache(
+        Mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+}
 
 /* ARM64 MMIO helpers with device memory ordering */
 static inline uint32_t BixiMmioRead32(volatile uint8_t *base, uint32_t offset) {

@@ -189,10 +189,9 @@ def _cat_namevalue_attr(name: str, value: str, flags: int = 0x10010001) -> bytes
 
 
 def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
-    """Build Inf2Cat-compatible Catalog v2 SHA-256 + SHA-1 index entries for a file."""
+    """Build Windows 11 Catalog v2 SHA-256 member entry for a PE or flat file."""
     if is_pe:
         digest256 = pe_authenticode_digest(path, "sha256")
-        digest1 = pe_authenticode_digest(path, "sha1")
         # Exact Microsoft / osslsigncode SPC_PE_IMAGE_DATA with "<<<Obsolete>>>" SpcLink
         obsolete_bmp = "<<<Obsolete>>>".encode("utf-16-be")
         spc_type_val = der_seq(
@@ -205,18 +204,15 @@ def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
         )
         spc_data = der_seq(der_oid(OID_SPC_PE_IMAGE_DATA), spc_type_val)
         member_info2 = der_ctx(0, b"", constructed=False)
-        sip_guid = "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}"
     else:
         raw = path.read_bytes()
         digest256 = hashlib.sha256(raw).digest()
-        digest1 = hashlib.sha1(raw).digest()
         # Flat file / INF uses SPC_CAB_DATA (1.3.6.1.4.1.311.2.1.25) with empty SpcLink
         spc_data = der_seq(
             der_oid(OID_SPC_CAB_DATA),
             der_ctx(2, der_ctx(0, b"", constructed=False), constructed=True),
         )
         member_info2 = der_ctx(2, b"", constructed=False)
-        sip_guid = "{DE351A42-8E59-11D0-8C47-00C04FC295EE}"
 
     digest_info = der_seq(
         der_seq(der_oid(OID_SHA256), der_null()),
@@ -227,10 +223,6 @@ def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
     attr_memberinfo2 = der_seq(
         der_oid(OID_CAT_MEMBERINFO2),
         der_set(member_info2),
-    )
-    attr_memberinfo = der_seq(
-        der_oid(OID_CAT_MEMBERINFO),
-        der_set(der_seq(der_bmpstring(sip_guid), der_int(0x200))),
     )
     attr_indirect = der_seq(
         der_oid(OID_SPC_INDIRECT_DATA),
@@ -243,14 +235,9 @@ def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
 
     entry_sha256 = der_seq(
         der_octet(digest256),
-        der_set(attr_memberinfo2, attr_memberinfo, attr_indirect, attr_file),
+        der_set(attr_memberinfo2, attr_indirect, attr_file),
     )
-    # Inf2Cat v2 also emits a 20-byte SHA-1 index stub with CAT_MEMBERINFO2 for legacy lookup callers
-    entry_sha1 = der_seq(
-        der_octet(digest1),
-        der_set(attr_memberinfo2),
-    )
-    return [(digest256, entry_sha256), (digest1, entry_sha1)]
+    return [(digest256, entry_sha256)]
 
 
 def build_and_sign_catalog(
@@ -259,8 +246,10 @@ def build_and_sign_catalog(
     cert_pem: Path,
     key_pem: Path,
     out_cat: Path,
+    ca_cert_pem: Path | None = None,
 ) -> None:
     """Build and Authenticode-sign a genuine PKCS#7 Windows Security Catalog v2 (.cat) file."""
+    verify_ca = ca_cert_pem if ca_cert_pem is not None else cert_pem
     member_pairs: list[tuple[bytes, bytes]] = []
     for p, is_pe in files:
         member_pairs.extend(_build_member_entries(p, is_pe))
@@ -333,11 +322,11 @@ def build_and_sign_catalog(
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        # Verify catalog PKCS#7 signature + authenticatedAttributes
+        # Verify catalog PKCS#7 signature + authenticatedAttributes against Root CA
         subprocess.run(
             [
                 "osslsigncode", "verify",
-                "-CAfile", str(cert_pem),
+                "-CAfile", str(verify_ca),
                 "-in", str(out_cat),
             ],
             check=True,
@@ -349,7 +338,7 @@ def build_and_sign_catalog(
                 subprocess.run(
                     [
                         "osslsigncode", "verify",
-                        "-CAfile", str(cert_pem),
+                        "-CAfile", str(verify_ca),
                         "-catalog", str(out_cat),
                         "-in", str(p),
                     ],

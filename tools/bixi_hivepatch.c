@@ -353,33 +353,58 @@ static int inject_cert_into_store(hive_h *h, hive_node_h sys_certs, const char *
     return 0;
 }
 
-static int cmd_inject_cert(const char *sw_path, const char *thumb, const char *blob_path) {
+static uint8_t *read_blob_file(const char *blob_path, size_t *out_len) {
     FILE *fp = fopen(blob_path, "rb");
     if (!fp) {
         fprintf(stderr, "[ERROR] Cannot open blob '%s': %s\n", blob_path, strerror(errno));
-        return 1;
+        return NULL;
     }
     fseek(fp, 0, SEEK_END);
     long fsz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (fsz <= 0 || fsz > 65536) {
-        fprintf(stderr, "[ERROR] Invalid blob size %ld\n", fsz);
+        fprintf(stderr, "[ERROR] Invalid blob size %ld for '%s'\n", fsz, blob_path);
         fclose(fp);
-        return 1;
+        return NULL;
     }
     uint8_t *blob = (uint8_t *)malloc((size_t)fsz);
     if (!blob || fread(blob, 1, (size_t)fsz, fp) != (size_t)fsz) {
-        fprintf(stderr, "[ERROR] Failed reading blob\n");
+        fprintf(stderr, "[ERROR] Failed reading blob '%s'\n", blob_path);
         free(blob);
         fclose(fp);
-        return 1;
+        return NULL;
     }
     fclose(fp);
+    *out_len = (size_t)fsz;
+    return blob;
+}
+
+static int cmd_inject_cert(const char *sw_path,
+                           const char *root_thumb, const char *root_blob_path,
+                           const char *pub_thumb,  const char *pub_blob_path)
+{
+    size_t root_len = 0, pub_len = 0;
+    uint8_t *root_blob = read_blob_file(root_blob_path, &root_len);
+    if (!root_blob) return 1;
+
+    uint8_t *pub_blob = NULL;
+    if (pub_thumb && pub_blob_path) {
+        pub_blob = read_blob_file(pub_blob_path, &pub_len);
+        if (!pub_blob) {
+            free(root_blob);
+            return 1;
+        }
+    } else {
+        pub_thumb = root_thumb;
+        pub_blob  = root_blob;
+        pub_len   = root_len;
+    }
 
     hive_h *h = hivex_open(sw_path, HIVEX_OPEN_WRITE);
     if (!h) {
         fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sw_path, strerror(errno));
-        free(blob);
+        if (pub_blob != root_blob) free(pub_blob);
+        free(root_blob);
         return 1;
     }
 
@@ -394,12 +419,12 @@ static int cmd_inject_cert(const char *sw_path, const char *thumb, const char *b
     if (!sc || !ec || !pol_sc) {
         rc = 1;
     } else {
-        rc |= inject_cert_into_store(h, sc, "ROOT", thumb, blob, (size_t)fsz);
-        rc |= inject_cert_into_store(h, sc, "TrustedPublisher", thumb, blob, (size_t)fsz);
-        rc |= inject_cert_into_store(h, ec, "ROOT", thumb, blob, (size_t)fsz);
-        rc |= inject_cert_into_store(h, ec, "TrustedPublisher", thumb, blob, (size_t)fsz);
-        rc |= inject_cert_into_store(h, pol_sc, "ROOT", thumb, blob, (size_t)fsz);
-        rc |= inject_cert_into_store(h, pol_sc, "TrustedPublisher", thumb, blob, (size_t)fsz);
+        rc |= inject_cert_into_store(h, sc,     "ROOT",             root_thumb, root_blob, root_len);
+        rc |= inject_cert_into_store(h, sc,     "TrustedPublisher", pub_thumb,  pub_blob,  pub_len);
+        rc |= inject_cert_into_store(h, ec,     "ROOT",             root_thumb, root_blob, root_len);
+        rc |= inject_cert_into_store(h, ec,     "TrustedPublisher", pub_thumb,  pub_blob,  pub_len);
+        rc |= inject_cert_into_store(h, pol_sc, "ROOT",             root_thumb, root_blob, root_len);
+        rc |= inject_cert_into_store(h, pol_sc, "TrustedPublisher", pub_thumb,  pub_blob,  pub_len);
     }
 
     if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
@@ -407,7 +432,8 @@ static int cmd_inject_cert(const char *sw_path, const char *thumb, const char *b
         rc = 1;
     }
     hivex_close(h);
-    free(blob);
+    if (pub_blob != root_blob) free(pub_blob);
+    free(root_blob);
     return rc ? 1 : 0;
 }
 
@@ -563,6 +589,77 @@ static int cmd_make_os_bcd(const char *bcd_path, const char *disk_hex,
     return rc ? 1 : 0;
 }
 
+static int prepend_disk_upper_filter(hive_h *h, hive_node_h disk_cls) {
+    const char *items[32];
+    char *owned[32];
+    size_t cnt = 0;
+    size_t owned_cnt = 0;
+    int has_partmgr = 0;
+
+    items[cnt++] = "BixiEspFix";
+
+    hive_value_h existing_val = hivex_node_get_value(h, disk_cls, "UpperFilters");
+    if (existing_val != 0) {
+        char **old = hivex_value_multiple_strings(h, existing_val);
+        if (old) {
+            for (size_t i = 0; old[i] != NULL; i++) {
+                if (old[i][0] == '\0' || strcasecmp(old[i], "BixiEspFix") == 0) {
+                    free(old[i]);
+                    continue;
+                }
+                if (strcasecmp(old[i], "partmgr") == 0) {
+                    has_partmgr = 1;
+                }
+                if (cnt < 30) {
+                    items[cnt++] = old[i];
+                    owned[owned_cnt++] = old[i];
+                } else {
+                    free(old[i]);
+                }
+            }
+            free(old);
+        }
+    }
+
+    if (!has_partmgr) {
+        items[cnt++] = "partmgr";
+    }
+
+    size_t total_wchars = 1; /* final list-terminating NUL */
+    for (size_t i = 0; i < cnt; i++) {
+        total_wchars += strlen(items[i]) + 1;
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(total_wchars, 2);
+    if (!buf) {
+        for (size_t i = 0; i < owned_cnt; i++) free(owned[i]);
+        return -1;
+    }
+
+    size_t pos = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        const char *s = items[i];
+        size_t slen = strlen(s);
+        for (size_t j = 0; j < slen; j++) {
+            buf[pos * 2] = (uint8_t)s[j];
+            pos++;
+        }
+        pos++; /* string-terminating NUL */
+    }
+    /* final list-terminating NUL is already zeroed by calloc */
+
+    hive_set_value v;
+    v.key = (char *)"UpperFilters";
+    v.t = hive_t_REG_MULTI_SZ;
+    v.len = total_wchars * 2;
+    v.value = (char *)buf;
+    int rc = hivex_node_set_value(h, disk_cls, &v, 0) == 0 ? 0 : -1;
+
+    free(buf);
+    for (size_t i = 0; i < owned_cnt; i++) free(owned[i]);
+    return rc;
+}
+
 static int cmd_prep_system(const char *sys_path) {
     hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
     if (!h) {
@@ -574,14 +671,17 @@ static int cmd_prep_system(const char *sys_path) {
     if (!cs) cs = ensure_child(h, root, "ControlSet001");
 
     int rc = 0;
-    hive_node_h ctrl = cs ? ensure_child(h, cs, "Control") : 0;
-    hive_node_h pwr  = ctrl ? ensure_child(h, ctrl, "Power") : 0;
-    hive_node_h crsh = ctrl ? ensure_child(h, ctrl, "CrashControl") : 0;
-    hive_node_h bde  = ctrl ? ensure_child(h, ctrl, "BitLocker") : 0;
-    hive_node_h svcs = cs ? ensure_child(h, cs, "Services") : 0;
-    hive_node_h ufs  = svcs ? ensure_child(h, svcs, "BixiUfsAdapt") : 0;
+    hive_node_h ctrl     = cs ? ensure_child(h, cs, "Control") : 0;
+    hive_node_h pwr      = ctrl ? ensure_child(h, ctrl, "Power") : 0;
+    hive_node_h crsh     = ctrl ? ensure_child(h, ctrl, "CrashControl") : 0;
+    hive_node_h bde      = ctrl ? ensure_child(h, ctrl, "BitLocker") : 0;
+    hive_node_h cls_root = ctrl ? ensure_child(h, ctrl, "Class") : 0;
+    hive_node_h disk_cls = cls_root ? ensure_child(h, cls_root, "{4d36e967-e325-11ce-bfc1-08002be10318}") : 0;
+    hive_node_h svcs     = cs ? ensure_child(h, cs, "Services") : 0;
+    hive_node_h ufs      = svcs ? ensure_child(h, svcs, "BixiUfsAdapt") : 0;
+    hive_node_h espf     = svcs ? ensure_child(h, svcs, "BixiEspFix") : 0;
 
-    if (!pwr || !crsh || !bde || !ufs) {
+    if (!pwr || !crsh || !bde || !disk_cls || !ufs || !espf) {
         rc = 1;
     } else {
         rc |= set_dword(h, pwr, "HibernateEnabled", 0);
@@ -597,6 +697,15 @@ static int cmd_prep_system(const char *sys_path) {
         rc |= set_dword(h, ufs, "ErrorControl", 0);  /* SERVICE_ERROR_IGNORE */
         rc |= set_utf16_str(h, ufs, "ImagePath", hive_t_REG_EXPAND_SZ, "System32\\drivers\\BixiUfsAdapt.sys");
         rc |= set_utf16_str(h, ufs, "DisplayName", hive_t_REG_SZ, "bixi-woa UFS 4.0 HS-Gear5 Link Equalization");
+
+        /* BOOT_START zero-disk-write in-RAM win_esp GPT Type GUID filter positioned below partmgr.sys */
+        rc |= set_dword(h, espf, "Type", 1);          /* SERVICE_KERNEL_DRIVER */
+        rc |= set_dword(h, espf, "Start", 0);         /* SERVICE_BOOT_START */
+        rc |= set_dword(h, espf, "ErrorControl", 0);  /* SERVICE_ERROR_IGNORE */
+        rc |= set_utf16_str(h, espf, "Group", hive_t_REG_SZ, "System Bus Extender");
+        rc |= set_utf16_str(h, espf, "ImagePath", hive_t_REG_EXPAND_SZ, "System32\\drivers\\BixiEspFix.sys");
+        rc |= set_utf16_str(h, espf, "DisplayName", hive_t_REG_SZ, "bixi-woa Zero-Write In-RAM ESP Type GUID Filter");
+        rc |= prepend_disk_upper_filter(h, disk_cls);
     }
 
     if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
@@ -605,7 +714,7 @@ static int cmd_prep_system(const char *sys_path) {
     }
     hivex_close(h);
     if (rc == 0) {
-        printf("  [OK] Configured SYSTEM hive (Hibernate=0, BitLockerOff=1, CrashControl, BixiUfsAdapt=SYSTEM_START)\n");
+        printf("  [OK] Configured SYSTEM hive (Hibernate=0, BitLockerOff=1, BixiEspFix=BOOT_START<partmgr, BixiUfsAdapt=SYSTEM_START)\n");
     }
     return rc ? 1 : 0;
 }
@@ -825,7 +934,10 @@ int main(int argc, char **argv) {
         return cmd_patch_bcd(argv[2]);
     }
     if (argc == 5 && strcmp(argv[1], "inject-cert") == 0) {
-        return cmd_inject_cert(argv[2], argv[3], argv[4]);
+        return cmd_inject_cert(argv[2], argv[3], argv[4], NULL, NULL);
+    }
+    if (argc == 7 && strcmp(argv[1], "inject-cert") == 0) {
+        return cmd_inject_cert(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
     if ((argc == 6 || argc == 7) && strcmp(argv[1], "make-os-bcd") == 0) {
         const char *loc = (argc == 7) ? argv[6] : "en-US";
@@ -842,7 +954,7 @@ int main(int argc, char **argv) {
             "Usage:\n"
             "  %s patch-bcd <BCD>\n"
             "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
-            "  %s inject-cert <SOFTWARE> <SHA1_THUMB> <regblob>\n"
+            "  %s inject-cert <SOFTWARE> <ROOT_SHA1> <root_regblob> [<PUB_SHA1> <pub_regblob>]\n"
             "  %s prep-system <SYSTEM>\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
             argv[0], argv[0], argv[0], argv[0], argv[0]);
