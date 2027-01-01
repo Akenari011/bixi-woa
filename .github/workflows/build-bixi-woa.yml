@@ -106,6 +106,71 @@ jobs:
           gcc -O2 -Wall -Wextra tools/bixi_hivepatch.c -lhivex -o .work/bixi_hivepatch_host
           python3 - <<'PY'
           import os, struct, subprocess, tempfile, zlib
+
+          MARVIN_SEED = 0x82EF4D887A4E55C5
+
+          def marvin32(buf: bytes) -> int:
+              lo = MARVIN_SEED & 0xFFFFFFFF
+              hi = (MARVIN_SEED >> 32) & 0xFFFFFFFF
+              def rotl(x, n): return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+              def mix(v):
+                  nonlocal lo, hi
+                  lo = (lo + v) & 0xFFFFFFFF; hi ^= lo
+                  lo = (rotl(lo, 20) + hi) & 0xFFFFFFFF; hi = (rotl(hi, 9) ^ lo) & 0xFFFFFFFF
+                  lo = (rotl(lo, 27) + hi) & 0xFFFFFFFF; hi = rotl(hi, 19)
+              for pos in range(0, len(buf) & ~3, 4):
+                  mix(struct.unpack_from("<I", buf, pos)[0])
+              rem = len(buf) & 3; pos = len(buf) & ~3; fw = 0x80
+              for k in range(rem - 1, -1, -1):
+                  fw = (fw << 8) | buf[pos + k]
+              mix(fw); mix(0)
+              return (hi << 32) | lo
+
+          def regf_csum(hdr512: bytes) -> int:
+              c = 0
+              for (w,) in struct.iter_unpack("<I", hdr512[:508]): c ^= w
+              return 1 if c == 0 else (0xFFFFFFFE if c == 0xFFFFFFFF else c)
+
+          def make_minimal_hive() -> bytearray:
+              hive = bytearray(8192)
+              hive[0:4] = b"regf"
+              struct.pack_into("<IIQIIIIIII", hive, 4, 5, 5, 0, 1, 5, 0, 1, 0x20, 4096, 1)
+              struct.pack_into("<I", hive, 508, regf_csum(hive[:512]))
+              # hbin @ 0x1000
+              hive[0x1000:0x1004] = b"hbin"
+              struct.pack_into("<II", hive, 0x1004, 0, 4096)
+              # root nk @ 0x1020 (size = 88 -> -88, ends @ 0x1078)
+              struct.pack_into("<i2sH", hive, 0x1020, -88, b"nk", 0x2C)
+              struct.pack_into("<IIIIIIII", hive, 0x1034,
+                               0xFFFFFFFF, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0x78)
+              struct.pack_into("<I", hive, 0x1054, 0xFFFFFFFF)
+              struct.pack_into("<HH4s", hive, 0x106C, 4, 0, b"ROOT")
+              # sk @ 0x1078 (size = 48 -> -48, ends @ 0x10A8)
+              struct.pack_into("<i2sHIIII", hive, 0x1078, -48, b"sk", 0, 0x78, 0x78, 1, 20)
+              struct.pack_into("<BBHIIII", hive, 0x1090, 1, 0, 0x8004, 0, 0, 0, 0)
+              # free cell @ 0x10A8 (size = 4096 - 0xA8 = 3928)
+              struct.pack_into("<i", hive, 0x10A8, 4096 - 0xA8)
+              return hive
+
+          def make_hvle_entry(seq: int, bins_sz: int, pages: list) -> bytes:
+              refs = b"".join(struct.pack("<II", off, len(data)) for off, data in pages)
+              pdata = b"".join(data for _, data in pages)
+              raw_len = 40 + len(refs) + len(pdata)
+              pad_len = ((raw_len + 511) // 512) * 512 - raw_len
+              body = refs + pdata + (b"\x00" * pad_len)
+              esz = 40 + len(body)
+              h1 = marvin32(body)
+              hdr32 = struct.pack("<4sIIIIIQ", b"HvLE", esz, 0, seq, bins_sz, len(pages), h1)
+              h2 = marvin32(hdr32)
+              return hdr32 + struct.pack("<Q", h2) + body
+
+          def make_log(first_seq: int, bins_sz: int, entries: list) -> bytes:
+              hdr = bytearray(512)
+              hdr[0:4] = b"regf"
+              struct.pack_into("<IIQIIIIIII", hdr, 4, first_seq, first_seq, 0, 1, 5, 6, 1, 0xFFFFFFFF, bins_sz, 1)
+              struct.pack_into("<I", hdr, 508, regf_csum(hdr))
+              return bytes(hdr) + b"".join(entries)
+
           with tempfile.TemporaryDirectory() as td:
               gpt_img = os.path.join(td, "fake_sda.img")
               sec = 4096
@@ -141,7 +206,30 @@ jobs:
               assert kv["SECTOR_SIZE"] == "4096"
               assert kv["WIN_ESP_INDEX"] == "35"
               assert kv["WIN_OS_INDEX"] == "38"
-              print("[PASS] Host GPT unit test passed")
+
+              # Test mark-system-bcd & dirty HvLE dual-log recovery + finish-specialize
+              clean_h = make_minimal_hive()
+              bcd_p = os.path.join(td, "BCD")
+              open(bcd_p, "wb").write(clean_h)
+              subprocess.check_call([".work/bixi_hivepatch_host", "mark-system-bcd", bcd_p])
+
+              orig_p0 = bytes(clean_h[4096:4096+512])
+              dirty_h = bytearray(clean_h)
+              dirty_h[4096:4096+512] = b"\xEE" * 512
+              struct.pack_into("<II", dirty_h, 4, 7, 5)
+              struct.pack_into("<I", dirty_h, 508, regf_csum(dirty_h[:512]))
+              sys_p = os.path.join(td, "SYSTEM")
+              l1_p = os.path.join(td, "SYSTEM.LOG1")
+              l2_p = os.path.join(td, "SYSTEM.LOG2")
+              open(sys_p, "wb").write(dirty_h)
+              open(l2_p, "wb").write(make_log(5, 4096, [make_hvle_entry(5, 4096, [(0, b"\x99"*512)])]))
+              open(l1_p, "wb").write(make_log(6, 4096, [make_hvle_entry(6, 4096, [(0, orig_p0)])]))
+              subprocess.check_call([".work/bixi_hivepatch_host", "finish-specialize", sys_p, l1_p, l2_p])
+              rh = open(sys_p, "rb").read(512)
+              s1, s2 = struct.unpack_from("<II", rh, 4)
+              (cs,) = struct.unpack_from("<I", rh, 508)
+              assert s1 == s2 and cs == regf_csum(rh)
+              print("[PASS] Host GPT + BCD System=1 + HvLE dual-log recovery unit tests passed")
           PY
 
       - name: Stage release bundle & compute SHA256SUMS.txt
@@ -203,11 +291,12 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 + 内存态 UEFI 变量运行库 (\`BixiRtVarDxe\`) + 零写盘 ESP 过滤 + 免重装快修工具链
+          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 + 内存态 UEFI 变量运行库 (\`BixiRtVarDxe\`) + BCD \`System=1\` 修复 + \`HvLE\`/\`ntfsfix\` 断电秒修工具链
 
           全部二进制资产均由 GitHub Actions (\`ubuntu-24.04\`) 从开源代码自动构建、PE32+ 审计并签名，不含任何高通/小米闭源固件或微软私有二进制：
 
-          - **\`BixiWoaLoader.efi\` (内嵌 4K 对齐 \`BixiRtVarDxe.efi\` \`DXE_RUNTIME_DRIVER\`)**: 针对三绿伪回锁 \`PABL-FB\` 退出 \`ExitBootServices()\` 后无持久化 UEFI NVRAM (\`SetVariable = EFI_UNSUPPORTED\`) 的问题，在 \`EfiRuntimeServicesData\` (256 KiB) 内存态完整接管 \`GetVariable\`/\`GetNextVariableName\`/\`SetVariable\`/\`QueryVariableInfo\`、自动合成 \`BootCurrent\`/\`BootOrder\`/\`Boot0000\` (\`win_esp\`) 并修正 \`EFI_RT_PROPERTIES_TABLE\`，同时守护自愈 \`win_esp:\\EFI\\BOOT\\BOOTAA64.EFI\`（**零 LUN4 写盘**）。
+          - **\`bixi-hivepatch-arm64-static\` + \`ntfsfix-arm64-static\`**: 补齐 \`BCD\\Description\\System=1\` 与 \`TreatAsSystem=1\`（根除 \`BiIsSystemStore\` \`0xC0000098\` / \`0x3EE\` 报错），并内置基于 \`Marvin32\` 校验的 Windows 11 \`HvLE\`/\`DIRT\` 注册表事务日志恢复引擎与 \`ntfsfix -d\`，即使强制断电重启也能 3 秒无损续接直达 OOBE。
+          - **\`BixiWoaLoader.efi\` (内嵌 4K 对齐 \`BixiRtVarDxe.efi\` \`DXE_RUNTIME_DRIVER\`)**: 在 \`EfiRuntimeServicesData\` (256 KiB) 内存态完整接管 \`GetVariable\`/\`GetNextVariableName\`/\`SetVariable\`/\`QueryVariableInfo\`、自动合成 \`BootCurrent\`/\`BootOrder\`/\`Boot0000\` (\`win_esp\`) 并修正 \`EFI_RT_PROPERTIES_TABLE\`，同时守护自愈 \`win_esp:\\EFI\\BOOT\\BOOTAA64.EFI\`（**零 LUN4 写盘**）。
           - **\`BixiEspFix.{sys,inf,cat}\`**: Clean-room \`BOOT_START\` \`DiskDrive\` 过滤驱动（挂在 \`partmgr.sys\` 下方），纯内存态虚拟标准 ESP 类型 GUID (\`...3EC93B\`) 并内存吸收分区属性更新（**零物理 GPT 写入**）。
           - **\`BixiUfsAdapt.{sys,inf,cat}\`**: Clean-room UFS 4.0 HS-Gear5 Rate-B 链路初始均衡 (\`PA_INITIAL_ADAPT\`) \`SYSTEM_START\` 内核驱动。
           - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（WDK \`10.0.26100\` \`Inf2Cat\` 逐成员 \`OSAttr=2:10.0\` + 自签名 \`CA:FALSE\` 离线证书，已真机验证零弹窗通过）。

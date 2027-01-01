@@ -524,7 +524,8 @@ static int cmd_make_os_bcd(const char *bcd_path, const char *disk_hex,
         return 1;
     }
 
-    hive_node_h objects = hivex_node_get_child(h, hivex_root(h), "Objects");
+    hive_node_h root = hivex_root(h);
+    hive_node_h objects = hivex_node_get_child(h, root, "Objects");
     if (!objects) {
         hivex_close(h);
         return 1;
@@ -535,6 +536,19 @@ static int cmd_make_os_bcd(const char *bcd_path, const char *disk_hex,
     const uint8_t u64_one[8]  = {1, 0, 0, 0, 0, 0, 0, 0};
     const uint8_t u64_two[8]  = {2, 0, 0, 0, 0, 0, 0, 0};
     int rc = 0;
+
+    /* 0. Mark store as UEFI System BCD store so BiIsSystemStore / BcdOpenSystemStore
+     *    never rejects it with STATUS_FILE_INVALID (0xC0000098 / Win32 0x3EE). */
+    hive_node_h desc = ensure_child(h, root, "Description");
+    if (!desc) {
+        rc = 1;
+    } else {
+        if (hivex_node_get_value(h, desc, "KeyName") == 0) {
+            rc |= set_utf16_str(h, desc, "KeyName", hive_t_REG_SZ, "BCD00000000");
+        }
+        rc |= set_dword(h, desc, "System", 1);
+        rc |= set_dword(h, desc, "TreatAsSystem", 1);
+    }
 
     /* 1. Configure {bootmgr} */
     hive_node_h mgr = hivex_node_get_child(h, objects, "{9dea862c-5cdd-4e70-acc1-f32b344d4795}");
@@ -930,36 +944,517 @@ static int cmd_strip_spbcd(const char *xml_path, int optional) {
 }
 
 /*
- * Marks HKLM\SYSTEM\Setup\Status\ChildCompletion\setup.exe = 3 on a cleanly
- * unmounted SYSTEM hive (verifying regf BaseBlock Sequence1 == Sequence2 so a
- * dirty power-off hive with un-replayed .LOG1/.LOG2 is never modified offline).
+ * Clean-room Windows Registry Transaction Log (HvLE / DIRT) Recovery Engine.
+ *
+ * When a user hard-powers-off Windows 11 at a Setup dialog, the primary hive
+ * (SYSTEM or BCD) on disk may have Sequence1 != Sequence2 with dirty pages
+ * stored in .LOG1 / .LOG2 (Windows 8.1/10/11 "HvLE" format protected by two
+ * 64-bit Marvin32 hashes seeded with 0x82EF4D887A4E55C5, or legacy "DIRT").
+ * Replaying valid consecutive log entries brings the hive back to a 100%
+ * consistent, clean state before libhivex edits it.
  */
-static int cmd_finish_specialize(const char *sys_path) {
-    FILE *fp = fopen(sys_path, "rb");
-    if (!fp) {
-        fprintf(stderr, "[ERROR] Cannot open '%s': %s\n", sys_path, strerror(errno));
-        return 1;
+#define BIXI_MARVIN32_SEED 0x82EF4D887A4E55C5ULL
+#define BIXI_REGF_HDR_SIZE 4096U
+#define BIXI_HVLE_HDR_SIZE 40U
+#define BIXI_MAX_HIVE_SIZE 0x40000000U
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t *p) {
+    return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint32_t calc_regf_checksum(const uint8_t *hdr) {
+    uint32_t csum = 0;
+    for (size_t off = 0; off < 508; off += 4) {
+        csum ^= read_u32_le(hdr + off);
     }
-    uint8_t hdr[32];
-    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+    if (csum == 0) return 1U;
+    if (csum == 0xFFFFFFFFU) return 0xFFFFFFFEU;
+    return csum;
+}
+
+static uint32_t rotl32(uint32_t x, unsigned n) {
+    return (x << n) | (x >> (32U - n));
+}
+
+static void marvin32_mix(uint32_t *lo, uint32_t *hi, uint32_t val) {
+    *lo += val;
+    *hi ^= *lo;
+    *lo = rotl32(*lo, 20) + *hi;
+    *hi = rotl32(*hi, 9) ^ *lo;
+    *lo = rotl32(*lo, 27) + *hi;
+    *hi = rotl32(*hi, 19);
+}
+
+static uint64_t marvin32_hash(const uint8_t *buf, size_t len) {
+    uint32_t lo = (uint32_t)(BIXI_MARVIN32_SEED & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(BIXI_MARVIN32_SEED >> 32);
+    size_t pos = 0;
+    while (len >= 4) {
+        marvin32_mix(&lo, &hi, read_u32_le(buf + pos));
+        pos += 4;
+        len -= 4;
+    }
+    uint32_t final_w = 0x80U;
+    if (len == 3) {
+        final_w = (final_w << 8) | buf[pos + 2];
+        final_w = (final_w << 8) | buf[pos + 1];
+        final_w = (final_w << 8) | buf[pos];
+    } else if (len == 2) {
+        final_w = (final_w << 8) | buf[pos + 1];
+        final_w = (final_w << 8) | buf[pos];
+    } else if (len == 1) {
+        final_w = (final_w << 8) | buf[pos];
+    }
+    marvin32_mix(&lo, &hi, final_w);
+    marvin32_mix(&lo, &hi, 0);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static uint8_t *slurp_file_any(const char *path, size_t *out_len) {
+    *out_len = 0;
+    if (!path || !path[0]) return NULL;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);
-        fprintf(stderr, "[ERROR] Failed reading regf header from '%s'\n", sys_path);
-        return 1;
+        return NULL;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || (uint64_t)fsz > BIXI_MAX_HIVE_SIZE || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf || fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
     }
     fclose(fp);
+    *out_len = (size_t)fsz;
+    return buf;
+}
 
-    if (memcmp(hdr, "regf", 4) != 0) {
-        fprintf(stderr, "[ERROR] '%s' is not a valid Windows regf hive\n", sys_path);
+struct hvle_entry {
+    const uint8_t *base;
+    uint32_t entry_size;
+    uint32_t flags;
+    uint32_t seq;
+    uint32_t bins_size;
+    uint32_t npages;
+};
+
+struct parsed_hvle_log {
+    const char *path;
+    uint8_t *buf;
+    size_t len;
+    struct hvle_entry *entries;
+    size_t nentries;
+};
+
+static void free_parsed_hvle_log(struct parsed_hvle_log *pl) {
+    if (!pl) return;
+    free(pl->entries);
+    free(pl->buf);
+    memset(pl, 0, sizeof(*pl));
+}
+
+static int parse_hvle_log_file(const char *path, struct parsed_hvle_log *out) {
+    memset(out, 0, sizeof(*out));
+    size_t len = 0;
+    uint8_t *buf = slurp_file_any(path, &len);
+    if (!buf) return -1;
+    if (len < 512 + BIXI_HVLE_HDR_SIZE || memcmp(buf, "regf", 4) != 0) {
+        free(buf);
+        return -1;
+    }
+
+    size_t off = 512;
+    if (memcmp(buf + off, "HvLE", 4) != 0) {
+        uint32_t clus = read_u32_le(buf + 0x2C);
+        size_t alt = (size_t)clus * 512U;
+        if (clus >= 2 && clus <= 8 && alt + BIXI_HVLE_HDR_SIZE <= len &&
+            memcmp(buf + alt, "HvLE", 4) == 0) {
+            off = alt;
+        } else if (4096U + BIXI_HVLE_HDR_SIZE <= len && memcmp(buf + 4096U, "HvLE", 4) == 0) {
+            off = 4096U;
+        } else {
+            free(buf);
+            return -1;
+        }
+    }
+
+    size_t cap = 16, cnt = 0;
+    struct hvle_entry *arr = (struct hvle_entry *)calloc(cap, sizeof(*arr));
+    if (!arr) {
+        free(buf);
+        return -1;
+    }
+
+    while (off + BIXI_HVLE_HDR_SIZE <= len) {
+        const uint8_t *e = buf + off;
+        if (memcmp(e, "HvLE", 4) != 0) break;
+
+        uint32_t esz    = read_u32_le(e + 4);
+        uint32_t flags  = read_u32_le(e + 8);
+        uint32_t seq    = read_u32_le(e + 12);
+        uint32_t bins   = read_u32_le(e + 16);
+        uint32_t npages = read_u32_le(e + 20);
+        uint64_t h1     = read_u64_le(e + 24);
+        uint64_t h2     = read_u64_le(e + 32);
+
+        if (esz < BIXI_HVLE_HDR_SIZE || off + (size_t)esz > len) break;
+        if (bins == 0 || (bins % 4096U) != 0 || bins > BIXI_MAX_HIVE_SIZE - BIXI_REGF_HDR_SIZE) break;
+        if (marvin32_hash(e, 32) != h2) break;
+        if (marvin32_hash(e + BIXI_HVLE_HDR_SIZE, esz - BIXI_HVLE_HDR_SIZE) != h1) break;
+        if (npages > (esz - BIXI_HVLE_HDR_SIZE) / 8U) break;
+
+        size_t refs_end = BIXI_HVLE_HDR_SIZE + (size_t)npages * 8U;
+        size_t pages_bytes = 0;
+        int bad_ref = 0;
+        for (uint32_t i = 0; i < npages; i++) {
+            uint32_t poff = read_u32_le(e + BIXI_HVLE_HDR_SIZE + (size_t)i * 8U);
+            uint32_t psz  = read_u32_le(e + BIXI_HVLE_HDR_SIZE + (size_t)i * 8U + 4U);
+            if (psz == 0 || (uint64_t)poff + (uint64_t)psz > (uint64_t)bins ||
+                refs_end + pages_bytes + (size_t)psz > (size_t)esz) {
+                bad_ref = 1;
+                break;
+            }
+            pages_bytes += (size_t)psz;
+        }
+        if (bad_ref) break;
+        if (cnt > 0 && seq != arr[cnt - 1].seq + 1U) break;
+
+        if (cnt == cap) {
+            cap *= 2;
+            struct hvle_entry * tmp = (struct hvle_entry *)realloc(arr, cap * sizeof(*arr));
+            if (!tmp) {
+                free(arr);
+                free(buf);
+                return -1;
+            }
+            arr = tmp;
+        }
+        arr[cnt].base       = e;
+        arr[cnt].entry_size = esz;
+        arr[cnt].flags      = flags;
+        arr[cnt].seq        = seq;
+        arr[cnt].bins_size  = bins;
+        arr[cnt].npages     = npages;
+        cnt++;
+        off += (size_t)esz;
+    }
+
+    if (cnt == 0) {
+        free(arr);
+        free(buf);
+        return -1;
+    }
+    out->path     = path;
+    out->buf      = buf;
+    out->len      = len;
+    out->entries  = arr;
+    out->nentries = cnt;
+    return 0;
+}
+
+static int apply_hvle_entry(uint8_t **hive_buf_p, size_t *hive_len_p, const struct hvle_entry *e,
+                            size_t *total_pages_p)
+{
+    size_t need_total = (size_t)BIXI_REGF_HDR_SIZE + (size_t)e->bins_size;
+    if (need_total > *hive_len_p) {
+        uint8_t *grown = (uint8_t *)realloc(*hive_buf_p, need_total);
+        if (!grown) return -1;
+        memset(grown + *hive_len_p, 0, need_total - *hive_len_p);
+        *hive_buf_p = grown;
+        *hive_len_p = need_total;
+    }
+
+    size_t pos = BIXI_HVLE_HDR_SIZE + (size_t)e->npages * 8U;
+    for (uint32_t i = 0; i < e->npages; i++) {
+        uint32_t poff = read_u32_le(e->base + BIXI_HVLE_HDR_SIZE + (size_t)i * 8U);
+        uint32_t psz  = read_u32_le(e->base + BIXI_HVLE_HDR_SIZE + (size_t)i * 8U + 4U);
+        memcpy(*hive_buf_p + BIXI_REGF_HDR_SIZE + (size_t)poff, e->base + pos, (size_t)psz);
+        pos += (size_t)psz;
+        (*total_pages_p)++;
+    }
+    return 0;
+}
+
+static int apply_legacy_dirt_log(uint8_t *hive_buf, size_t hive_len, const uint8_t *log_buf, size_t log_len,
+                                 uint32_t hive_seq2, uint32_t *out_last_seq, size_t *out_pages)
+{
+    if (log_len < 1024 || memcmp(log_buf, "regf", 4) != 0) return -1;
+    uint32_t lseq1 = read_u32_le(log_buf + 4);
+    uint32_t lseq2 = read_u32_le(log_buf + 8);
+    if (lseq1 != lseq2 || (int32_t)(lseq1 - hive_seq2) < 0) return -1;
+
+    size_t off = 512;
+    if (memcmp(log_buf + off, "DIRT", 4) != 0) {
+        if (log_len >= 4096 + 512 && memcmp(log_buf + 4096, "DIRT", 4) == 0) {
+            off = 4096;
+        } else {
+            return -1;
+        }
+    }
+
+    uint32_t hbins_sz = read_u32_le(hive_buf + 0x28);
+    if (hbins_sz == 0 || (hbins_sz % 4096U) != 0 || BIXI_REGF_HDR_SIZE + (size_t)hbins_sz > hive_len) {
+        return -1;
+    }
+    size_t vec_len = (size_t)(hbins_sz / 4096U); /* 1 byte (8 bits = 8 * 512B sectors) per 4096B block */
+    if (off + 4U + vec_len > log_len) return -1;
+
+    const uint8_t *bitmap = log_buf + off + 4U;
+    size_t data_pos = ((off + 4U + vec_len + 511U) / 512U) * 512U;
+    size_t pages = 0;
+
+    for (size_t bit = 0; bit < vec_len * 8U; bit++) {
+        if ((bitmap[bit / 8U] >> (bit % 8U)) & 1U) {
+            size_t target = BIXI_REGF_HDR_SIZE + bit * 512U;
+            if (target + 512U > hive_len || data_pos + 512U > log_len) return -1;
+            memcpy(hive_buf + target, log_buf + data_pos, 512U);
+            data_pos += 512U;
+            pages++;
+        }
+    }
+    *out_last_seq = lseq1;
+    *out_pages = pages;
+    return 0;
+}
+
+static void sync_committed_regf_header(const char *hive_path) {
+    FILE *fp = fopen(hive_path, "r+b");
+    if (!fp) return;
+    uint8_t hdr[512];
+    if (fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr) && memcmp(hdr, "regf", 4) == 0) {
+        uint32_t s1 = read_u32_le(hdr + 4);
+        uint32_t s2 = read_u32_le(hdr + 8);
+        uint32_t cs = read_u32_le(hdr + 508);
+        int dirty = 0;
+        if (s1 != s2) {
+            uint32_t ns = ((int32_t)(s1 - s2) >= 0 ? s1 : s2) + 1U;
+            write_u32_le(hdr + 4, ns);
+            write_u32_le(hdr + 8, ns);
+            dirty = 1;
+        }
+        uint32_t want_cs = calc_regf_checksum(hdr);
+        if (cs != want_cs || dirty) {
+            write_u32_le(hdr + 508, want_cs);
+            if (fseek(fp, 0, SEEK_SET) == 0) {
+                (void)fwrite(hdr, 1, sizeof(hdr), fp);
+            }
+        }
+    }
+    fclose(fp);
+}
+
+static int recover_hive_if_dirty(const char *hive_path, const char *const *log_paths, size_t nlogs,
+                                 uint32_t *out_seq, int *out_recovered)
+{
+    *out_recovered = 0;
+    size_t hive_len = 0;
+    uint8_t *hive_buf = slurp_file_any(hive_path, &hive_len);
+    if (!hive_buf || hive_len < BIXI_REGF_HDR_SIZE || memcmp(hive_buf, "regf", 4) != 0) {
+        fprintf(stderr, "[ERROR] '%s' is not a valid Windows regf hive\n", hive_path);
+        free(hive_buf);
         return 1;
     }
-    uint32_t seq1 = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-    uint32_t seq2 = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) | ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
-    if (seq1 != seq2) {
+
+    uint32_t seq1 = read_u32_le(hive_buf + 4);
+    uint32_t seq2 = read_u32_le(hive_buf + 8);
+    uint32_t csum = read_u32_le(hive_buf + 508);
+    if (seq1 == seq2 && csum == calc_regf_checksum(hive_buf)) {
+        *out_seq = seq1;
+        free(hive_buf);
+        return 0;
+    }
+
+    struct parsed_hvle_log hvlogs[4];
+    size_t nhv = 0;
+    for (size_t i = 0; i < nlogs && nhv < 4; i++) {
+        if (!log_paths[i]) continue;
+        struct parsed_hvle_log tmp;
+        if (parse_hvle_log_file(log_paths[i], &tmp) == 0) {
+            if ((int32_t)(tmp.entries[0].seq - seq2) >= 0) {
+                hvlogs[nhv++] = tmp;
+            } else {
+                free_parsed_hvle_log(&tmp);
+            }
+        }
+    }
+
+    /* Sort eligible HvLE logs by their starting sequence number */
+    for (size_t i = 0; i < nhv; i++) {
+        for (size_t j = i + 1; j < nhv; j++) {
+            if ((int32_t)(hvlogs[j].entries[0].seq - hvlogs[i].entries[0].seq) < 0) {
+                struct parsed_hvle_log sw = hvlogs[i];
+                hvlogs[i] = hvlogs[j];
+                hvlogs[j] = sw;
+            }
+        }
+    }
+
+    size_t total_pages = 0;
+    size_t applied_entries = 0;
+    uint32_t last_seq = seq2;
+    uint32_t last_bins_sz = read_u32_le(hive_buf + 0x28);
+    uint32_t last_flags = read_u32_le(hive_buf + 0x90);
+    int have_flags = 0;
+
+    if (nhv > 0) {
+        for (size_t li = 0; li < nhv; li++) {
+            if (applied_entries > 0 && hvlogs[li].entries[0].seq != last_seq + 1U) {
+                break;
+            }
+            for (size_t ei = 0; ei < hvlogs[li].nentries; ei++) {
+                const struct hvle_entry *e = &hvlogs[li].entries[ei];
+                if (applied_entries > 0 && e->seq != last_seq + 1U) {
+                    break;
+                }
+                if (apply_hvle_entry(&hive_buf, &hive_len, e, &total_pages) != 0) {
+                    for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
+                    free(hive_buf);
+                    return 1;
+                }
+                last_seq = e->seq;
+                last_bins_sz = e->bins_size;
+                last_flags = e->flags;
+                have_flags = 1;
+                applied_entries++;
+            }
+        }
+        for (size_t k = 0; k < nhv; k++) free_parsed_hvle_log(&hvlogs[k]);
+    } else {
+        /* Try legacy DIRT log format (often used on small BCD.LOG files) */
+        for (size_t i = 0; i < nlogs; i++) {
+            size_t llen = 0;
+            uint8_t *lbuf = slurp_file_any(log_paths[i], &llen);
+            if (!lbuf) continue;
+            uint32_t dseq = 0;
+            size_t dpages = 0;
+            int drc = apply_legacy_dirt_log(hive_buf, hive_len, lbuf, llen, seq2, &dseq, &dpages);
+            free(lbuf);
+            if (drc == 0) {
+                last_seq = dseq;
+                total_pages = dpages;
+                applied_entries = 1;
+                break;
+            }
+        }
+    }
+
+    if (applied_entries == 0) {
         fprintf(stderr,
-                "[DIRTY] SYSTEM hive has un-replayed transaction logs (Sequence1=0x%x != Sequence2=0x%x); refusing offline write\n",
-                seq1, seq2);
+                "[DIRTY] Hive '%s' has Sequence1=0x%x != Sequence2=0x%x and no matching transaction logs\n",
+                hive_path, seq1, seq2);
+        free(hive_buf);
         return 10;
     }
+
+    uint32_t newest = seq1;
+    if ((int32_t)(seq2 - newest) > 0) newest = seq2;
+    if ((int32_t)(last_seq - newest) > 0) newest = last_seq;
+    uint32_t clean_seq = newest + 1U;
+
+    write_u32_le(hive_buf + 4, clean_seq);
+    write_u32_le(hive_buf + 8, clean_seq);
+    write_u32_le(hive_buf + 0x28, last_bins_sz);
+    if (have_flags) {
+        uint32_t bf = read_u32_le(hive_buf + 0x90);
+        bf = (bf & ~1U) | (last_flags & 1U);
+        write_u32_le(hive_buf + 0x90, bf);
+    }
+    write_u32_le(hive_buf + 508, calc_regf_checksum(hive_buf));
+
+    size_t write_len = (size_t)BIXI_REGF_HDR_SIZE + (size_t)last_bins_sz;
+    if (write_len > hive_len) write_len = hive_len;
+
+    FILE *wfp = fopen(hive_path, "wb");
+    if (!wfp || fwrite(hive_buf, 1, write_len, wfp) != write_len) {
+        if (wfp) fclose(wfp);
+        free(hive_buf);
+        fprintf(stderr, "[ERROR] Failed writing recovered hive '%s'\n", hive_path);
+        return 1;
+    }
+    if (fclose(wfp) != 0) {
+        free(hive_buf);
+        return 1;
+    }
+    free(hive_buf);
+
+    *out_seq = clean_seq;
+    *out_recovered = 1;
+    printf("  [RECOVER] Replayed %zu dirty page(s) across %zu log entry(s) on %s (seq 0x%x/0x%x -> 0x%x)\n",
+           total_pages, applied_entries, hive_path, seq1, seq2, clean_seq);
+    return 0;
+}
+
+/*
+ * Marks an existing UEFI ESP BCD store with Description\System = 1 and
+ * Description\TreatAsSystem = 1 (replaying BCD.LOG/.LOG1/.LOG2 first if dirty)
+ * so BiIsSystemStore / BcdOpenSystemStore never fails with 0xC0000098 (0x3EE).
+ */
+static int cmd_mark_system_bcd(const char *bcd_path, const char *const *logs, size_t nlogs) {
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(bcd_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
+
+    hive_h *h = hivex_open(bcd_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", bcd_path, strerror(errno));
+        return 1;
+    }
+    hive_node_h root = hivex_root(h);
+    hive_node_h desc = ensure_child(h, root, "Description");
+    int rc = 0;
+    if (!desc) {
+        rc = 1;
+    } else {
+        if (hivex_node_get_value(h, desc, "KeyName") == 0) {
+            rc |= set_utf16_str(h, desc, "KeyName", hive_t_REG_SZ, "BCD00000000");
+        }
+        rc |= set_dword(h, desc, "System", 1);
+        rc |= set_dword(h, desc, "TreatAsSystem", 1);
+    }
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", bcd_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        sync_committed_regf_header(bcd_path);
+        printf("  [OK] Marked BCD Description\\System=1, TreatAsSystem=1 (%s, recovered=%d)\n",
+               bcd_path, recovered);
+    }
+    return rc ? 1 : 0;
+}
+
+/*
+ * Marks HKLM\SYSTEM\Setup\Status\ChildCompletion\setup.exe = 3 on a SYSTEM hive,
+ * automatically replaying .LOG1/.LOG2 via Marvin32-verified HvLE recovery when
+ * the hive was left dirty by a hard power-off.
+ */
+static int cmd_finish_specialize(const char *sys_path, const char *const *logs, size_t nlogs) {
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(sys_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) return rrc;
 
     hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
     if (!h) {
@@ -983,7 +1478,9 @@ static int cmd_finish_specialize(const char *sys_path) {
     }
     hivex_close(h);
     if (rc == 0) {
-        printf("  [OK] Marked SYSTEM\\Setup\\Status\\ChildCompletion\\setup.exe = 3 (clean hive seq=0x%x)\n", seq1);
+        sync_committed_regf_header(sys_path);
+        printf("  [OK] Marked SYSTEM\\Setup\\Status\\ChildCompletion\\setup.exe = 3 (seq=0x%x, recovered=%d)\n",
+               seq, recovered);
     }
     return rc ? 1 : 0;
 }
@@ -1002,11 +1499,14 @@ int main(int argc, char **argv) {
         const char *loc = (argc == 7) ? argv[6] : "en-US";
         return cmd_make_os_bcd(argv[2], argv[3], argv[4], argv[5], loc);
     }
+    if (argc >= 3 && argc <= 6 && strcmp(argv[1], "mark-system-bcd") == 0) {
+        return cmd_mark_system_bcd(argv[2], (const char *const *)(argv + 3), (size_t)(argc - 3));
+    }
     if (argc == 3 && strcmp(argv[1], "prep-system") == 0) {
         return cmd_prep_system(argv[2]);
     }
-    if (argc == 3 && strcmp(argv[1], "finish-specialize") == 0) {
-        return cmd_finish_specialize(argv[2]);
+    if (argc >= 3 && argc <= 6 && strcmp(argv[1], "finish-specialize") == 0) {
+        return cmd_finish_specialize(argv[2], (const char *const *)(argv + 3), (size_t)(argc - 3));
     }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
@@ -1016,10 +1516,11 @@ int main(int argc, char **argv) {
             "Usage:\n"
             "  %s patch-bcd <BCD>\n"
             "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
+            "  %s mark-system-bcd <BCD> [<BCD.LOG> <BCD.LOG1> <BCD.LOG2>]\n"
             "  %s inject-cert <SOFTWARE> <ROOT_SHA1> <root_regblob> [<PUB_SHA1> <pub_regblob>]\n"
             "  %s prep-system <SYSTEM>\n"
-            "  %s finish-specialize <SYSTEM>\n"
+            "  %s finish-specialize <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

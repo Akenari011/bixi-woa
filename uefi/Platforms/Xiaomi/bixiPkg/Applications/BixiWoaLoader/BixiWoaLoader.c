@@ -42,7 +42,7 @@
 #include "BixiAcpiBlobs.h"
 #include "BixiRtVarDxeBlob.h"
 
-#define BIXI_LOADER_VER        "v0.3.12-stage3a-ufs"
+#define BIXI_LOADER_VER        "v0.3.13-stage3a-ufs"
 #define LOG_BUF_CAP            (64 * 1024)
 #define ACPI_POOL_PAGES        8
 #define BIXI_XSDT_MAX_ENTRIES  8

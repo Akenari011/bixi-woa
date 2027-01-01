@@ -92,15 +92,19 @@ if /I "%PHASE%"=="specialize" (
         echo @echo off
         echo for /L %%%%W in ^(1,1,60^) do ^(
         echo     reg query HKLM\SYSTEM\Setup /v SystemSetupInProgress 2^>nul ^| find "0x1" ^>nul ^|^| exit /b 0
-        echo     findstr /I /C:"ModifyBootEntries: Error" /C:"Callback_UpdateBootCode" /C:"BFSVC Error" C:\Windows\Panther\setuperr.log C:\Windows\Panther\setupact.log ^>nul 2^>^&1 ^&^& goto :fixboot
+        echo     findstr /I /C:"ModifyBootEntries: Error" /C:"open store failed" /C:"Callback_UpdateBootCode" /C:"BFSVC Error" C:\Windows\Panther\setuperr.log C:\Windows\Panther\setupact.log ^>nul 2^>^&1 ^&^& goto :fixboot
         echo     ping -n 3 127.0.0.1 ^>nul 2^>^&1
         echo ^)
         echo exit /b 0
         echo :fixboot
         echo echo [SetupWatch] Auto-completing specialize pass after non-fatal UEFI boot-config check ^>^> C:\Windows\Temp\bixi_win11_boot_report.txt
         echo reg add HKLM\SYSTEM\Setup\Status\ChildCompletion /v setup.exe /t REG_DWORD /d 3 /f ^>nul 2^>^&1
-        echo ping -n 2 127.0.0.1 ^>nul 2^>^&1
         echo taskkill /f /im setup.exe ^>nul 2^>^&1
+        echo for /L %%%%H in ^(1,1,10^) do ^(
+        echo     reg add HKLM\SYSTEM\Setup\Status\ChildCompletion /v setup.exe /t REG_DWORD /d 3 /f ^>nul 2^>^&1
+        echo     reg query HKLM\SYSTEM\Setup /v SystemSetupInProgress 2^>nul ^| find "0x1" ^>nul ^|^| exit /b 0
+        echo     ping -n 2 127.0.0.1 ^>nul 2^>^&1
+        echo ^)
         echo exit /b 0
     ) > C:\Windows\Temp\BixiSetupWatch.cmd
     start "" /min cmd.exe /c C:\Windows\Temp\BixiSetupWatch.cmd < nul > nul 2>&1

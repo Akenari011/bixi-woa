@@ -7,6 +7,7 @@
 #   - bixi-hivepatch-arm64-static       (Offline BCD / SOFTWARE / SYSTEM hive configurator)
 #   - bixi-mkvirtgpt-arm64-static       (Virtual GPT builder for rawdump +1 MiB rescue WinPE)
 #   - mkntfs-arm64-static               (ntfs-3g 2022.10.3 4K NTFS formatter)
+#   - ntfsfix-arm64-static              (ntfs-3g 2022.10.3 unclean $LogFile & dirty flag fixer)
 #   - ntfscp-arm64-static               (ntfs-3g 2022.10.3 userspace NTFS file injector)
 #   - ntfscat-arm64-static              (ntfs-3g 2022.10.3 userspace NTFS file reader)
 #   - ntfsls-arm64-static               (ntfs-3g 2022.10.3 userspace NTFS directory lister)
@@ -101,8 +102,8 @@ fetch_tarball "${TARBALL_DIR}/libarchive-${LIBARCHIVE_VER}.tgz" "${LIBARCHIVE_SH
 fetch_tarball "${TARBALL_DIR}/hivex-${HIVEX_VER}.tar.gz"        "${HIVEX_SHA}"      "${HIVEX_URLS[@]}"
 fetch_tarball "${TARBALL_DIR}/libudfread-${UDFREAD_VER}.tar.gz" "${UDFREAD_SHA}"    "${UDFREAD_URLS[@]}"
 
-echo "[2/6] Building static libntfs-3g + mkntfs / ntfscp / ntfscat / ntfsls (ARM64)..."
-if [ ! -f "${PREFIX}/lib/libntfs-3g.a" ] || [ ! -x "${WORK_DIR}/cached_bins/mkntfs-arm64-static" ]; then
+echo "[2/6] Building static libntfs-3g + mkntfs / ntfsfix / ntfscp / ntfscat / ntfsls (ARM64)..."
+if [ ! -f "${PREFIX}/lib/libntfs-3g.a" ] || [ ! -x "${WORK_DIR}/cached_bins/mkntfs-arm64-static" ] || [ ! -x "${WORK_DIR}/cached_bins/ntfsfix-arm64-static" ]; then
   rm -rf "${SRC_DIR}/ntfs-3g_ntfsprogs-${NTFS3G_VER}"
   tar -xzf "${TARBALL_DIR}/ntfs3g-${NTFS3G_VER}.tgz" -C "${SRC_DIR}"
   pushd "${SRC_DIR}/ntfs-3g_ntfsprogs-${NTFS3G_VER}" >/dev/null
@@ -123,15 +124,15 @@ if [ ! -f "${PREFIX}/lib/libntfs-3g.a" ] || [ ! -x "${WORK_DIR}/cached_bins/mknt
   make -C libntfs-3g -j"${JOBS}" >/dev/null
   cp -f libntfs-3g/.libs/libntfs-3g.a "${PREFIX}/lib/"
   cp -f libntfs-3g/libntfs-3g.la "${PREFIX}/lib/" || true
-  make -C ntfsprogs mkntfs ntfscp ntfscat ntfsls LDFLAGS="-all-static" -j"${JOBS}" >/dev/null
+  make -C ntfsprogs mkntfs ntfsfix ntfscp ntfscat ntfsls LDFLAGS="-all-static" -j"${JOBS}" >/dev/null
   mkdir -p "${WORK_DIR}/cached_bins"
-  for b in mkntfs ntfscp ntfscat ntfsls; do
+  for b in mkntfs ntfsfix ntfscp ntfscat ntfsls; do
     cp -f "ntfsprogs/${b}" "${WORK_DIR}/cached_bins/${b}-arm64-static"
     "${STRIP_ARM64}" "${WORK_DIR}/cached_bins/${b}-arm64-static"
   done
   popd >/dev/null
 fi
-cp -f "${WORK_DIR}/cached_bins/"{mkntfs,ntfscp,ntfscat,ntfsls}-arm64-static "${OUT_DIR}/"
+cp -f "${WORK_DIR}/cached_bins/"{mkntfs,ntfsfix,ntfscp,ntfscat,ntfsls}-arm64-static "${OUT_DIR}/"
 
 echo "[3/6] Building static wimlib-imagex with libntfs-3g integration (ARM64)..."
 if [ ! -x "${WORK_DIR}/cached_bins/wimlib-imagex-ntfs-arm64-static" ]; then
@@ -344,5 +345,5 @@ if strings "${OUT_DIR}/wimlib-imagex-ntfs-arm64-static" | grep -q "without-ntfs-
   exit 1
 fi
 
-echo "[OK] Built all 10 static ARM64 phone utilities in ${OUT_DIR}:"
+echo "[OK] Built all 11 static ARM64 phone utilities in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"/*-arm64-static
