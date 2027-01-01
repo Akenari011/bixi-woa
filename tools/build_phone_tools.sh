@@ -29,47 +29,69 @@ CC_ARM64="${CC_ARM64:-aarch64-linux-gnu-gcc}"
 STRIP_ARM64="${STRIP_ARM64:-aarch64-linux-gnu-strip}"
 
 NTFS3G_VER="2022.10.3"
-NTFS3G_URL="https://tuxera.com/opensource/ntfs-3g_ntfsprogs-${NTFS3G_VER}.tgz"
 NTFS3G_SHA="f20e36ee68074b845e3629e6bced4706ad053804cbaf062fbae60738f854170c"
+NTFS3G_URLS=(
+  "https://sources.buildroot.net/ntfs-3g/ntfs-3g_ntfsprogs-${NTFS3G_VER}.tgz"
+  "https://distfiles.macports.org/ntfs-3g/ntfs-3g_ntfsprogs-${NTFS3G_VER}.tgz"
+  "https://tuxera.com/opensource/ntfs-3g_ntfsprogs-${NTFS3G_VER}.tgz"
+)
 
 WIMLIB_VER="1.14.4"
-WIMLIB_URL="https://wimlib.net/downloads/wimlib-${WIMLIB_VER}.tar.gz"
 WIMLIB_SHA="3633db2b6c8b255eb86d3bf3df3059796bd1f08e50b8c9728c7eb66662e51300"
+WIMLIB_URLS=(
+  "https://archive.ubuntu.com/ubuntu/pool/universe/w/wimlib/wimlib_${WIMLIB_VER}.orig.tar.gz"
+  "https://wimlib.net/downloads/wimlib-${WIMLIB_VER}.tar.gz"
+)
 
 LIBARCHIVE_VER="3.7.7"
-LIBARCHIVE_URL="https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VER}/libarchive-${LIBARCHIVE_VER}.tar.gz"
 LIBARCHIVE_SHA="4cc540a3e9a1eebdefa1045d2e4184831100667e6d7d5b315bb1cbc951f8ddff"
+LIBARCHIVE_URLS=(
+  "https://github.com/libarchive/libarchive/releases/download/v${LIBARCHIVE_VER}/libarchive-${LIBARCHIVE_VER}.tar.gz"
+  "https://sources.buildroot.net/libarchive/libarchive-${LIBARCHIVE_VER}.tar.gz"
+)
 
 HIVEX_VER="1.3.23"
-HIVEX_URL="https://download.libguestfs.org/hivex/hivex-${HIVEX_VER}.tar.gz"
 HIVEX_SHA="40cf5484f15c94672259fb3b99a90bef6f390e63f37a52a1c06808a2016a6bbd"
+HIVEX_URLS=(
+  "https://archive.ubuntu.com/ubuntu/pool/universe/h/hivex/hivex_${HIVEX_VER}.orig.tar.gz"
+  "https://download.libguestfs.org/hivex/hivex-${HIVEX_VER}.tar.gz"
+)
 
 mkdir -p "${OUT_DIR}" "${TARBALL_DIR}" "${SRC_DIR}" "${PREFIX}/lib" "${PREFIX}/include"
 
 fetch_tarball() {
-  local url="$1"
-  local dest="$2"
-  local expect="$3"
+  local dest="$1"
+  local expect="$2"
+  shift 2
   if [ -f "${dest}" ] && [ "$(sha256sum "${dest}" | awk '{print $1}')" = "${expect}" ]; then
     echo "  [CACHE] $(basename "${dest}")"
     return 0
   fi
-  echo "  [FETCH] ${url}"
-  curl -fL --retry 3 "${url}" -o "${dest}.tmp"
-  local got
-  got="$(sha256sum "${dest}.tmp" | awk '{print $1}')"
-  if [ "${got}" != "${expect}" ]; then
-    echo "[ERROR] SHA-256 mismatch for ${url}: expected ${expect}, got ${got}" >&2
-    exit 1
-  fi
-  mv -f "${dest}.tmp" "${dest}"
+  local url got
+  for url in "$@"; do
+    echo "  [FETCH] ${url}"
+    if curl -fsSL --retry 2 "${url}" -o "${dest}.tmp"; then
+      got="$(sha256sum "${dest}.tmp" | awk '{print $1}')"
+      if [ "${got}" = "${expect}" ]; then
+        mv -f "${dest}.tmp" "${dest}"
+        echo "  [OK] $(basename "${dest}") sha256=${got}"
+        return 0
+      fi
+      echo "  [WARN] SHA-256 mismatch from ${url} (got ${got}), trying next mirror..." >&2
+    else
+      echo "  [WARN] Mirror failed: ${url}, trying next mirror..." >&2
+    fi
+    rm -f "${dest}.tmp"
+  done
+  echo "[ERROR] Exhausted all mirrors for $(basename "${dest}")" >&2
+  exit 1
 }
 
 echo "[1/6] Fetching & verifying pinned open-source tarballs..."
-fetch_tarball "${NTFS3G_URL}"     "${TARBALL_DIR}/ntfs3g-${NTFS3G_VER}.tgz"         "${NTFS3G_SHA}"
-fetch_tarball "${WIMLIB_URL}"     "${TARBALL_DIR}/wimlib-${WIMLIB_VER}.tar.gz"      "${WIMLIB_SHA}"
-fetch_tarball "${LIBARCHIVE_URL}" "${TARBALL_DIR}/libarchive-${LIBARCHIVE_VER}.tgz" "${LIBARCHIVE_SHA}"
-fetch_tarball "${HIVEX_URL}"      "${TARBALL_DIR}/hivex-${HIVEX_VER}.tar.gz"        "${HIVEX_SHA}"
+fetch_tarball "${TARBALL_DIR}/ntfs3g-${NTFS3G_VER}.tgz"         "${NTFS3G_SHA}"     "${NTFS3G_URLS[@]}"
+fetch_tarball "${TARBALL_DIR}/wimlib-${WIMLIB_VER}.tar.gz"      "${WIMLIB_SHA}"     "${WIMLIB_URLS[@]}"
+fetch_tarball "${TARBALL_DIR}/libarchive-${LIBARCHIVE_VER}.tgz" "${LIBARCHIVE_SHA}" "${LIBARCHIVE_URLS[@]}"
+fetch_tarball "${TARBALL_DIR}/hivex-${HIVEX_VER}.tar.gz"        "${HIVEX_SHA}"      "${HIVEX_URLS[@]}"
 
 echo "[2/6] Building static libntfs-3g + mkntfs / ntfscp / ntfscat / ntfsls (ARM64)..."
 if [ ! -f "${PREFIX}/lib/libntfs-3g.a" ] || [ ! -x "${WORK_DIR}/cached_bins/mkntfs-arm64-static" ]; then
