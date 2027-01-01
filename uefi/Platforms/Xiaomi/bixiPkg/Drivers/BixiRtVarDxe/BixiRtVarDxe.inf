@@ -1,0 +1,47 @@
+## @file
+#  bixi-woa Zero-Flash In-RAM UEFI Runtime Variable Emulator (BixiRtVarDxe.efi)
+#
+#  Loaded from memory by BixiWoaLoader.efi on BL-locked Qualcomm PABL-FB (SM8750),
+#  where stock VariableDxe disables runtime NVRAM access after ExitBootServices().
+#  Snapshots stock UEFI variables into a 256 KiB EfiRuntimeServicesData store,
+#  synthesizes BootCurrent/BootOrder/Boot0000 for win_esp, hooks gRT variable
+#  services across ExitBootServices() + SetVirtualAddressMap(), and updates
+#  EFI_RT_PROPERTIES_TABLE with zero writes to UFS LUN4 uefivarstore.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BixiRtVarDxe
+  FILE_GUID                      = B1C15254-2505-4F12-9B1C-5849414F4D49
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BixiRtVarDxeInitialize
+
+[Sources]
+  BixiRtVarDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gEfiEventVirtualAddressChangeGuid
+  gEfiGlobalVariableGuid
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  GCC:*_*_AARCH64_DLINK_FLAGS    = -z common-page-size=0x1000
+  GCC:*_*_AARCH64_DLINK_XIPFLAGS = -z common-page-size=0x1000

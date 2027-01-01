@@ -126,7 +126,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.11-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.12-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -547,6 +547,7 @@ if [ -n "${BOOT_RES_DIR}" ] && [ -d "${BOOT_RES_DIR}" ]; then
   cp -rf "${BOOT_RES_DIR}/"* "${ESP_MNT}/EFI/Microsoft/Boot/Resources/" 2>/dev/null || true
 fi
 cp -f "${STAGE}/BCD" "${ESP_MNT}/EFI/Microsoft/Boot/BCD"
+cp -f "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" "${ESP_MNT}/EFI/bixi-woa/BixiBootMenu.bak"
 cp -f "${WOA_CACHE}/BixiWoaLoader.efi" "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi"
 verify_sha "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" "${SHA_LOADER}"
 

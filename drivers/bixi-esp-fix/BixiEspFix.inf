@@ -10,7 +10,7 @@ Class       = DiskDrive
 ClassGuid   = {4d36e967-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = BixiEspFix.cat
-DriverVer   = 01/01/2024,1.0.3.11
+DriverVer   = 01/01/2024,1.0.3.12
 PnpLockdown = 1
 
 [DestinationDirs]

@@ -929,6 +929,65 @@ static int cmd_strip_spbcd(const char *xml_path, int optional) {
     return 0;
 }
 
+/*
+ * Marks HKLM\SYSTEM\Setup\Status\ChildCompletion\setup.exe = 3 on a cleanly
+ * unmounted SYSTEM hive (verifying regf BaseBlock Sequence1 == Sequence2 so a
+ * dirty power-off hive with un-replayed .LOG1/.LOG2 is never modified offline).
+ */
+static int cmd_finish_specialize(const char *sys_path) {
+    FILE *fp = fopen(sys_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "[ERROR] Cannot open '%s': %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+    uint8_t hdr[32];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+        fclose(fp);
+        fprintf(stderr, "[ERROR] Failed reading regf header from '%s'\n", sys_path);
+        return 1;
+    }
+    fclose(fp);
+
+    if (memcmp(hdr, "regf", 4) != 0) {
+        fprintf(stderr, "[ERROR] '%s' is not a valid Windows regf hive\n", sys_path);
+        return 1;
+    }
+    uint32_t seq1 = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+    uint32_t seq2 = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) | ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
+    if (seq1 != seq2) {
+        fprintf(stderr,
+                "[DIRTY] SYSTEM hive has un-replayed transaction logs (Sequence1=0x%x != Sequence2=0x%x); refusing offline write\n",
+                seq1, seq2);
+        return 10;
+    }
+
+    hive_h *h = hivex_open(sys_path, HIVEX_OPEN_WRITE);
+    if (!h) {
+        fprintf(stderr, "[ERROR] hivex_open('%s') failed: %s\n", sys_path, strerror(errno));
+        return 1;
+    }
+    hive_node_h root   = hivex_root(h);
+    hive_node_h setup  = ensure_child(h, root, "Setup");
+    hive_node_h status = setup ? ensure_child(h, setup, "Status") : 0;
+    hive_node_h child  = status ? ensure_child(h, status, "ChildCompletion") : 0;
+    int rc = 0;
+    if (!child) {
+        rc = 1;
+    } else {
+        rc |= set_dword(h, child, "setup.exe", 3);
+    }
+
+    if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
+        fprintf(stderr, "[ERROR] hivex_commit('%s') failed: %s\n", sys_path, strerror(errno));
+        rc = 1;
+    }
+    hivex_close(h);
+    if (rc == 0) {
+        printf("  [OK] Marked SYSTEM\\Setup\\Status\\ChildCompletion\\setup.exe = 3 (clean hive seq=0x%x)\n", seq1);
+    }
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "patch-bcd") == 0) {
         return cmd_patch_bcd(argv[2]);
@@ -946,6 +1005,9 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "prep-system") == 0) {
         return cmd_prep_system(argv[2]);
     }
+    if (argc == 3 && strcmp(argv[1], "finish-specialize") == 0) {
+        return cmd_finish_specialize(argv[2]);
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "strip-spbcd") == 0) {
         int opt = (argc == 4 && strcmp(argv[3], "--optional") == 0) ? 1 : 0;
         return cmd_strip_spbcd(argv[2], opt);
@@ -956,7 +1018,8 @@ int main(int argc, char **argv) {
             "  %s make-os-bcd <BCD> <disk_hex32> <win_os_hex32> <win_esp_hex32> [locale]\n"
             "  %s inject-cert <SOFTWARE> <ROOT_SHA1> <root_regblob> [<PUB_SHA1> <pub_regblob>]\n"
             "  %s prep-system <SYSTEM>\n"
+            "  %s finish-specialize <SYSTEM>\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

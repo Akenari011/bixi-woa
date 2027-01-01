@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .work/edk2_ws/Build
-          key: bixi-woa-edk2-objs-u2404-${{ hashFiles('uefi/Platforms/Xiaomi/bixiPkg/Applications/**', 'uefi/Platforms/Xiaomi/bixiPkg/Acpi/**') }}
+          key: bixi-woa-edk2-objs-u2404-${{ hashFiles('uefi/Platforms/Xiaomi/bixiPkg/Applications/**', 'uefi/Platforms/Xiaomi/bixiPkg/Drivers/**', 'uefi/Platforms/Xiaomi/bixiPkg/Include/**', 'uefi/Platforms/Xiaomi/bixiPkg/Acpi/**') }}
           restore-keys: |
             bixi-woa-edk2-objs-u2404-
 
@@ -170,6 +170,7 @@ jobs:
           cp -f tools/win11/SetupComplete.cmd dist/
           cp -f tools/win11/unattend_template.xml dist/
           cp -f tools/collect_woa_logs_phone.sh dist/
+          cp -f tools/resume_win11_phone.sh dist/
 
           ROOT_THUMB="$(tr -d ' \r\n' < dist/bixi_root_ca.sha1)"
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"
@@ -202,16 +203,15 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 存储 + 零写盘内存态 ESP 过滤 + 纯手机端零 OTG 直装工具链
+          ## bixi-woa ${REL_TAG} — Stage 3A: 原生 UFS 4.0 + 内存态 UEFI 变量运行库 (\`BixiRtVarDxe\`) + 零写盘 ESP 过滤 + 免重装快修工具链
 
           全部二进制资产均由 GitHub Actions (\`ubuntu-24.04\`) 从开源代码自动构建、PE32+ 审计并签名，不含任何高通/小米闭源固件或微软私有二进制：
 
-          - **\`BixiWoaLoader.efi\`**: 适配现网四系统菜单 \`BixiBootMenu.efi\` (\`win_esp:\\EFI\\bixi-woa\\BixiWoaLoader.efi\`)，在 \`<4 GiB\` 内存注入干净 SM8750 DSDT (\`UFS0 = ACPI\\QCOM24A5\`, \`0x01D84000..0x01DA7000\`, \`GSI 297\`, \`_CCA=1\`) 并保留 \`apps_smmu\` 1:1 DMA 映射。
-          - **\`BixiEspFix.{sys,inf,cat}\`**: Clean-room \`BOOT_START\` \`DiskDrive\` 过滤驱动（挂在 \`partmgr.sys\` 下方），**纯内存态**将 \`sda35 (win_esp)\` 非标类型 GUID (\`...3BC93B\`) 虚拟为标准 EFI 系统分区 (\`...3EC93B\`) 并重算 GPT CRC-32，同时拦截任何对物理 UFS GPT 元数据扇区的写入（**零物理 GPT 写入**），彻底解决 \`windeploy.exe\` / \`oobe\\setup.exe\` \`0xC0000452\` 启动配置报错。
-          - **\`BixiUfsAdapt.{sys,inf,cat}\`**: Clean-room UFS 4.0 HS-Gear5 Rate-B 链路初始均衡 (\`PA_INITIAL_ADAPT\`) \`SYSTEM_START\` 内核驱动，配合系统内置 \`storufs.sys\` 稳定挂载 \`sda38 (win_os)\`。
-          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（对齐 WDK \`10.0.26100\` \`Inf2Cat\` 双 SHA-1/SHA-256 + 逐文件 \`OSAttr=2:10.0\` + \`_v100_ARM64_RS3\` 安全目录与免离线 CRL 吊销失败的单体自签名 \`CA:FALSE\` CodeSigning 证书）。
-          - **静态 ARM64 手机端工具集**: \`wimlib-imagex-ntfs-arm64-static\`、\`bixi-udfextract-arm64-static\`、\`mkntfs\`/\`ntfscp\`/\`ntfscat\`/\`ntfsls\`、\`bixi-wingpt-arm64-static\`、\`bixi-hivepatch-arm64-static\`。
-          - **纯手机端零 OTG 一键脚本**: \`probe_ufs_winpe_phone.sh\`、\`install_win11_phone.sh\`、\`collect_woa_logs_phone.sh\`。
+          - **\`BixiWoaLoader.efi\` (内嵌 4K 对齐 \`BixiRtVarDxe.efi\` \`DXE_RUNTIME_DRIVER\`)**: 针对三绿伪回锁 \`PABL-FB\` 退出 \`ExitBootServices()\` 后无持久化 UEFI NVRAM (\`SetVariable = EFI_UNSUPPORTED\`) 的问题，在 \`EfiRuntimeServicesData\` (256 KiB) 内存态完整接管 \`GetVariable\`/\`GetNextVariableName\`/\`SetVariable\`/\`QueryVariableInfo\`、自动合成 \`BootCurrent\`/\`BootOrder\`/\`Boot0000\` (\`win_esp\`) 并修正 \`EFI_RT_PROPERTIES_TABLE\`，同时守护自愈 \`win_esp:\\EFI\\BOOT\\BOOTAA64.EFI\`（**零 LUN4 写盘**）。
+          - **\`BixiEspFix.{sys,inf,cat}\`**: Clean-room \`BOOT_START\` \`DiskDrive\` 过滤驱动（挂在 \`partmgr.sys\` 下方），纯内存态虚拟标准 ESP 类型 GUID (\`...3EC93B\`) 并内存吸收分区属性更新（**零物理 GPT 写入**）。
+          - **\`BixiUfsAdapt.{sys,inf,cat}\`**: Clean-room UFS 4.0 HS-Gear5 Rate-B 链路初始均衡 (\`PA_INITIAL_ADAPT\`) \`SYSTEM_START\` 内核驱动。
+          - **\`BixiTouchS3910.{sys,inf,cat}\`**: Clean-room Synaptics S3910 内屏触控驱动（WDK \`10.0.26100\` \`Inf2Cat\` 逐成员 \`OSAttr=2:10.0\` + 自签名 \`CA:FALSE\` 离线证书，已真机验证零弹窗通过）。
+          - **纯手机端零 OTG 一键脚本**: \`resume_win11_phone.sh\`（3 秒免重装快修续接 + 日志导出）、\`install_win11_phone.sh\`、\`probe_ufs_winpe_phone.sh\`、\`collect_woa_logs_phone.sh\`。
           EOF
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then

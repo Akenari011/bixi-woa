@@ -690,11 +690,23 @@ static NTSTATUS BixiEspDispatchIoCtl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         return IoCallDriver(ext->LowerDevice, Irp);
     }
 
-    if (code == IOCTL_DISK_CREATE_DISK ||
-        code == IOCTL_DISK_DELETE_DRIVE_LAYOUT ||
-        code == IOCTL_DISK_SET_DRIVE_LAYOUT ||
+    if (code == IOCTL_DISK_SET_DRIVE_LAYOUT ||
         code == IOCTL_DISK_SET_DRIVE_LAYOUT_EX ||
         code == IOCTL_DISK_SET_PARTITION_INFO_EX)
+    {
+        /*
+         * Absorb VDS/partmgr/Setup partition attribute updates (e.g. toggling
+         * GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER on win_esp) with STATUS_SUCCESS
+         * without forwarding to disk.sys, ensuring 0 bytes ever touch physical UFS GPT.
+         */
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    if (code == IOCTL_DISK_CREATE_DISK ||
+        code == IOCTL_DISK_DELETE_DRIVE_LAYOUT)
     {
         Irp->IoStatus.Status = STATUS_MEDIA_WRITE_PROTECTED;
         Irp->IoStatus.Information = 0;

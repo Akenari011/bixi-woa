@@ -38,9 +38,11 @@
 #include <Guid/FileInfo.h>
 #include <Guid/GlobalVariable.h>
 
+#include "../../Include/Protocol/BixiRtVarControl.h"
 #include "BixiAcpiBlobs.h"
+#include "BixiRtVarDxeBlob.h"
 
-#define BIXI_LOADER_VER        "v0.3.3-stage3a-ufs"
+#define BIXI_LOADER_VER        "v0.3.12-stage3a-ufs"
 #define LOG_BUF_CAP            (64 * 1024)
 #define ACPI_POOL_PAGES        8
 #define BIXI_XSDT_MAX_ENTRIES  8
@@ -1403,6 +1405,135 @@ DiagnoseWinBootEnv (
   }
 }
 
+STATIC
+VOID
+SelfHealBootMenuOnOwnVolume (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_FILE_PROTOCOL  *Root    = NULL;
+  EFI_FILE_PROTOCOL  *BakFile = NULL;
+  EFI_FILE_PROTOCOL  *CurFile = NULL;
+  EFI_FILE_PROTOCOL  *BootDir = NULL;
+  UINT8              BakInfoBuf[sizeof (EFI_FILE_INFO) + 128];
+  UINT8              CurInfoBuf[sizeof (EFI_FILE_INFO) + 128];
+  UINTN              BakInfoSz = sizeof (BakInfoBuf);
+  UINTN              CurInfoSz = sizeof (CurInfoBuf);
+  UINTN              BakSize   = 0;
+  UINTN              CurSize   = 0;
+  BOOLEAN            NeedHeal  = FALSE;
+
+  if (EFI_ERROR (OpenOwnRoot (ImageHandle, &Root)) || (Root == NULL)) {
+    return;
+  }
+
+  if (EFI_ERROR (Root->Open (Root, &BakFile, L"\\EFI\\bixi-woa\\BixiBootMenu.bak", EFI_FILE_MODE_READ, 0)) ||
+      (BakFile == NULL))
+  {
+    Root->Close (Root);
+    return;
+  }
+
+  if (!EFI_ERROR (BakFile->GetInfo (BakFile, &gEfiFileInfoGuid, &BakInfoSz, BakInfoBuf))) {
+    BakSize = (UINTN)((EFI_FILE_INFO *)BakInfoBuf)->FileSize;
+  }
+
+  if ((BakSize >= 4096U) && (BakSize <= (512U * 1024U))) {
+    if (EFI_ERROR (Root->Open (Root, &CurFile, L"\\EFI\\BOOT\\BOOTAA64.EFI", EFI_FILE_MODE_READ, 0)) ||
+        (CurFile == NULL))
+    {
+      NeedHeal = TRUE;
+    } else {
+      if (!EFI_ERROR (CurFile->GetInfo (CurFile, &gEfiFileInfoGuid, &CurInfoSz, CurInfoBuf))) {
+        CurSize = (UINTN)((EFI_FILE_INFO *)CurInfoBuf)->FileSize;
+      }
+      if (CurSize != BakSize) {
+        // e.g. Windows bfsvc.dll replaced 12.8 KB BixiBootMenu.efi with 3.12 MB bootmgfw.efi
+        NeedHeal = TRUE;
+      }
+      CurFile->Close (CurFile);
+    }
+  }
+
+  if (NeedHeal) {
+    VOID   *Buf    = AllocatePool (BakSize);
+    UINTN  ReadSz  = BakSize;
+    if (Buf != NULL) {
+      if (!EFI_ERROR (BakFile->Read (BakFile, &ReadSz, Buf)) && (ReadSz == BakSize)) {
+        if (!EFI_ERROR (Root->Open (Root, &BootDir, L"EFI\\BOOT", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY)) &&
+            (BootDir != NULL))
+        {
+          if (!EFI_ERROR (WriteFileBuffer (BootDir, L"BOOTAA64.EFI", Buf, BakSize))) {
+            LogPrint ("  [HEAL] Restored win_esp:\\EFI\\BOOT\\BOOTAA64.EFI (%u B) from BixiBootMenu.bak!\r\n",
+                      (UINT32)BakSize);
+          }
+          BootDir->Close (BootDir);
+        }
+      }
+      FreePool (Buf);
+    }
+  }
+
+  BakFile->Close (BakFile);
+  Root->Close (Root);
+}
+
+STATIC
+BIXI_RTVAR_CONTROL_PROTOCOL *
+ArmRtVarEmulator (
+  IN EFI_HANDLE    ImageHandle,
+  IN EFI_HANDLE    WinVol,
+  IN CONST CHAR16  *WinPath
+  )
+{
+  STATIC EFI_GUID              RtCtrlGuid = BIXI_RTVAR_CONTROL_PROTOCOL_GUID;
+  BIXI_RTVAR_CONTROL_PROTOCOL  *Ctrl      = NULL;
+  EFI_HANDLE                   RtImg      = NULL;
+  EFI_STATUS                   St;
+  UINT32                       SnapCnt    = 0;
+  UINT32                       UsedBytes  = 0;
+  UINT32                       OrigMask   = 0;
+  UINT32                       NewMask    = 0;
+
+  St = gBS->LocateProtocol (&RtCtrlGuid, NULL, (VOID **)&Ctrl);
+  if (EFI_ERROR (St) || (Ctrl == NULL)) {
+    St = gBS->LoadImage (
+                FALSE,
+                ImageHandle,
+                NULL,
+                (VOID *)mBixiRtVarDxeBlob,
+                sizeof (mBixiRtVarDxeBlob),
+                &RtImg
+                );
+    if (EFI_ERROR (St) || (RtImg == NULL)) {
+      LogPrint ("  [WARN] LoadImage(BixiRtVarDxe) failed: %r\r\n", St);
+      return NULL;
+    }
+
+    St = gBS->StartImage (RtImg, NULL, NULL);
+    if (EFI_ERROR (St)) {
+      LogPrint ("  [WARN] StartImage(BixiRtVarDxe) failed: %r\r\n", St);
+      return NULL;
+    }
+
+    St = gBS->LocateProtocol (&RtCtrlGuid, NULL, (VOID **)&Ctrl);
+    if (EFI_ERROR (St) || (Ctrl == NULL)) {
+      LogPrint ("  [WARN] LocateProtocol(BixiRtVarControl) failed: %r\r\n", St);
+      return NULL;
+    }
+  }
+
+  St = Ctrl->Activate (WinVol, WinPath, &SnapCnt, &UsedBytes, &OrigMask, &NewMask);
+  if (EFI_ERROR (St)) {
+    LogPrint ("  [WARN] BixiRtVarControl->Activate failed: %r\r\n", St);
+    return NULL;
+  }
+
+  LogPrint ("  [RTVAR] Armed In-RAM Runtime Variable Emulator (%u vars, %u B, RtProp 0x%x->0x%x, Boot0000=win_esp)\r\n",
+            SnapCnt, UsedBytes, OrigMask, NewMask);
+  return Ctrl;
+}
+
 EFI_STATUS
 EFIAPI
 UefiMain (
@@ -1410,17 +1541,18 @@ UefiMain (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  EFI_STATUS                 Status;
-  EFI_HANDLE                 WinVol         = NULL;
-  CHAR16                     WinPath[128];
-  BOOLEAN                    PrimaryIsWinPe = FALSE;
-  EFI_HANDLE                 RescuePeVol    = NULL;
-  CHAR16                     RescuePePath[128];
-  BOOLEAN                    HasDualTarget  = FALSE;
-  EFI_DEVICE_PATH_PROTOCOL   *WinDp         = NULL;
-  EFI_HANDLE                 WinImage       = NULL;
-  EFI_LOADED_IMAGE_PROTOCOL  *WinLoaded     = NULL;
-  EFI_INPUT_KEY              Key;
+  EFI_STATUS                   Status;
+  EFI_HANDLE                   WinVol         = NULL;
+  CHAR16                       WinPath[128];
+  BOOLEAN                      PrimaryIsWinPe = FALSE;
+  EFI_HANDLE                   RescuePeVol    = NULL;
+  CHAR16                       RescuePePath[128];
+  BOOLEAN                      HasDualTarget  = FALSE;
+  EFI_DEVICE_PATH_PROTOCOL     *WinDp         = NULL;
+  EFI_HANDLE                   WinImage       = NULL;
+  EFI_LOADED_IMAGE_PROTOCOL    *WinLoaded     = NULL;
+  BIXI_RTVAR_CONTROL_PROTOCOL  *RtVarCtrl     = NULL;
+  EFI_INPUT_KEY                Key;
 
   mLogBuf = AllocateZeroPool (LOG_BUF_CAP);
   if (gST->ConOut != NULL) {
@@ -1430,6 +1562,9 @@ UefiMain (
   LogPrint ("=========================================================\r\n");
   LogPrint (" bixi-woa Stage 3 Zero-Flash Loader %a (SM8750/O8)\r\n", BIXI_LOADER_VER);
   LogPrint ("=========================================================\r\n");
+
+  // 0. Self-heal win_esp:\EFI\BOOT\BOOTAA64.EFI if Windows bfsvc ever touched it
+  SelfHealBootMenuOnOwnVolume (ImageHandle);
 
   // 1. Backup stock QCOM ACPI tables once
   BackupStockAcpiOnce (ImageHandle);
@@ -1599,6 +1734,9 @@ UefiMain (
     LogPrint ("  LoadImage OK\r\n");
   }
 
+  // Arm zero-flash in-RAM UEFI Runtime Variable Emulator (BootCurrent/BootOrder/Boot0000 + runtime SetVariable)
+  RtVarCtrl = ArmRtVarEmulator (ImageHandle, WinVol, WinPath);
+
   // Disarm UEFI 5-minute BDS watchdog so first-boot Windows Setup specialize never gets interrupted
   gBS->SetWatchdogTimer (0, 0, 0, NULL);
 
@@ -1606,6 +1744,10 @@ UefiMain (
   SaveLogToOwnVolume (ImageHandle);
 
   Status = gBS->StartImage (WinImage, NULL, NULL);
+  if (RtVarCtrl != NULL) {
+    RtVarCtrl->Deactivate ();
+  }
+  SelfHealBootMenuOnOwnVolume (ImageHandle);
   LogPrint ("\r\n  bootmgfw.efi returned: %r\r\n", Status);
   LogPrint ("  Restoring stock QCOM UEFI tables -> returning to Boot Menu in 5s...\r\n");
   SaveLogToOwnVolume (ImageHandle);
@@ -1616,3 +1758,4 @@ UefiMain (
   }
   return Status;
 }
+
