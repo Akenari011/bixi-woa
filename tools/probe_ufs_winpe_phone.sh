@@ -21,7 +21,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.1-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.2-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -146,7 +146,7 @@ fetch_cached() {
     return 0
   fi
   echo "  [下载] ${base}..."
-  curl -fL --progress-bar "$url" -o "${dest}.tmp"
+  curl -fsSL "$url" -o "${dest}.tmp"
   verify_sha "${dest}.tmp" "$expect"
   mv -f "${dest}.tmp" "$dest"
 }
@@ -218,7 +218,7 @@ if awk -v d="${RAWDUMP}" '$1==d {found=1} END{exit !found}' /proc/mounts; then
   exit 1
 fi
 HEAD8="$(dd if="${RAWDUMP}" bs=8 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-echo "  [安全通过] win_esp=${WIN_ESP_DEV} ($((WIN_ESP_BYTES / 1048576)) MiB), win_os=${WIN_OS_DEV} ($((WIN_OS_BYTES / 1073741824)) GiB), rawdump=${RAWDUMP} (head8=${HEAD8})"
+echo "  [安全通过] win_esp=${WIN_ESP_DEV} (${WIN_ESP_MIB} MiB), win_os=${WIN_OS_DEV} (${WIN_OS_GIB} GiB), rawdump=${RAWDUMP} (head8=${HEAD8})"
 
 if [ ! -f /sdcard/Download/bixi_rawdump_head1m_bak.bin ]; then
   dd if="${RAWDUMP}" of=/sdcard/Download/bixi_rawdump_head1m_bak.bin bs=1M count=1 2>/dev/null
@@ -269,10 +269,10 @@ fetch_cached "${MS_BASE}/${CAB_WIM}" "${MS_CACHE}/${CAB_WIM}" "${SHA_WIM}"
   -F fila9173a41a7495d17b9282d42983dd3cd \
   -F filcd49672825a00f7eb126b7c4b8cc6211 \
   -F fil0044398d0b4b964d55fd6452f25bf0a3 \
-  "${MS_CACHE}/${CAB_UAP}"
-"${CAB_BIN}" -q -d "${STAGE}/ext" -F filf6356703147169a9a35ca5b2c66bd584 "${MS_CACHE}/${CAB_BCD}"
-"${CAB_BIN}" -q -d "${STAGE}/ext" -F fil4d1e1a24679993351570b3a1a9b1fb1c "${MS_CACHE}/${CAB_MUI}"
-"${CAB_BIN}" -q -d "${STAGE}/ext" -F fil5f72e8ecdc1570b7c59ebb89c3be8355 "${MS_CACHE}/${CAB_WIM}"
+  "${MS_CACHE}/${CAB_UAP}" 2>/dev/null
+"${CAB_BIN}" -q -d "${STAGE}/ext" -F filf6356703147169a9a35ca5b2c66bd584 "${MS_CACHE}/${CAB_BCD}" 2>/dev/null
+"${CAB_BIN}" -q -d "${STAGE}/ext" -F fil4d1e1a24679993351570b3a1a9b1fb1c "${MS_CACHE}/${CAB_MUI}" 2>/dev/null
+"${CAB_BIN}" -q -d "${STAGE}/ext" -F fil5f72e8ecdc1570b7c59ebb89c3be8355 "${MS_CACHE}/${CAB_WIM}" 2>/dev/null
 
 verify_sha "${STAGE}/ext/fil64d56a4a9083ab078bf24e6c06c7696d" "${SHA_BOOTMGFW}"
 verify_sha "${STAGE}/ext/filf6356703147169a9a35ca5b2c66bd584" "${SHA_BCD_FILE}"

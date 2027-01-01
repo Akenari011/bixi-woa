@@ -178,8 +178,10 @@ int main(int argc, char **argv) {
     printf("WIN_ESP_INDEX=%d\n", esp_idx);
     printf("WIN_ESP_GUID_RAW=%s\n", e_hex);
     printf("WIN_ESP_BYTES=%" PRIu64 "\n", esp_bytes);
+    printf("WIN_ESP_MIB=%" PRIu64 "\n", esp_bytes >> 20);
     printf("WIN_OS_INDEX=%d\n", os_idx);
     printf("WIN_OS_GUID_RAW=%s\n", o_hex);
     printf("WIN_OS_BYTES=%" PRIu64 "\n", os_bytes);
+    printf("WIN_OS_GIB=%" PRIu64 "\n", os_bytes >> 30);
     return 0;
 }

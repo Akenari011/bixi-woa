@@ -87,7 +87,7 @@ if [ ! -f "${IMG_PATH}" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.1-stage3a-ufs}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.3.2-stage3a-ufs}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 GH_BASE_V025="https://github.com/Akenari011/bixi-woa/releases/download/v0.2.5-stage2-winpe"
 MS_BASE="https://download.microsoft.com/download/a4a79e7a-f085-41c4-aebf-2538fd000790/adkwinpeaddons/Installers"
@@ -198,7 +198,7 @@ fetch_cached() {
     return 0
   fi
   echo "  [下载] ${base}..."
-  curl -fL --progress-bar "$url" -o "${dest}.tmp"
+  curl -fsSL "$url" -o "${dest}.tmp"
   verify_sha "${dest}.tmp" "$expect"
   mv -f "${dest}.tmp" "$dest"
 }
@@ -277,8 +277,8 @@ fi
 BOOTMENU_SHA_INIT="$(sha256_of "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI")"
 umount "${ESP_MNT}"
 
-echo "  [安全通过] win_esp=${WIN_ESP_DEV} (idx=${WIN_ESP_INDEX}, $((WIN_ESP_BYTES / 1048576)) MiB)"
-echo "  [安全通过] win_os =${WIN_OS_DEV} (idx=${WIN_OS_INDEX}, $((WIN_OS_BYTES / 1073741824)) GiB)"
+echo "  [安全通过] win_esp=${WIN_ESP_DEV} (idx=${WIN_ESP_INDEX}, ${WIN_ESP_MIB} MiB)"
+echo "  [安全通过] win_os =${WIN_OS_DEV} (idx=${WIN_OS_INDEX}, ${WIN_OS_GIB} GiB)"
 echo "  [安全通过] BixiBootMenu.efi sha256=${BOOTMENU_SHA_INIT} (全程只读保护)"
 
 echo "[3/8] 解析安装源镜像 (免 loop 挂载支持 >4 GiB UDF ISO / WIM / ESD)..."

@@ -17,10 +17,254 @@
 
 #include <errno.h>
 #include <hivex.h>
+#include <iconv.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+/*
+ * Self-contained iconv implementation for static Android ARM64 builds.
+ *
+ * glibc's static iconv_open() attempts to load /usr/lib/.../gconv/ modules at
+ * runtime for LATIN1 and UTF-16LE, which fails on Android where /usr/lib/gconv
+ * does not exist (causing libhivex node name decoding to return NULL).
+ * Providing iconv_open/iconv/iconv_close directly in this translation unit
+ * satisfies libhivex's four conversion pairs (UTF-8 <-> LATIN1, UTF-8 <-> UTF-16LE)
+ * purely in memory with zero external gconv dependencies.
+ */
+enum {
+    BIXI_IC_UTF8_TO_LATIN1  = 1,
+    BIXI_IC_LATIN1_TO_UTF8  = 2,
+    BIXI_IC_UTF8_TO_UTF16LE = 3,
+    BIXI_IC_UTF16LE_TO_UTF8 = 4,
+};
+
+static int is_enc_utf8(const char *s) {
+    return strcasecmp(s, "UTF-8") == 0 || strcasecmp(s, "UTF8") == 0;
+}
+
+static int is_enc_latin1(const char *s) {
+    return strcasecmp(s, "LATIN1") == 0 || strcasecmp(s, "ISO-8859-1") == 0 ||
+           strcasecmp(s, "ISO8859-1") == 0;
+}
+
+static int is_enc_utf16le(const char *s) {
+    return strcasecmp(s, "UTF-16LE") == 0 || strcasecmp(s, "UTF16LE") == 0;
+}
+
+iconv_t iconv_open(const char *tocode, const char *fromcode) {
+    if (!tocode || !fromcode) {
+        errno = EINVAL;
+        return (iconv_t)-1;
+    }
+    if (is_enc_latin1(tocode) && is_enc_utf8(fromcode))
+        return (iconv_t)(uintptr_t)BIXI_IC_UTF8_TO_LATIN1;
+    if (is_enc_utf8(tocode) && is_enc_latin1(fromcode))
+        return (iconv_t)(uintptr_t)BIXI_IC_LATIN1_TO_UTF8;
+    if (is_enc_utf16le(tocode) && is_enc_utf8(fromcode))
+        return (iconv_t)(uintptr_t)BIXI_IC_UTF8_TO_UTF16LE;
+    if (is_enc_utf8(tocode) && is_enc_utf16le(fromcode))
+        return (iconv_t)(uintptr_t)BIXI_IC_UTF16LE_TO_UTF8;
+    errno = EINVAL;
+    return (iconv_t)-1;
+}
+
+int iconv_close(iconv_t cd) {
+    (void)cd;
+    return 0;
+}
+
+static int decode_utf8_one(const uint8_t *p, size_t avail, uint32_t *cp, size_t *consumed) {
+    uint8_t b0 = p[0];
+    if (b0 < 0x80) {
+        *cp = b0;
+        *consumed = 1;
+        return 0;
+    }
+    if ((b0 & 0xE0) == 0xC0) {
+        if (avail < 2) { errno = EINVAL; return -1; }
+        if ((p[1] & 0xC0) != 0x80) { errno = EILSEQ; return -1; }
+        uint32_t v = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        if (v < 0x80) { errno = EILSEQ; return -1; }
+        *cp = v;
+        *consumed = 2;
+        return 0;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        if (avail < 3) { errno = EINVAL; return -1; }
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) { errno = EILSEQ; return -1; }
+        uint32_t v = ((uint32_t)(b0 & 0x0F) << 12) |
+                     ((uint32_t)(p[1] & 0x3F) << 6) |
+                     (uint32_t)(p[2] & 0x3F);
+        if (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF)) { errno = EILSEQ; return -1; }
+        *cp = v;
+        *consumed = 3;
+        return 0;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        if (avail < 4) { errno = EINVAL; return -1; }
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) {
+            errno = EILSEQ;
+            return -1;
+        }
+        uint32_t v = ((uint32_t)(b0 & 0x07) << 18) |
+                     ((uint32_t)(p[1] & 0x3F) << 12) |
+                     ((uint32_t)(p[2] & 0x3F) << 6) |
+                     (uint32_t)(p[3] & 0x3F);
+        if (v < 0x10000 || v > 0x10FFFF) { errno = EILSEQ; return -1; }
+        *cp = v;
+        *consumed = 4;
+        return 0;
+    }
+    errno = EILSEQ;
+    return -1;
+}
+
+static size_t encode_utf8_one(uint32_t cp, uint8_t out[4]) {
+    if (cp < 0x80) {
+        out[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (uint8_t)(0xC0 | (cp >> 6));
+        out[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (uint8_t)(0xE0 | (cp >> 12));
+        out[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (uint8_t)(0xF0 | (cp >> 18));
+    out[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (uint8_t)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+size_t iconv(iconv_t cd, char **inbuf, size_t *inbytesleft,
+             char **outbuf, size_t *outbytesleft)
+{
+    uintptr_t mode = (uintptr_t)cd;
+    if (mode < BIXI_IC_UTF8_TO_LATIN1 || mode > BIXI_IC_UTF16LE_TO_UTF8) {
+        errno = EBADF;
+        return (size_t)-1;
+    }
+    if (!inbuf || !*inbuf) {
+        return 0;
+    }
+    if (!inbytesleft || !outbuf || !*outbuf || !outbytesleft) {
+        errno = EINVAL;
+        return (size_t)-1;
+    }
+
+    while (*inbytesleft > 0) {
+        const uint8_t *in = (const uint8_t *)*inbuf;
+        uint8_t *out = (uint8_t *)*outbuf;
+
+        if (mode == BIXI_IC_UTF8_TO_LATIN1) {
+            uint32_t cp = 0;
+            size_t used = 0;
+            if (decode_utf8_one(in, *inbytesleft, &cp, &used) != 0)
+                return (size_t)-1;
+            if (cp > 0xFF) {
+                errno = EILSEQ;
+                return (size_t)-1;
+            }
+            if (*outbytesleft < 1) {
+                errno = E2BIG;
+                return (size_t)-1;
+            }
+            out[0] = (uint8_t)cp;
+            *inbuf += used;
+            *inbytesleft -= used;
+            *outbuf += 1;
+            *outbytesleft -= 1;
+        } else if (mode == BIXI_IC_LATIN1_TO_UTF8) {
+            uint8_t tmp[4];
+            size_t need = encode_utf8_one(in[0], tmp);
+            if (*outbytesleft < need) {
+                errno = E2BIG;
+                return (size_t)-1;
+            }
+            memcpy(out, tmp, need);
+            *inbuf += 1;
+            *inbytesleft -= 1;
+            *outbuf += need;
+            *outbytesleft -= need;
+        } else if (mode == BIXI_IC_UTF8_TO_UTF16LE) {
+            uint32_t cp = 0;
+            size_t used = 0;
+            if (decode_utf8_one(in, *inbytesleft, &cp, &used) != 0)
+                return (size_t)-1;
+            if (cp <= 0xFFFF) {
+                if (*outbytesleft < 2) {
+                    errno = E2BIG;
+                    return (size_t)-1;
+                }
+                out[0] = (uint8_t)(cp & 0xFF);
+                out[1] = (uint8_t)((cp >> 8) & 0xFF);
+                *outbuf += 2;
+                *outbytesleft -= 2;
+            } else {
+                if (*outbytesleft < 4) {
+                    errno = E2BIG;
+                    return (size_t)-1;
+                }
+                uint32_t u = cp - 0x10000U;
+                uint16_t hi = (uint16_t)(0xD800U + (u >> 10));
+                uint16_t lo = (uint16_t)(0xDC00U + (u & 0x3FFU));
+                out[0] = (uint8_t)(hi & 0xFF);
+                out[1] = (uint8_t)(hi >> 8);
+                out[2] = (uint8_t)(lo & 0xFF);
+                out[3] = (uint8_t)(lo >> 8);
+                *outbuf += 4;
+                *outbytesleft -= 4;
+            }
+            *inbuf += used;
+            *inbytesleft -= used;
+        } else { /* BIXI_IC_UTF16LE_TO_UTF8 */
+            if (*inbytesleft < 2) {
+                errno = EINVAL;
+                return (size_t)-1;
+            }
+            uint16_t u1 = (uint16_t)in[0] | ((uint16_t)in[1] << 8);
+            uint32_t cp = u1;
+            size_t used = 2;
+            if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
+                if (*inbytesleft < 4) {
+                    errno = EINVAL;
+                    return (size_t)-1;
+                }
+                uint16_t u2 = (uint16_t)in[2] | ((uint16_t)in[3] << 8);
+                if (u2 < 0xDC00U || u2 > 0xDFFFU) {
+                    errno = EILSEQ;
+                    return (size_t)-1;
+                }
+                cp = 0x10000U + (((uint32_t)(u1 - 0xD800U) << 10) | (uint32_t)(u2 - 0xDC00U));
+                used = 4;
+            } else if (u1 >= 0xDC00U && u1 <= 0xDFFFU) {
+                errno = EILSEQ;
+                return (size_t)-1;
+            }
+            uint8_t tmp[4];
+            size_t need = encode_utf8_one(cp, tmp);
+            if (*outbytesleft < need) {
+                errno = E2BIG;
+                return (size_t)-1;
+            }
+            memcpy(out, tmp, need);
+            *inbuf += used;
+            *inbytesleft -= used;
+            *outbuf += need;
+            *outbytesleft -= need;
+        }
+    }
+    return 0;
+}
 
 static hive_node_h ensure_child(hive_h *h, hive_node_h parent, const char *name) {
     hive_node_h c = hivex_node_get_child(h, parent, name);
