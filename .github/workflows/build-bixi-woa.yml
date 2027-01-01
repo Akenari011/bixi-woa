@@ -207,6 +207,7 @@ jobs:
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
             gh release upload "${REL_TAG}" dist/* --clobber
+            gh release edit "${REL_TAG}" --draft=false --prerelease=true --tag "${REL_TAG}"
           else
             gh release create "${REL_TAG}" dist/* \
               --prerelease \

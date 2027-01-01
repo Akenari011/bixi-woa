@@ -8,6 +8,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 
 set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
+export PATH="/system/bin:/system/xbin:${PATH:-}"
 
 if [ "$(id -u)" != "0" ]; then
   echo "[ERROR] 请在手机端使用 root 权限运行本脚本 (su -c ...)"

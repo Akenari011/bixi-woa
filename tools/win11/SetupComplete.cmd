@@ -62,9 +62,19 @@ if exist C:\Windows\Temp\bixi_ufs_adapt.txt (
     type C:\Windows\Temp\bixi_ufs_adapt.txt >> %LOG%
 )
 
-mountvol S: /s >nul 2>&1
+(
+echo select disk 0
+echo select partition 35
+echo assign letter=S noerr
+) > C:\Windows\Temp\dp_esp_on.txt
+diskpart /s C:\Windows\Temp\dp_esp_on.txt >nul 2>&1
 if exist S:\EFI\bixi-woa\ (
     copy /Y %LOG% S:\EFI\bixi-woa\bixi_win11_boot_report.txt >nul 2>&1
 )
-mountvol S: /d >nul 2>&1
+(
+echo select disk 0
+echo select partition 35
+echo remove letter=S noerr
+) > C:\Windows\Temp\dp_esp_off.txt
+diskpart /s C:\Windows\Temp\dp_esp_off.txt >nul 2>&1
 exit /b 0

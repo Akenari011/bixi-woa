@@ -22,6 +22,12 @@ static const uint8_t kEspTypeGuid[16] = {
     0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b
 };
 
+/* bixi-ios bixi_gpt_carve.c GUID_EFI_SYSTEM (...00A0C93BC93B, byte 13 = 0x3b) */
+static const uint8_t kBixiCarveEspTypeGuid[16] = {
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+    0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3b, 0xc9, 0x3b
+};
+
 static const uint8_t kBasicDataTypeGuid[16] = {
     0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
     0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7
@@ -125,8 +131,11 @@ int main(int argc, char **argv) {
         decode_utf16le_ascii(e + 0x38, 36, name);
 
         if (strcmp(name, "win_esp") == 0) {
-            if (memcmp(e, kEspTypeGuid, 16) != 0) {
-                fprintf(stderr, "[ERROR] win_esp type GUID is not EFI System Partition!\n");
+            if (memcmp(e, kEspTypeGuid, 16) != 0 &&
+                memcmp(e, kBixiCarveEspTypeGuid, 16) != 0) {
+                char bad_hex[33];
+                hex16(e, bad_hex);
+                fprintf(stderr, "[ERROR] win_esp has unexpected type GUID (raw=%s)!\n", bad_hex);
                 free(tbl);
                 return 1;
             }
