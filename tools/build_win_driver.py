@@ -34,7 +34,14 @@ def ensure_test_cert() -> tuple[Path, Path, Path]:
     cnf = CERT_DIR / "bixi_testsign.cnf"
 
     if key_pem.is_file() and cert_pem.is_file() and cert_der.is_file():
-        return key_pem, cert_pem, cert_der
+        cert_txt = subprocess.check_output(
+            ["openssl", "x509", "-in", str(cert_pem), "-noout", "-text"],
+            text=True,
+        )
+        if "1.3.6.1.4.1.311.10.3.6" not in cert_txt:
+            return key_pem, cert_pem, cert_der
+        shutil.rmtree(CERT_DIR)
+        CERT_DIR.mkdir(parents=True, exist_ok=True)
 
     cnf.write_text(
         "[ca]\n"
@@ -64,7 +71,7 @@ def ensure_test_cert() -> tuple[Path, Path, Path]:
         "[v3_codesign]\n"
         "basicConstraints = critical,CA:TRUE\n"
         "keyUsage = critical,digitalSignature,keyCertSign,cRLSign\n"
-        "extendedKeyUsage = codeSigning,1.3.6.1.4.1.311.10.3.6\n"
+        "extendedKeyUsage = codeSigning\n"
         "subjectKeyIdentifier = hash\n"
         "authorityKeyIdentifier = keyid:always,issuer\n",
         encoding="utf-8",
@@ -228,13 +235,14 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
     subprocess.run(link_cmd, check=True)
     audit_arm64_driver(unsigned_sys)
 
-    # Authenticode sign .sys with osslsigncode
+    # Authenticode sign .sys with osslsigncode (pinned to 2024-01-01 UTC <= phone pre-NTP RTC)
     subprocess.run(
         [
             "osslsigncode", "sign",
             "-certs", str(cert_pem),
             "-key", str(key_pem),
             "-h", "sha256",
+            "-time", "1704067200",
             "-n", f"bixi-woa {name}",
             "-i", "https://github.com/Akenari011/bixi-woa",
             "-in", str(unsigned_sys),

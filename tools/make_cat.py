@@ -95,23 +95,29 @@ def der_oid(oid_str: str) -> bytes:
 
 
 # Standard OIDs
+OID_PKCS7_SIGNED_DATA = "1.2.840.113549.1.7.2"
 OID_SHA256 = "2.16.840.1.101.3.4.2.1"
 OID_CTL = "1.3.6.1.4.1.311.10.1"
 OID_CATALOG_LIST = "1.3.6.1.4.1.311.12.1.1"
 OID_CATALOG_LIST_MEMBER2 = "1.3.6.1.4.1.311.12.1.3"
 OID_CAT_NAMEVALUE = "1.3.6.1.4.1.311.12.2.1"
+OID_CAT_MEMBERINFO = "1.3.6.1.4.1.311.12.2.2"
 OID_CAT_MEMBERINFO2 = "1.3.6.1.4.1.311.12.2.3"
 OID_SPC_INDIRECT_DATA = "1.3.6.1.4.1.311.2.1.4"
 OID_SPC_PE_IMAGE_DATA = "1.3.6.1.4.1.311.2.1.15"
 OID_SPC_CAB_DATA = "1.3.6.1.4.1.311.2.1.25"
 
+# Fixed signing epoch: 2024-01-01 00:00:00 UTC (strictly <= phone pre-NTP Qualcomm RTC 2024-04-01)
+SIGN_EPOCH_UTC = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+SIGN_EPOCH_UNIX = "1704067200"
+
 
 # ---------------------------------------------------------------------------
-# PE32/PE32+ Authenticode SHA-256 Digest
+# PE32/PE32+ Authenticode Digest (SHA-256 / SHA-1)
 # ---------------------------------------------------------------------------
 
-def pe_authenticode_sha256(path: Path) -> bytes:
-    """Compute Microsoft Authenticode SHA-256 digest of a PE32/PE32+ file."""
+def pe_authenticode_digest(path: Path, algo: str = "sha256") -> bytes:
+    """Compute Microsoft Authenticode digest (sha256 or sha1) of a PE32/PE32+ file."""
     data = path.read_bytes()
     if data[:2] != b"MZ":
         raise ValueError(f"{path} is not a PE image")
@@ -135,7 +141,7 @@ def pe_authenticode_sha256(path: Path) -> bytes:
     size_of_headers = struct.unpack_from("<I", data, opt_off + 60)[0]
     cert_rva, cert_size = struct.unpack_from("<II", data, secdir_off)
 
-    h = hashlib.sha256()
+    h = hashlib.new(algo)
     # 1. From start to CheckSum (exclude 4-byte CheckSum)
     h.update(data[0:checksum_off])
     # 2. After CheckSum to Security Directory entry (exclude 8-byte Security Dir)
@@ -166,6 +172,11 @@ def pe_authenticode_sha256(path: Path) -> bytes:
     return h.digest()
 
 
+def pe_authenticode_sha256(path: Path) -> bytes:
+    """Compute Microsoft Authenticode SHA-256 digest of a PE32/PE32+ file."""
+    return pe_authenticode_digest(path, "sha256")
+
+
 def _cat_namevalue_attr(name: str, value: str, flags: int = 0x10010001) -> bytes:
     """Encode CAT_NAMEVALUE_OBJID as an attribute (for member or extension)."""
     val_bytes = (value + "\x00").encode("utf-16-le")
@@ -177,34 +188,49 @@ def _cat_namevalue_attr(name: str, value: str, flags: int = 0x10010001) -> bytes
     return inner
 
 
-def _build_member(path: Path, is_pe: bool) -> bytes:
+def _build_member_entries(path: Path, is_pe: bool) -> list[tuple[bytes, bytes]]:
+    """Build Inf2Cat-compatible Catalog v2 SHA-256 + SHA-1 index entries for a file."""
     if is_pe:
-        digest = pe_authenticode_sha256(path)
-        # SPC_PE_IMAGE_DATA: { BIT STRING (00), [0] { [2] { [0] "" } } }
+        digest256 = pe_authenticode_digest(path, "sha256")
+        digest1 = pe_authenticode_digest(path, "sha1")
+        # Exact Microsoft / osslsigncode SPC_PE_IMAGE_DATA with "<<<Obsolete>>>" SpcLink
+        obsolete_bmp = "<<<Obsolete>>>".encode("utf-16-be")
         spc_type_val = der_seq(
-            der_bitstring(b"\x00", 0),
-            der_ctx(0, der_ctx(2, der_ctx(0, b"", constructed=False), constructed=True), constructed=True),
+            der_bitstring(b"\x80", 7),
+            der_ctx(
+                0,
+                der_ctx(2, der_ctx(0, obsolete_bmp, constructed=False), constructed=True),
+                constructed=True,
+            ),
         )
         spc_data = der_seq(der_oid(OID_SPC_PE_IMAGE_DATA), spc_type_val)
         member_info2 = der_ctx(0, b"", constructed=False)
+        sip_guid = "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}"
     else:
-        digest = hashlib.sha256(path.read_bytes()).digest()
+        raw = path.read_bytes()
+        digest256 = hashlib.sha256(raw).digest()
+        digest1 = hashlib.sha1(raw).digest()
         # Flat file / INF uses SPC_CAB_DATA (1.3.6.1.4.1.311.2.1.25) with empty SpcLink
         spc_data = der_seq(
             der_oid(OID_SPC_CAB_DATA),
             der_ctx(2, der_ctx(0, b"", constructed=False), constructed=True),
         )
         member_info2 = der_ctx(2, b"", constructed=False)
+        sip_guid = "{DE351A42-8E59-11D0-8C47-00C04FC295EE}"
 
     digest_info = der_seq(
         der_seq(der_oid(OID_SHA256), der_null()),
-        der_octet(digest),
+        der_octet(digest256),
     )
     spc_indirect = der_seq(spc_data, digest_info)
 
     attr_memberinfo2 = der_seq(
         der_oid(OID_CAT_MEMBERINFO2),
         der_set(member_info2),
+    )
+    attr_memberinfo = der_seq(
+        der_oid(OID_CAT_MEMBERINFO),
+        der_set(der_seq(der_bmpstring(sip_guid), der_int(0x200))),
     )
     attr_indirect = der_seq(
         der_oid(OID_SPC_INDIRECT_DATA),
@@ -214,15 +240,17 @@ def _build_member(path: Path, is_pe: bool) -> bytes:
         der_oid(OID_CAT_NAMEVALUE),
         der_set(_cat_namevalue_attr("File", path.name.lower())),
     )
-    attr_osattr = der_seq(
-        der_oid(OID_CAT_NAMEVALUE),
-        der_set(_cat_namevalue_attr("OSAttr", "2:10.0")),
-    )
 
-    return der_seq(
-        der_octet(digest),
-        der_set(attr_memberinfo2, attr_indirect, attr_file, attr_osattr),
+    entry_sha256 = der_seq(
+        der_octet(digest256),
+        der_set(attr_memberinfo2, attr_memberinfo, attr_indirect, attr_file),
     )
+    # Inf2Cat v2 also emits a 20-byte SHA-1 index stub with CAT_MEMBERINFO2 for legacy lookup callers
+    entry_sha1 = der_seq(
+        der_octet(digest1),
+        der_set(attr_memberinfo2),
+    )
+    return [(digest256, entry_sha256), (digest1, entry_sha1)]
 
 
 def build_and_sign_catalog(
@@ -232,15 +260,18 @@ def build_and_sign_catalog(
     key_pem: Path,
     out_cat: Path,
 ) -> None:
-    """Build a signed Windows Security Catalog v2 (.cat) file."""
-    members = [_build_member(p, is_pe) for p, is_pe in files]
-    # Sort members by digest bytes for deterministic output
-    members.sort()
+    """Build and Authenticode-sign a genuine PKCS#7 Windows Security Catalog v2 (.cat) file."""
+    member_pairs: list[tuple[bytes, bytes]] = []
+    for p, is_pe in files:
+        member_pairs.extend(_build_member_entries(p, is_pe))
+    # Sort members lexicographically by ReferenceTag digest bytes
+    member_pairs.sort(key=lambda item: item[0])
+    members = [entry for _, entry in member_pairs]
 
     exts = [
         der_seq(
             der_oid(OID_CAT_NAMEVALUE),
-            der_octet(_cat_namevalue_attr("OS", "10_0_ARM64")),
+            der_octet(_cat_namevalue_attr("OS", "10_ARM64,10_NI_ARM64,10_GE_ARM64")),
         ),
         der_seq(
             der_oid(OID_CAT_NAMEVALUE),
@@ -258,44 +289,73 @@ def build_and_sign_catalog(
     ctl_body = der_seq(
         der_seq(der_oid(OID_CATALOG_LIST)),
         der_octet(os.urandom(16)),
-        der_utctime(datetime(2018, 1, 1, 0, 0, 0, tzinfo=timezone.utc)),
+        der_utctime(SIGN_EPOCH_UTC),
         der_seq(der_oid(OID_CATALOG_LIST_MEMBER2), der_null()),
         der_seq(*members),
         der_ctx(0, der_seq(*exts), constructed=True),
     )
 
+    # Wrap CTL directly in RFC 2315 PKCS#7 SignedData ([0] EXPLICIT SEQUENCE, NOT CMS OCTET STRING)
+    # so osslsigncode signs it with full Authenticode authenticatedAttributes (SPC_SP_OPUS_INFO,
+    # contentType=1.3.6.1.4.1.311.10.1, signingTime=2024-01-01, messageDigest over CTL inner bytes).
+    unsigned_pkcs7_cat = der_seq(
+        der_oid(OID_PKCS7_SIGNED_DATA),
+        der_ctx(
+            0,
+            der_seq(
+                der_int(1),
+                der_set(),
+                der_seq(
+                    der_oid(OID_CTL),
+                    der_ctx(0, ctl_body, constructed=True),
+                ),
+                der_set(),
+            ),
+            constructed=True,
+        ),
+    )
+
     with tempfile.TemporaryDirectory() as td:
-        ctl_bin = Path(td) / "ctl.der"
-        ctl_bin.write_bytes(ctl_body)
+        unsigned_cat = Path(td) / "unsigned.cat"
+        unsigned_cat.write_bytes(unsigned_pkcs7_cat)
         subprocess.run(
             [
-                "openssl", "cms", "-sign",
-                "-nodetach", "-binary",
-                "-in", str(ctl_bin),
+                "osslsigncode", "sign",
+                "-certs", str(cert_pem),
+                "-key", str(key_pem),
+                "-h", "sha256",
+                "-time", SIGN_EPOCH_UNIX,
+                "-n", f"bixi-woa {out_cat.stem} Security Catalog",
+                "-i", "https://github.com/Akenari011/bixi-woa",
+                "-in", str(unsigned_cat),
                 "-out", str(out_cat),
-                "-outform", "DER",
-                "-signer", str(cert_pem),
-                "-inkey", str(key_pem),
-                "-econtent_type", OID_CTL,
-                "-md", "sha256",
-                "-noattr",
-            ],
-            check=True,
-        )
-        # Verify signature immediately
-        subprocess.run(
-            [
-                "openssl", "cms", "-verify",
-                "-inform", "DER",
-                "-in", str(out_cat),
-                "-CAfile", str(cert_pem),
-                "-noverify",
-                "-out", str(Path(td) / "verified.der"),
             ],
             check=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
+        # Verify catalog PKCS#7 signature + authenticatedAttributes
+        subprocess.run(
+            [
+                "osslsigncode", "verify",
+                "-CAfile", str(cert_pem),
+                "-in", str(out_cat),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        # Verify every PE member resolves and validates against the signed .cat
+        for p, is_pe in files:
+            if is_pe:
+                subprocess.run(
+                    [
+                        "osslsigncode", "verify",
+                        "-CAfile", str(cert_pem),
+                        "-catalog", str(out_cat),
+                        "-in", str(p),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
 
 
 def cert_der_to_reg_blob(der_cert: bytes) -> tuple[str, bytes]:

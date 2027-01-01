@@ -386,12 +386,20 @@ static int cmd_inject_cert(const char *sw_path, const char *thumb, const char *b
     hive_node_h root = hivex_root(h);
     hive_node_h ms = ensure_child(h, root, "Microsoft");
     hive_node_h sc = ms ? ensure_child(h, ms, "SystemCertificates") : 0;
+    hive_node_h ec = ms ? ensure_child(h, ms, "EnterpriseCertificates") : 0;
+    hive_node_h pol = ensure_child(h, root, "Policies");
+    hive_node_h pol_ms = pol ? ensure_child(h, pol, "Microsoft") : 0;
+    hive_node_h pol_sc = pol_ms ? ensure_child(h, pol_ms, "SystemCertificates") : 0;
     int rc = 0;
-    if (!sc) {
+    if (!sc || !ec || !pol_sc) {
         rc = 1;
     } else {
         rc |= inject_cert_into_store(h, sc, "ROOT", thumb, blob, (size_t)fsz);
         rc |= inject_cert_into_store(h, sc, "TrustedPublisher", thumb, blob, (size_t)fsz);
+        rc |= inject_cert_into_store(h, ec, "ROOT", thumb, blob, (size_t)fsz);
+        rc |= inject_cert_into_store(h, ec, "TrustedPublisher", thumb, blob, (size_t)fsz);
+        rc |= inject_cert_into_store(h, pol_sc, "ROOT", thumb, blob, (size_t)fsz);
+        rc |= inject_cert_into_store(h, pol_sc, "TrustedPublisher", thumb, blob, (size_t)fsz);
     }
 
     if (rc == 0 && hivex_commit(h, NULL, 0) != 0) {
