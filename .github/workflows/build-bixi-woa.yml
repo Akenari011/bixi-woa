@@ -25,10 +25,22 @@ jobs:
       - name: Checkout bixi-woa
         uses: actions/checkout@v4
 
+      - name: Restore cached APT toolchain packages (.deb)
+        id: cache_apt
+        uses: actions/cache@v4
+        with:
+          path: .work/apt_cache
+          key: bixi-woa-apt-u2404-v1
+
       - name: Install cross-compilation & driver signing toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          mkdir -p "$PWD/.work/apt_cache/partial"
+          if [ "${{ steps.cache_apt.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+          else
+            sudo apt-get update || true
+          fi
+          sudo apt-get -o Dir::Cache::archives="$PWD/.work/apt_cache" install -y --no-install-recommends \
             acpica-tools \
             build-essential \
             clang \
@@ -43,21 +55,38 @@ jobs:
             osslsigncode \
             pkg-config \
             uuid-dev
+          sudo rm -rf "$PWD/.work/apt_cache/partial" "$PWD/.work/apt_cache/lock"
+          sudo chown -R "$(id -u):$(id -g)" "$PWD/.work/apt_cache"
 
       - name: Run public repository compliance & ACPI (0E/0W) gate
         run: python3 tools/verify_public_tree.py
 
-      - name: Cache upstream EDK2 & cross-compiled static ARM64 libraries
+      - name: Restore cached EDK2 tree & compiled BaseTools
+        uses: actions/cache@v4
+        with:
+          path: .work/edk2
+          key: bixi-woa-edk2-stable202408-u2404-v1
+          restore-keys: |
+            bixi-woa-edk2-stable202408-u2404-
+
+      - name: Restore cached EDK2 incremental AArch64 build objects
+        uses: actions/cache@v4
+        with:
+          path: .work/edk2_ws/Build
+          key: bixi-woa-edk2-objs-u2404-${{ hashFiles('uefi/Platforms/Xiaomi/bixiPkg/Applications/**', 'uefi/Platforms/Xiaomi/bixiPkg/Acpi/**') }}
+          restore-keys: |
+            bixi-woa-edk2-objs-u2404-
+
+      - name: Restore cached ARM64 static libraries, tarballs & binaries
         uses: actions/cache@v4
         with:
           path: |
-            .work/edk2
             .work/arm64_static_build/tarballs
             .work/arm64_static_build/prefix
             .work/arm64_static_build/cached_bins
-          key: bixi-woa-deps-u2404-${{ hashFiles('tools/build_loader_edk2.py', 'tools/build_phone_tools.sh') }}
+          key: bixi-woa-arm64-static-u2404-${{ hashFiles('tools/build_phone_tools.sh') }}
           restore-keys: |
-            bixi-woa-deps-u2404-
+            bixi-woa-arm64-static-u2404-
 
       - name: Build BixiWoaLoader.efi (EDK2 AArch64 RELEASE)
         run: python3 tools/build_loader_edk2.py

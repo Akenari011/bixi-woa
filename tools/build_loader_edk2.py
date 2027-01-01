@@ -105,10 +105,12 @@ def main() -> int:
             check=True,
         )
 
-    # Ensure MdePkg MipiSysTLib include path exists without pulling 1 GB of submodules
-    (edk2_dir / "MdePkg" / "Library" / "MipiSysTLib" / "mipisyst" / "library" / "include").mkdir(
-        parents=True, exist_ok=True
-    )
+    # Ensure MdePkg / MdeModulePkg submodule include paths exist without pulling 1 GB of submodules
+    for sub_inc in (
+        edk2_dir / "MdePkg" / "Library" / "MipiSysTLib" / "mipisyst" / "library" / "include",
+        edk2_dir / "MdeModulePkg" / "Library" / "BrotliCustomDecompressLib" / "brotli" / "c" / "include",
+    ):
+        sub_inc.mkdir(parents=True, exist_ok=True)
 
     # 1. Regenerate BixiAcpiBlobs.h from latest Dsdt.asl
     subprocess.run([sys.executable, str(repo / "tools" / "gen_acpi_blobs.py")], cwd=repo, check=True)
