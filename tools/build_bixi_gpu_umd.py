@@ -237,6 +237,15 @@ def stage_open_source_vk_gl(gfx_zip: Path) -> None:
 
 
 def main() -> int:
+    expected = (
+        "nxd3d.dll", "nxd3d32.dll", "nxvk.dll", "nxvk64.dll", "nxvk32.dll",
+        "nxgl.dll", "nxgl32.dll", "nxicd.dll", "nxicd32.dll",
+        "bixi-nxd3d-source.tar.xz", "bixi-gpu-vk-icd.tar.gz",
+    )
+    if all((OUT_DIR / f).is_file() and (OUT_DIR / f).stat().st_size > 1024 for f in expected) and (OUT_DIR / "licences").is_dir():
+        print(f"[CACHE] Reusing prebuilt bixi 1224x2912 GPU UMD bundle in {OUT_DIR}")
+        return 0
+
     mingw_bin = ensure_llvm_mingw()
     src_tar = download_cached(NX_D3D_SRC_URL, CACHE_DIR / "nxd3d-source-2027.01.02.tar.xz")
     gfx_zip = download_cached(NX_GFX_ZIP_URL, CACHE_DIR / "nx789j-woa-graphics-2027.01.02.zip")

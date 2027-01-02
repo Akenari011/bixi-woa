@@ -18,7 +18,7 @@ EVT_WDF_OBJECT_CONTEXT_DESTROY NxwfRxDestroy;
 static VOID
 RegDword(PCWSTR Name, ULONG Val)
 {
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters", Name, REG_DWORD, &Val, sizeof(Val));
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters", Name, REG_DWORD, &Val, sizeof(Val));
 }
 
 static ULONG
@@ -30,20 +30,20 @@ RegReadDword(PCWSTR Name, ULONG Default)
     q[0].Name = (PWSTR)Name;
     q[0].EntryContext = &v;
     q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
-    return NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters", q, NULL, NULL)) ? v : Default;
+    return NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters", q, NULL, NULL)) ? v : Default;
 }
 
 static VOID
 RegBin(PCWSTR Name, PVOID Val, ULONG Len)
 {
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters", Name, REG_BINARY, Val, Len);
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters", Name, REG_BINARY, Val, Len);
 }
 
 static VOID
 RegStr(PCWSTR Name, PCWSTR Val)
 {
     ULONG len = (ULONG)((wcslen(Val) + 1) * sizeof(WCHAR));
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters", Name, REG_SZ, (PVOID)Val, len);
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters", Name, REG_SZ, (PVOID)Val, len);
 }
 
 /* The STA MAC is fixed in SOFTWARE\nxpeach StaMac (nxpeach mode 11 uses it for the vdev; the firmware READY MAC
@@ -1262,14 +1262,14 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     WDF_DRIVER_CONFIG cfg;
     ULONG arm = 0;
     RTL_QUERY_REGISTRY_TABLE q[2];
-    RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters");
+    RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters");
     /* Boot-loop guard: Arm 0 = refuse to load, 1 = one load only, 2 = persistent. */
     RtlZeroMemory(q, sizeof(q));
     q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
     q[0].Name = L"Arm";
     q[0].EntryContext = &arm;
     q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
-    (void)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxwifi\\Parameters", q, NULL, NULL);
+    (void)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"BixiWifi\\Parameters", q, NULL, NULL);
     if (arm == 1) RegDword(L"Arm", 0);
     if (arm != 1 && arm != 2) {
         RegStr(L"Phase", L"not-armed");

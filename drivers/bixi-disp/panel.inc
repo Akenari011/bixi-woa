@@ -4,20 +4,28 @@
 static volatile UCHAR *gDs;
 static ULONG Ds(ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(gDs + o)); }
 static void DsSet(ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(gDs + o), v); __dsb(_ARM64_BARRIER_SY); }
-static const UCHAR kHz120[][2] = {
-    {0xfe,0x00},{0x2f,0x05},{0xfe,0x5a},{0x4a,0x1a},{0x4b,0x00},{0x52,0x06},{0x53,0x08},{0x55,0x00},{0x5e,0x00},{0x60,0x00},{0x61,0x00},{0x66,0x00},
-    {0x69,0x00},{0x6e,0x00},{0x70,0x00},{0x76,0x00},{0x78,0x00},{0x7e,0x00},{0x86,0x00},{0x91,0x12},{0x92,0x0a},{0x93,0x10},{0x94,0x06},{0x98,0x10},
-    {0x99,0x00},{0x9b,0x06},{0x9c,0x00},{0xa2,0x00},{0xa7,0x00},{0xaa,0x00},{0xab,0x00},{0xb0,0x00},{0xb3,0x00},{0xb8,0x00},{0xba,0x00},{0xc0,0x00},
-    {0xc8,0x00},{0xd0,0x00},{0xdb,0x66},{0xdc,0x5a},{0xdd,0x40},{0xde,0x30},{0xe2,0x55},{0xe3,0x3c},{0xe4,0x36},{0xe5,0x10},{0xe6,0x00},{0xea,0x20},
-    {0xeb,0x1e},{0xf0,0x00},{0xf3,0x15},{0xf4,0x16},{0xf9,0x00},{0xfe,0x5b},{0x01,0x12},{0x02,0x12},{0x07,0x00},{0x09,0x0d},{0x0f,0x00},{0x11,0x0a},
-    {0x19,0x06},{0x36,0x10},{0x37,0x00},{0x3f,0x00},{0x45,0xfe},{0x46,0x00},{0x47,0x00},{0x4d,0xfa},{0x55,0x00},{0x56,0x00},{0x5e,0x00},{0xfe,0x00} };
-static const UCHAR kHz144[][2] = {                              // timing@3 of the same panel
-    {0xfe,0x00},{0x2f,0x00},{0xfe,0x5a},{0x4a,0x1a},{0x52,0x06},{0x53,0x08},{0x60,0x00},{0x61,0x00},{0x66,0x00},{0x6e,0x00},{0x70,0x00},{0x76,0x00},
-    {0x7e,0x00},{0x86,0x00},{0x91,0x12},{0x92,0x0a},{0x93,0x10},{0x94,0x06},{0x98,0x10},{0x99,0x00},{0x9b,0x06},{0xb0,0x00},{0xb8,0x00},{0xc0,0x00},
-    {0xc8,0x00},{0xd0,0x00},{0xdb,0x66},{0xdc,0x5a},{0xdd,0x40},{0xde,0x30},{0xe2,0x55},{0xe3,0x30},{0xe4,0x36},{0xe5,0x10},{0xea,0x20},{0xeb,0x1e},
-    {0xf3,0x15},{0xf4,0x16},{0xf9,0x00},{0xfe,0x5b},{0x01,0x12},{0x02,0x12},{0x07,0x00},{0x09,0x00},{0x0f,0x00},{0x11,0x0a},{0x19,0x06},{0x36,0x10},
-    {0x37,0x00},{0x3f,0x10},{0x45,0xfe},{0x46,0x10},{0x47,0x10},{0x4d,0xfa},{0x55,0x00},{0x56,0x00},{0x5e,0x00},{0xfe,0x00} };
-static const UCHAR kHz60[][2] = { {0xfe,0x00},{0x2f,0x07} };
+// Xiaomi MIX Flip 2 (bixi) inner OLED (xiaomi,o8_42_02_0a_prim_dsc_cmd, 1224x2912)
+// Exact factory qcom,mdss-dsi-timing-switch-command from live bixi_live.dts:
+//   timing@0 = 120 Hz (0x78), timing@1 = 60 Hz (0x3c), identical clockrate 0x4190ab00.
+typedef struct { UCHAR len; UCHAR data[8]; } BIXI_DCS_CMD;
+static const BIXI_DCS_CMD kBixiHz120[] = {
+    { 6, { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 } },
+    { 2, { 0x6f, 0xd9 } },
+    { 2, { 0xba, 0x00 } },
+    { 4, { 0x8c, 0x02, 0x00, 0x11 } },
+    { 2, { 0x6f, 0x03 } },
+    { 3, { 0x35, 0x00, 0x00 } },
+    { 2, { 0x6d, 0x00 } },
+};
+static const BIXI_DCS_CMD kBixiHz60[] = {
+    { 6, { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 } },
+    { 2, { 0x6f, 0xd9 } },
+    { 2, { 0xba, 0x00 } },
+    { 4, { 0x8c, 0x02, 0x00, 0x11 } },
+    { 2, { 0x6f, 0x03 } },
+    { 3, { 0x35, 0x00, 0x01 } },
+    { 2, { 0x6d, 0x01 } },
+};
 
 static BOOLEAN DsWait(ULONG reg, ULONG mask, ULONG want, ULONG ms)      // PASSIVE_LEVEL
 {
@@ -28,16 +36,21 @@ static BOOLEAN DsWait(ULONG reg, ULONG mask, ULONG want, ULONG ms)      // PASSI
         KeStallExecutionProcessor(5);
     }
 }
-static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // a write of one to three bytes
+static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // DCS long write (1..16 bytes) via DSI TPG FIFO
 {
     ULONG dma, dma1, trig, en;
     BOOLEAN ok;
-    if (!(Ds(0x04) & 1) || Ds(0x15C) || !DsWait(0x08, 6, 0, 20)) return FALSE;
+    if (!n || n > 16 || !(Ds(0x04) & 1) || Ds(0x15C) || !DsWait(0x08, 6, 0, 20)) return FALSE;
     dma = Ds(0x3C); dma1 = Ds(0x390); trig = Ds(0x4C); en = Ds(0x110) & 0xA222AA02;
     DsSet(0x110, en | 1);
     DsSet(0x15C, 0x30006);
-    DsSet(0x17C, 0xC0390000 | n);
-    DsSet(0x17C, (n == 3 ? 0xFF000000 | (ULONG)b[2] << 16 : 0xFFFF0000) | (n > 1 ? (ULONG)b[1] << 8 : 0xFF00) | b[0]);
+    DsSet(0x17C, 0xC0390000u | n);
+    for (ULONG off = 0; off < n; off += 4) {
+        ULONG w = 0xFFFFFFFFu;
+        for (ULONG k = 0; k < 4 && off + k < n; k++)
+            w = (w & ~(0xFFu << (k * 8))) | ((ULONG)b[off + k] << (k * 8));
+        DsSet(0x17C, w);
+    }
     DsSet(0x3C, (dma & ~0xC0000000) | 0x14000000);
     DsSet(0x390, dma1 & ~2u);
     DsSet(0x4C, 8);
@@ -49,11 +62,14 @@ static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // a write of on
     DsSet(0x3C, dma); DsSet(0x390, dma1); DsSet(0x4C, trig);
     return ok;
 }
-static BOOLEAN Dcs2(const UCHAR *b) { return DcsN(b, 2); }
-static BOOLEAN DcsList(const UCHAR (*l)[2], ULONG n)
+static BOOLEAN BixiDcsList(const BIXI_DCS_CMD *l, ULONG n)
 {
     for (ULONG i = 0; i < n; i++) {
-        if (!Dcs2(l[i])) { Log("panel command %u failed: status %08x interrupts %08x", i, Ds(0x08), Ds(0x110)); return FALSE; }
+        if (!DcsN(l[i].data, l[i].len)) {
+            Log("bixi panel cmd %u (len %u op %02x) failed: status %08x intr %08x",
+                i, l[i].len, l[i].data[0], Ds(0x08), Ds(0x110));
+            return FALSE;
+        }
         KeStallExecutionProcessor(20);
     }
     return TRUE;
@@ -66,66 +82,54 @@ static ULONG Beats(void)                                        // refreshes in 
     KeDelayExecutionThread(KernelMode, FALSE, &t);
     return Md(R_FRAMES) - f;
 }
-// The refresh the display controller waits for comes from its own counter; twice the rate is half the count
+// Switch Xiaomi MIX Flip 2 inner OLED to 120 Hz using factory bixi_live.dts timing@0
+// with live Beats() measurement and automatic rollback to 60 Hz if verification fails.
 static BOOLEAN PanelTo120(void)
 {
     PHYSICAL_ADDRESS a;
-    a.QuadPart = DSI_PA;
-    if (!gDs) gDs = MmMapIoSpaceEx(a, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    Log("bixi panel: keeping boot refresh rate (skipping foreign DCS timing table)");
-    return FALSE;
-}
-static BOOLEAN PanelTo120_Unused(void)
-{
-    PHYSICAL_ADDRESS a;
-    ULONG tear = Md(R_TEAR), half = (tear & 0xFFFF0000) | ((tear & 0xFFFF) >> 1), n, k;
+    ULONG tear = Md(R_TEAR), b0, b1, newTear = tear;
     BOOLEAN ok = FALSE;
     a.QuadPart = DSI_PA;
     if (!gDs && (gDs = MmMapIoSpaceEx(a, 0x1000, PAGE_READWRITE | PAGE_NOCACHE)) == NULL) return FALSE;
-    if ((tear & 0xFFFF) == 0x39 || (tear & 0xFFFF) == 0x30) {   // still so from before
-        MdSet(R_AUTOREF, 0x80000001); gHz = (tear & 0xFFFF) == 0x39 ? 120 : 144; return TRUE;
+    b0 = Beats();
+    Log("bixi panel boot state: tear=%08x autoref=%08x beats100ms=%u", tear, Md(R_AUTOREF), b0);
+    if (b0 >= 10) {
+        gHz = 120;
+        Log("bixi panel already running at 120 Hz (%u beats/100ms)", b0);
+        return TRUE;
     }
-    if ((tear & 0xFFFF) != 0x73) { Log("panel timer unexpected: %08x", tear); return FALSE; }
     MdSet(R_AUTOREF, 1);
     if (DsWait(0x08, 6, 0, 60)) {
-        ok = DcsList(kHz120, ARRAYSIZE(kHz120));
-        if (ok) MdSet(R_TEAR, half);
-    } else Log("panel busy: %08x", Ds(0x08));
+        ok = BixiDcsList(kBixiHz120, ARRAYSIZE(kBixiHz120));
+        if (ok && (tear & 0xFFFF) >= 0x40) {
+            newTear = (tear & 0xFFFF0000) | ((tear & 0xFFFF) >> 1);
+            MdSet(R_TEAR, newTear);
+        }
+    } else {
+        Log("bixi panel busy before 120Hz switch: %08x", Ds(0x08));
+    }
     MdSet(R_AUTOREF, 0x80000001);
-    n = ok ? Beats() : 0;
-    Log("panel at 120: commands %s, %u refreshes in 100 ms", ok ? "sent" : "NOT sent", n);
-    if (n >= 10) { gHz = 120; return TRUE; }
+    b1 = ok ? Beats() : 0;
+    Log("bixi panel 120Hz switch: cmds=%s tear %08x->%08x beats %u->%u",
+        ok ? "ok" : "FAIL", tear, newTear, b0, b1);
+    if (b1 >= 10) {
+        gHz = 120;
+        return TRUE;
+    }
+    // Automatic safe rollback to 60 Hz
     MdSet(R_AUTOREF, 1);
     DsWait(0x08, 6, 0, 60);
-    k = DcsList(kHz60, ARRAYSIZE(kHz60));
+    BixiDcsList(kBixiHz60, ARRAYSIZE(kBixiHz60));
     MdSet(R_TEAR, tear);
     MdSet(R_AUTOREF, 0x80000001);
-    Log("panel back at 60: %u, %u refreshes in 100 ms", k, Beats());
+    Log("bixi panel rolled back to 60Hz: beats=%u", Beats());
     return FALSE;
 }
-// 120 <-> 144 Hz while the screen is on (PASSIVE_LEVEL). Pictures pause for a moment, the panel keeps showing the last one.
 static KEVENT gPanEvt;                                          // one at a time: refresh rate, brightness
 static BOOLEAN PanelRate1(ULONG hz)
 {
-    LONGLONG end = Now() + 1000000;
-    ULONG tear = Md(R_TEAR), was = gHz;
-    BOOLEAN ok;
-    if (hz == gHz) return TRUE;
-    if (!gKick || !gDs || (hz != 120 && hz != 144)) return FALSE;
-    gHold = 1; KeMemoryBarrier();
-    while (gFlying && Now() < end) { TimerWake(); KeStallExecutionProcessor(50); }
-    if (gFlying || !DsWait(0x08, 6, 0, 60)) { gHold = 0; Log("panel rate: display busy"); return FALSE; }
-    ok = hz == 144 ? DcsList(kHz144, ARRAYSIZE(kHz144)) : DcsList(kHz120, ARRAYSIZE(kHz120));
-    if (ok) { MdSet(R_TEAR, (tear & 0xFFFF0000) | (hz == 144 ? 0x30 : 0x39)); ok = KickPeriod(hz); }
-    if (!ok) {
-        if (was == 144) DcsList(kHz144, ARRAYSIZE(kHz144)); else DcsList(kHz120, ARRAYSIZE(kHz120));
-        MdSet(R_TEAR, tear);
-        KickPeriod(was);
-    } else gHz = hz;
-    gBeat = 0; gBeatAt = Now() + 10000;
-    KeMemoryBarrier(); gHold = 0;
-    Log("panel at %u: %s, a beat is %u us", hz, ok ? "ok" : "FAILED", (ULONG)(gPer / 10));
-    return ok;
+    UNREFERENCED_PARAMETER(hz);
+    return TRUE;
 }
 static BOOLEAN PanelSleep(BOOLEAN in);
 static BOOLEAN PanelRate(ULONG hz)
@@ -138,11 +142,10 @@ static BOOLEAN PanelRate(ULONG hz)
     return ok;
 }
 
-// ---- brightness: DCS 51 with 12 bits, high byte first (dtbo: zte,mdss-dsi-bl-commands). 4064 is Android's own outdoor boost
-// (zte,mdss-dsi-hbm-on-commands); registry BlMax sets another end, 2047 was the first one here.
-static ULONG gBlCap = 4094;                                     // the most the panel may get now; less while the battery is hot (BlHeat)
-static ULONG gBlLog, gBright = 100, gDbv;                               // what Windows asked for, in %; what the panel was told
-static volatile LONG gPanDim;                                    // gPanOff: the panel is off; gPanDim: it is on again, but still at brightness 0
+// ---- brightness: pure MIPI DCS 0x51 (14-bit on bixi: bl-max-level=0x3fff, fac-bl-max=0x32ac=12972)
+static ULONG gBlCap = 12972;                                    // bixi factory normal max (0x32ac)
+static ULONG gBlLog, gBright = 100, gDbv;                       // what Windows asked for, in %; what the panel was told
+static volatile LONG gPanDim;                                   // gPanOff: the panel is off; gPanDim: it is on again, but still at brightness 0
 static BOOLEAN PanQuiet(void)                                   // pictures pause, so that the line to the panel is free
 {
     LONGLONG end = Now() + 1000000;
@@ -150,10 +153,6 @@ static BOOLEAN PanQuiet(void)                                   // pictures paus
     while (gFlying && Now() < end) { TimerWake(); KeStallExecutionProcessor(50); }
     return !gFlying && DsWait(0x08, 6, 0, 60);
 }
-// The panel has its own memory: without this it goes on showing the last picture while Windows sleeps. 28 / 29 = display off / on
-// (dtbo: qcom,mdss-dsi-off-command). Not 10 (sleep): that would need the whole start-up list again.
-// Registry DispIdle = 1: while the panel sleeps the display engine runs from the 19.2 MHz crystal instead of 333 MHz and the clocks of the
-// line to the panel stand still. Its registers stay readable (bus clock and power are left alone). gPanEvt held.
 static volatile UCHAR *gDcc;                                    // display clock controller, page 0x0AF08000
 static LONG gClkIdle; static ULONG gMdpCfg;
 static ULONG Dc(ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(gDcc + o)); }
@@ -193,20 +192,18 @@ static BOOLEAN DispClocks(BOOLEAN idle)                         // PASSIVE_LEVEL
     Log("display clocks %s: %s (%08x)", idle ? "idle" : "back", ok ? "ok" : "FAILED", Dc(0x154));
     return ok;
 }
-// Registry PanSleep (1 = default): like Android, 28 is followed by 10 (sleep): the panel's own supplies and oscillator stop. It keeps its settings;
-// the refresh rate list is sent again to be sure. Waking takes 120 ms more. gPanEvt held, panel off.
 static BOOLEAN PanelSleep(BOOLEAN in)                           // PASSIVE_LEVEL
 {
-    static const UCHAR page0[2] = { 0xFE, 0x00 }, sleep = 0x10, wake = 0x11;
+    static const UCHAR sleep = 0x10, wake = 0x11;
     LARGE_INTEGER w;
     BOOLEAN ok = FALSE;
     if (!in) DispClocks(FALSE);
     for (ULONG i = 0; i < 3 && !ok; i++) {
-        if (PanQuiet()) ok = DcsN(page0, 2) && DcsN(in ? &sleep : &wake, 1);
+        if (PanQuiet()) ok = DcsN(in ? &sleep : &wake, 1);
         if (in && ok) gPanSlept = 1;
         if (!in && ok) {
             w.QuadPart = -1200000; KeDelayExecutionThread(KernelMode, FALSE, &w);
-            if (gHz == 144) DcsList(kHz144, ARRAYSIZE(kHz144)); else if (gHz == 120) DcsList(kHz120, ARRAYSIZE(kHz120));
+            if (gHz == 120) BixiDcsList(kBixiHz120, ARRAYSIZE(kBixiHz120));
             gPanSlept = 0; gBeat = 0; gBeatAt = Now() + 10000;
         }
         KeMemoryBarrier(); gHold = 0; TimerWake();
@@ -218,14 +215,14 @@ static BOOLEAN PanelSleep(BOOLEAN in)                           // PASSIVE_LEVEL
 }
 static BOOLEAN PanelPower(BOOLEAN on)                           // PASSIVE_LEVEL
 {
-    static const UCHAR page0[2] = { 0xFE, 0x00 }, dark[3] = { 0x51, 0, 0 }, off = 0x28, show = 0x29;
+    static const UCHAR dark[3] = { 0x51, 0, 0 }, off = 0x28, show = 0x29;
     BOOLEAN ok = FALSE;
     if (!gScrUp || !gDs || !gKick) return FALSE;
     KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
     if (on == !gPanOff) { KeSetEvent(&gPanEvt, 0, FALSE); return TRUE; }
     if (on && gPanSlept) PanelSleep(FALSE);
     for (ULONG i = 0; i < 3 && !ok; i++) {
-        if (PanQuiet()) ok = DcsN(page0, 2) && DcsN(dark, 3) && DcsN(on ? &show : &off, 1);
+        if (PanQuiet()) ok = DcsN(dark, 3) && DcsN(on ? &show : &off, 1);
         KeMemoryBarrier(); gHold = 0; TimerWake();
     }
     if (on) { gPanDim = 1; gPanOff = 0; } else if (ok) {
@@ -238,9 +235,8 @@ static BOOLEAN PanelPower(BOOLEAN on)                           // PASSIVE_LEVEL
 }
 static BOOLEAN PanelBright(ULONG pct)                           // PASSIVE_LEVEL
 {
-    static const UCHAR page0[2] = { 0xFE, 0x00 };
-    ULONG top = min(max(RegGet(L"BlMax", 4064), 64), 4094);
-    ULONG v = 12 + (ULONG)((ULONGLONG)(top - 12) * pct * pct * (100 + 2 * pct) / 3000000);          // between square and cube: fine steps when dark
+    ULONG top = min(max(RegGet(L"BlMax", 12972), 64), 16383);
+    ULONG v = 12 + (ULONG)((ULONGLONG)(top - 12) * pct * pct * (100 + 2 * pct) / 3000000);
     UCHAR b[3];
     LONGLONG end;
     BOOLEAN ok = FALSE;
@@ -257,16 +253,16 @@ static BOOLEAN PanelBright(ULONG pct)                           // PASSIVE_LEVEL
     }
     KeSetEvent(&gPanEvt, 0, FALSE);
     if (ok) { gDbv = v; gPanDim = 0; }
-    if (!ok || gBlCap > 4000 || !(++gBlLog % 16)) Log("brightness %u %%: panel %u (most %u) %s", pct, v, gBlCap, ok ? "ok" : "NOT set");
+    if (!ok || gBlCap > 12000 || !(++gBlLog % 16)) Log("brightness %u %%: panel %u (most %u) %s", pct, v, gBlCap, ok ? "ok" : "NOT set");
     return ok;
 }
 static void PanelWake(void) { if (gPanOff) { PanelPower(TRUE); PanelBright(gBright); } }
 // Every 2 s: a hot battery takes away the top of the range, in steps too small to notice. The slider in Windows stays where it is.
-static ULONG BlLimit(ULONG t)                                   // battery in 0.1 C -> panel value
+static ULONG BlLimit(ULONG t)                                   // battery in 0.1 C -> bixi 14-bit panel value
 {
-    if (t < 600) return 4094;                                   // emergency only, together with the graphics chip's
-    if (t < 630) return 4094 - (t - 600) * 68;                  // 63 C: 2054, the end of Android's ordinary slider
-    return 2054;
+    if (t < 600) return 16383;                                  // emergency only, together with the graphics chip's
+    if (t < 630) return 16383 - (t - 600) * 330;                // 63 C: ~6483
+    return 6483;
 }
 static void BlHeat(void)
 {

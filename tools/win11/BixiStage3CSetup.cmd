@@ -48,7 +48,18 @@ if exist C:\Windows\Temp\bixi_testsign.cer (
 )
 
 echo. >> %LOG%
-echo [3/9] Locking SM8750 Gunyah IRQ routing (Mode=4) on all power schemes (prevents vgic_list_irq / lost MSI)... >> %LOG%
+echo [3/9] Disabling Windows Update (anti-brick) ^& locking SM8750 Gunyah IRQ routing (Mode=4)... >> %LOG%
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v DoNotConnectToWindowsUpdateInternetLocations /t REG_DWORD /d 1 /f >> %LOG% 2>&1
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v ExcludeWUDriversInQualityUpdate /t REG_DWORD /d 1 /f >> %LOG% 2>&1
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v DisableWindowsUpdateAccess /t REG_DWORD /d 1 /f >> %LOG% 2>&1
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /t REG_DWORD /d 1 /f >> %LOG% 2>&1
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v AUOptions /t REG_DWORD /d 1 /f >> %LOG% 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" /v SearchOrderConfig /t REG_DWORD /d 0 /f >> %LOG% 2>&1
+for %%S in (wuauserv UsoSvc WaaSMedicSvc) do (
+    sc stop %%S >nul 2>&1
+    sc config %%S start= disabled >nul 2>&1
+    reg add "HKLM\SYSTEM\CurrentControlSet\Services\%%S" /v Start /t REG_DWORD /d 4 /f >> %LOG% 2>&1
+)
 set SUB_INT=48672f38-7a9a-4bb2-8bf8-3d85be19de4e
 set SET_MODE=2bfc24f9-5ea2-4801-8213-3dbae01aa39d
 powercfg /setacvalueindex SCHEME_CURRENT %SUB_INT% %SET_MODE% 4 >> %LOG% 2>&1
@@ -70,6 +81,7 @@ if exist "%STAGE%\BixiBt\BixiBt.inf" (
 
 echo. >> %LOG%
 echo [5/9] Installing WCN7860 Wi-Fi PCIe Transport (BixiPeach.inf) ^& Native WiFiCx Adapter (BixiWifi.inf)... >> %LOG%
+reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiWifi\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
 if exist "%STAGE%\BixiPeach\BixiPeach.inf" (
     call :InstallInf "%STAGE%\BixiPeach\BixiPeach.inf" bixi_pnp_peach 25
 ) else (
@@ -118,8 +130,9 @@ if exist S:\EFI\bixi-woa\ (
 mountvol S: /d >nul 2>&1
 
 echo. >> %LOG%
-echo [8/9] Installing Adreno 830 WDDM Display + D3D9/10/11/OpenGL UMD (BixiDisp.inf / ACPI\BIXI0830)... >> %LOG%
+echo [8/9] Installing Adreno 830 WDDM Display + 120Hz + D3D9/10/11/OpenGL UMD (BixiDisp.inf)... >> %LOG%
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiDisp\Parameters /v Tries /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiDisp\Parameters /v Hz /t REG_DWORD /d 120 /f >nul 2>&1
 if exist "%STAGE%\BixiDisp\BixiDisp.inf" (
     call :InstallInf "%STAGE%\BixiDisp\BixiDisp.inf" bixi_pnp_disp 30
 ) else (

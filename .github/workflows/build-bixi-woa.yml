@@ -97,12 +97,15 @@ jobs:
           restore-keys: |
             bixi-woa-wdk-26100-u2404-
 
-      - name: Restore cached llvm-mingw & upstream GPU UMD sources/binaries
+      - name: Restore cached llvm-mingw & bixi GPU UMD sources/outputs
         uses: actions/cache@v4
         with:
-          path: .work/gpu_umd_cache
-          key: bixi-woa-gpu-umd-20270102-u2404-${{ hashFiles('tools/build_bixi_gpu_umd.py') }}
+          path: |
+            .work/gpu_umd_cache
+            .work/gpu_umd_out
+          key: bixi-woa-gpu-umd-20270102-u2404-v2-${{ hashFiles('tools/build_bixi_gpu_umd.py') }}
           restore-keys: |
+            bixi-woa-gpu-umd-20270102-u2404-v2-
             bixi-woa-gpu-umd-20270102-u2404-
 
       - name: Build BixiWoaLoader.efi (EDK2 AArch64 RELEASE)

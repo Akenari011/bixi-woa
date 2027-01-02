@@ -7,7 +7,7 @@ Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%P%
 CatalogFile=BixiDisp.cat
-DriverVer=01/02/2027,2.5.0.0
+DriverVer=01/02/2027,2.5.2.0
 PnpLockdown=1
 [DestinationDirs]
 DefaultDestDir=13
@@ -50,6 +50,10 @@ HKR,,OpenGLDriverNameWow,0x00010000,"%13%\nxgl32.dll"
 HKR,,OpenGLVersionWow,0x00010001,1
 HKR,,OpenGLFlagsWow,0x00010001,1
 HKR,,VgaCompatible,0x00010001,0
+HKR,,HardwareInformation.AdapterString,0x00000000,"Qualcomm Adreno 830 (Xiaomi MIX Flip 2)"
+HKR,,HardwareInformation.ChipType,0x00000000,"Qualcomm Adreno 830"
+HKR,,HardwareInformation.DacType,0x00000000,"Internal"
+HKR,,HardwareInformation.BiosString,0x00000000,"GMU Gen8"
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager",SystemPartitionCommitLimitPercentage,0x00010001,30
 [I.Services]
 AddService=BixiDisp,2,S
@@ -63,7 +67,7 @@ AddReg=S.Params
 [S.Params]
 HKR,Parameters,Mode,0x00010001,2
 HKR,Parameters,Boot,0x00010001,1
-HKR,Parameters,Hz,0x00010001,60
+HKR,Parameters,Hz,0x00010001,120
 [Strings]
 P="bixi-woa Open Source Project"
 D="Qualcomm Adreno 830 (Xiaomi MIX Flip 2)"

@@ -496,7 +496,7 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
     }
     if (AllowWrite && share == 1) {
         if (p->Mode >= PeachMhi &&
-            (n != 132 || (cr0 & 0x401) != 0x400 || (ufsS2cr & 0xff) ||
+            (n < 16 || n > 132 || (cr0 & 0x401) != 0x400 || (ufsS2cr & 0xff) ||
              READ_REGISTER_ULONG((PULONG)&s[0x48 / 4]))) {
             result = 4;                      /* unexpected mode-5 SMMU state */
         } else if (have != MAXULONG) {

@@ -516,7 +516,12 @@ NTSTATUS ScrStart(void)
     Log("panel: refresh %08x tear %08x height %08x frames %u slot %d", Md(R_AUTOREF), Md(R_TEAR), Md(R_INTF1 + 0x28C), Md(R_FRAMES), gShownSlot);
     if (Md(R_AUTOREF) == 0x80000002) MdSet(R_AUTOREF, 0x80000001);      // the firmware refreshes at every second beat only
     gHz = 60; gHold = 0;
-    if (RegGet(L"Hz", 60) >= 120) PanelTo120();
+    {
+        PHYSICAL_ADDRESS dsiPa;
+        dsiPa.QuadPart = DSI_PA;
+        if (!gDs) gDs = MmMapIoSpaceEx(dsiPa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (RegGet(L"Hz", 120) >= 120) PanelTo120();
     gRate = gMaxHz = gHz;
     ExInitializeFastMutex(&gBackLock);
     KeInitializeEvent(&gScrEvt, SynchronizationEvent, FALSE);
