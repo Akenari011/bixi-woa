@@ -19,7 +19,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4B v0.7.0: Snapdragon X80 5G IPA v5.5 + BixiCell 5G >> %LOG%
+echo  bixi-woa Stage 4B v0.7.1: Snapdragon X80 5G IPA v5.5 + BixiCell 5G >> %LOG%
 echo  Direct-to-Desktop Cellular Data Plane (IPv4 + IPv6 Dual-Stack)      >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -45,7 +45,7 @@ if exist "%FWDIR%\ipa_fws.mdt" echo [OK] ipa_fws.mdt present >> %LOG%
 if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
-echo [2/4] Ensuring BixiModem.sys v0.7.0 (MPSS + IPA v5.5) kernel service is active... >> %LOG%
+echo [2/4] Ensuring BixiModem.sys v0.7.1 (MPSS + IPA v5.5) kernel service is active... >> %LOG%
 set NEED_MODEM_START=0
 sc query BixiModem | findstr /I "RUNNING" >nul 2>&1
 if errorlevel 1 set NEED_MODEM_START=1
@@ -71,7 +71,7 @@ if "%NEED_MODEM_START%"=="1" (
     del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
     sc start BixiModem >> %LOG% 2>&1
 ) else (
-    echo [OK] BixiModem v0.7.0 already RUNNING from System32\drivers\BixiModem.sys >> %LOG%
+    echo [OK] BixiModem v0.7.1 already RUNNING from System32\drivers\BixiModem.sys >> %LOG%
 )
 
 echo. >> %LOG%
@@ -99,6 +99,7 @@ if exist "%STAGE%\BixiCell\BixiCell.inf" (
 )
 if exist "%STAGE%\bixi_devgen.exe" (
     "%STAGE%\bixi_devgen.exe" Net "root\bixicell" "%STAGE%\BixiCell\BixiCell.inf" >> %LOG% 2>&1
+    echo [DEVGEN] exit=!ERRORLEVEL! >> %LOG%
 ) else (
     echo [ERROR] bixi_devgen.exe missing in %STAGE% >> %LOG%
 )

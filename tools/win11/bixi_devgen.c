@@ -4,7 +4,7 @@
  * Usage:
  *   bixi_devgen.exe <ClassName> <HardwareId> [InfPath]
  * Example:
- *   bixi_devgen.exe Net root\bixicell C:\Windows\Temp\stage4b\BixiCell\BixiCell.inf
+ *   bixi_devgen.exe Net root\bixicell C:\Windows\Temp\BixiStage4B\BixiCell\BixiCell.inf
  *
  * Behavior:
  *   1. Scans all present PnP devnodes for <HardwareId> (case-insensitive MULTI_SZ match).
@@ -13,7 +13,8 @@
  *   3. If [InfPath] is supplied, binds/updates the driver immediately via
  *      UpdateDriverForPlugAndPlayDevicesW(..., INSTALLFLAG_FORCE, ...).
  *
- * Built freestanding without MSVC CRT DLL dependencies (kernel32 + shell32 + setupapi + newdev).
+ * Built freestanding without CRT or SHELL32/USER32 dependencies (only kernel32 + setupapi + newdev),
+ * with an explicit relocation anchor so Windows 11 ARM64 ASLR loader (.reloc) always succeeds.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -24,7 +25,6 @@
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
-#include <shellapi.h>
 #include <setupapi.h>
 #include <newdev.h>
 
@@ -33,7 +33,18 @@ static const GUID kGuidDevClassNet = {
     0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
 };
 
+void WINAPI MainEntry(void);
+
+/* Non-empty .reloc anchor required by Windows 11 ARM64 MiCreateImageFileMap when DYNAMIC_BASE is set */
+void *BixiRelocAnchor = (void *)&MainEntry;
 int __fltused = 0;
+
+/* Static buffers keep every stack frame < 256 bytes (zero __chkstk probe needed) */
+static WCHAR gPropBuf[2048];
+static WCHAR gCmdBuf[2048];
+static WCHAR gMultiSz[264];
+static WCHAR gFullInf[MAX_PATH + 4];
+static WCHAR gResolvedClass[64];
 
 void *memset(void *dst, int c, size_t n)
 {
@@ -58,6 +69,7 @@ WriteMsgA(const char *s)
     if (!s || out == INVALID_HANDLE_VALUE || !out) return;
     while (s[len]) len++;
     (void)WriteFile(out, s, len, &written, NULL);
+    (void)FlushFileBuffers(out);
 }
 
 static void
@@ -88,12 +100,44 @@ WEqualI(const WCHAR *a, const WCHAR *b)
     return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
 }
 
+static int
+ParseCmdLineW(const WCHAR *src, WCHAR *dst, size_t dstCap, WCHAR **argv, int maxArgs)
+{
+    size_t si = 0, di = 0;
+    int argc = 0;
+
+    if (!src || !dst || dstCap < 2) return 0;
+    while (src[si] && argc < maxArgs) {
+        while (src[si] == L' ' || src[si] == L'\t') si++;
+        if (!src[si]) break;
+
+        argv[argc++] = &dst[di];
+        BOOL inQuotes = FALSE;
+        while (src[si]) {
+            WCHAR c = src[si];
+            if (c == L'"') {
+                inQuotes = !inQuotes;
+                si++;
+                continue;
+            }
+            if (!inQuotes && (c == L' ' || c == L'\t')) {
+                si++;
+                break;
+            }
+            if (di + 2 < dstCap) dst[di++] = c;
+            si++;
+        }
+        dst[di++] = L'\0';
+        if (di + 2 >= dstCap) break;
+    }
+    return argc;
+}
+
 static BOOL
 HardwareIdExists(const WCHAR *targetHwid)
 {
     HDEVINFO devs = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     SP_DEVINFO_DATA devInfo;
-    WCHAR propBuf[1024];
 
     if (devs == INVALID_HANDLE_VALUE) return FALSE;
     devInfo.cbSize = sizeof(devInfo);
@@ -102,10 +146,10 @@ HardwareIdExists(const WCHAR *targetHwid)
         DWORD regType = 0, reqSz = 0;
         for (int pass = 0; pass < 2; pass++) {
             DWORD prop = (pass == 0) ? SPDRP_HARDWAREID : SPDRP_COMPATIBLEIDS;
-            RtlZeroMemory(propBuf, sizeof(propBuf));
+            RtlZeroMemory(gPropBuf, sizeof(gPropBuf));
             if (SetupDiGetDeviceRegistryPropertyW(devs, &devInfo, prop, &regType,
-                                                  (PBYTE)propBuf, sizeof(propBuf) - 4, &reqSz)) {
-                const WCHAR *p = propBuf;
+                                                  (PBYTE)gPropBuf, sizeof(gPropBuf) - 8, &reqSz)) {
+                const WCHAR *p = gPropBuf;
                 while (*p) {
                     if (WEqualI(p, targetHwid)) {
                         SetupDiDestroyDeviceInfoList(devs);
@@ -126,12 +170,11 @@ CreateRootDevice(const WCHAR *className, const GUID *classGuid, const WCHAR *hwi
 {
     HDEVINFO devs;
     SP_DEVINFO_DATA devInfo;
-    WCHAR multiSz[260];
     size_t len = WLen(hwid);
 
     if (len == 0 || len + 2 >= 260) return FALSE;
-    RtlZeroMemory(multiSz, sizeof(multiSz));
-    for (size_t i = 0; i < len; i++) multiSz[i] = hwid[i];
+    RtlZeroMemory(gMultiSz, sizeof(gMultiSz));
+    for (size_t i = 0; i < len; i++) gMultiSz[i] = hwid[i];
 
     devs = SetupDiCreateDeviceInfoList(classGuid, NULL);
     if (devs == INVALID_HANDLE_VALUE) {
@@ -152,7 +195,7 @@ CreateRootDevice(const WCHAR *className, const GUID *classGuid, const WCHAR *hwi
     }
 
     if (!SetupDiSetDeviceRegistryPropertyW(devs, &devInfo, SPDRP_HARDWAREID,
-                                           (const BYTE *)multiSz,
+                                           (const BYTE *)gMultiSz,
                                            (DWORD)((len + 2) * sizeof(WCHAR)))) {
         WriteMsgA("[ERR] SetupDiSetDeviceRegistryPropertyW failed: ");
         WriteHexDword(GetLastError());
@@ -176,16 +219,17 @@ CreateRootDevice(const WCHAR *className, const GUID *classGuid, const WCHAR *hwi
 void WINAPI
 MainEntry(void)
 {
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    WCHAR *argv[8];
+    int argc;
     GUID classGuid = kGuidDevClassNet;
-    WCHAR resolvedClass[64];
     const WCHAR *className;
     const WCHAR *hwid;
     const WCHAR *infArg = NULL;
     UINT exitCode = 0;
 
-    if (!argv || argc < 3) {
+    RtlZeroMemory(gCmdBuf, sizeof(gCmdBuf));
+    argc = ParseCmdLineW(GetCommandLineW(), gCmdBuf, 2048, argv, 8);
+    if (argc < 3) {
         WriteMsgA("Usage: bixi_devgen.exe <ClassName> <HardwareId> [InfPath]\r\n");
         ExitProcess(2);
     }
@@ -195,13 +239,13 @@ MainEntry(void)
     if (argc >= 4) infArg = argv[3];
 
     if (infArg && infArg[0]) {
-        WCHAR fullInf[MAX_PATH];
-        DWORD n = GetFullPathNameW(infArg, MAX_PATH, fullInf, NULL);
+        RtlZeroMemory(gFullInf, sizeof(gFullInf));
+        DWORD n = GetFullPathNameW(infArg, MAX_PATH, gFullInf, NULL);
         if (n > 0 && n < MAX_PATH) {
-            RtlZeroMemory(resolvedClass, sizeof(resolvedClass));
-            if (SetupDiGetINFClassW(fullInf, &classGuid, resolvedClass, 64, NULL) &&
-                resolvedClass[0]) {
-                className = resolvedClass;
+            RtlZeroMemory(gResolvedClass, sizeof(gResolvedClass));
+            if (SetupDiGetINFClassW(gFullInf, &classGuid, gResolvedClass, 64, NULL) &&
+                gResolvedClass[0]) {
+                className = gResolvedClass;
             }
         }
     } else if (!WEqualI(className, L"Net")) {
@@ -210,35 +254,33 @@ MainEntry(void)
     }
 
     if (HardwareIdExists(hwid)) {
-        WriteMsgA("[OK] PnP root device already present\r\n");
+        WriteMsgA("[DEVGEN] PnP root device already present\r\n");
     } else {
         if (!CreateRootDevice(className, &classGuid, hwid)) {
-            LocalFree(argv);
             ExitProcess(1);
         }
-        WriteMsgA("[OK] Created and registered PnP root device\r\n");
+        WriteMsgA("[DEVGEN] Created and registered PnP root device\r\n");
     }
 
     if (infArg && infArg[0]) {
-        WCHAR fullInf[MAX_PATH];
         BOOL rebootReq = FALSE;
-        DWORD n = GetFullPathNameW(infArg, MAX_PATH, fullInf, NULL);
+        RtlZeroMemory(gFullInf, sizeof(gFullInf));
+        DWORD n = GetFullPathNameW(infArg, MAX_PATH, gFullInf, NULL);
         if (n == 0 || n >= MAX_PATH) {
-            WriteMsgA("[ERR] Invalid INF path\r\n");
+            WriteMsgA("[DEVGEN] Invalid INF path\r\n");
             exitCode = 3;
-        } else if (!UpdateDriverForPlugAndPlayDevicesW(NULL, hwid, fullInf,
+        } else if (!UpdateDriverForPlugAndPlayDevicesW(NULL, hwid, gFullInf,
                                                        INSTALLFLAG_FORCE, &rebootReq)) {
             DWORD err = GetLastError();
-            WriteMsgA("[WARN] UpdateDriverForPlugAndPlayDevicesW returned ");
+            WriteMsgA("[DEVGEN] UpdateDriverForPlugAndPlayDevicesW warn=");
             WriteHexDword(err);
-            WriteMsgA(" (pnputil fallback may finish binding)\r\n");
+            WriteMsgA("\r\n");
         } else {
             WriteMsgA(rebootReq
-                ? "[OK] Driver bound (reboot flagged by setupapi)\r\n"
-                : "[OK] Driver bound and started live\r\n");
+                ? "[DEVGEN] Driver bound (reboot flagged)\r\n"
+                : "[DEVGEN] Driver bound and started live\r\n");
         }
     }
 
-    LocalFree(argv);
     ExitProcess(exitCode);
 }

@@ -368,12 +368,34 @@ ParseNasServing(ULONG SimIdx, const UCHAR *Tlvs, ULONG TlvLen)
     v = BmQmiFindTlv(Tlvs, TlvLen, 0x12u, &len);
     if (v && len >= 5) {
         UCHAR nlen = v[4];
+        BOOLEAN asciiOk = TRUE;
         sim->Mcc = Rd16(v + 0);
         sim->Mnc = Rd16(v + 2);
         if (nlen > 0 && 5u + nlen <= len) {
             ULONG copy = (nlen < sizeof(sim->Operator) - 1) ? nlen : (ULONG)(sizeof(sim->Operator) - 1);
-            RtlCopyMemory(sim->Operator, v + 5, copy);
-            sim->Operator[copy] = '\0';
+            for (ULONG i = 0; i < copy; i++) {
+                if (v[5u + i] < 0x20u || v[5u + i] > 0x7Eu) { asciiOk = FALSE; break; }
+            }
+            if (asciiOk) {
+                RtlCopyMemory(sim->Operator, v + 5, copy);
+                sim->Operator[copy] = '\0';
+            }
+        } else {
+            asciiOk = FALSE;
+        }
+        if (!asciiOk) {
+            const CHAR *fallback = NULL;
+            if (sim->Mcc == 460u) {
+                if (sim->Mnc == 1u || sim->Mnc == 6u || sim->Mnc == 9u) fallback = "China Unicom";
+                else if (sim->Mnc == 0u || sim->Mnc == 2u || sim->Mnc == 4u || sim->Mnc == 7u || sim->Mnc == 8u) fallback = "China Mobile";
+                else if (sim->Mnc == 3u || sim->Mnc == 5u || sim->Mnc == 11u) fallback = "China Telecom";
+                else if (sim->Mnc == 15u) fallback = "China Broadnet";
+            }
+            if (fallback) {
+                (VOID)RtlStringCchCopyA(sim->Operator, sizeof(sim->Operator), fallback);
+            } else {
+                (VOID)RtlStringCchPrintfA(sim->Operator, sizeof(sim->Operator), "PLMN-%u-%u", sim->Mcc, sim->Mnc);
+            }
         }
     }
 

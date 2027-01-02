@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.7.0-stage4b-ipa-cellular}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.7.1-stage4b-ipa-cellular}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"

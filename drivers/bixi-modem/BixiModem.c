@@ -495,7 +495,7 @@ BmPublishStatus(VOID)
         gModem.Sim[0].CardState, gModem.Sim[0].RegState, gModem.Sim[0].Rat, gModem.Sim[0].Operator,
         gModem.Sim[1].CardState, gModem.Sim[1].RegState, gModem.Sim[1].Rat, gModem.Sim[1].Operator);
     BmRegSetSz(L"Summary", summary);
-    if (gModem.CrashReason[0]) BmRegSetSz(L"CrashReason", gModem.CrashReason);
+    BmRegSetSz(L"CrashReason", gModem.CrashReason);
     if (gParamsKey) (VOID)ZwFlushKey(gParamsKey);
 }
 
@@ -555,7 +555,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4B v0.7.0 starting (SM8750-AB Snapdragon X80 5G + IPA v5.5)");
+    BmLog("BixiModem Stage 4B v0.7.1 starting (SM8750-AB Snapdragon X80 5G + IPA v5.5)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;

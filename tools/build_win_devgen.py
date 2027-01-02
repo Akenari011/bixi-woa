@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Cross-compile and Authenticode-sign bixi_devgen.exe (Windows 11 ARM64 user-mode PnP helper).
 
-Uses Clang + LLD against official Microsoft NuGet ARM64 SDK headers/libs in .work/wdk_nuget/.
+Uses Clang + LLD against official Microsoft NuGet ARM64 SDK headers/libs in .work/wdk_nuget/,
+and strictly audits for a non-empty ARM64 .reloc BaseRelocationTable required by Windows 11 ASLR.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent
 """
@@ -74,7 +75,9 @@ def build_devgen(out_exe: Path) -> Path:
         "/subsystem:console,10.0",
         "/machine:arm64",
         "/entry:MainEntry",
+        "/include:BixiRelocAnchor",
         "/dynamicbase",
+        "/fixed:no",
         "/nxcompat",
         "/nodefaultlib",
         "/release",
@@ -82,7 +85,6 @@ def build_devgen(out_exe: Path) -> Path:
         f"/libpath:{um_libs}",
         str(obj),
         "kernel32.lib",
-        "shell32.lib",
         "setupapi.lib",
         "newdev.lib",
         "arm64rt.lib",
@@ -90,11 +92,15 @@ def build_devgen(out_exe: Path) -> Path:
     subprocess.run(link_cmd, check=True)
 
     hdr = subprocess.check_output(["llvm-readobj", "--file-headers", "--sections", str(unsigned_exe)], text=True)
-    for must in ("Arch: aarch64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Name: .pdata"):
+    for must in ("Arch: aarch64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Name: .reloc", "Name: .pdata"):
         if must not in hdr:
             raise RuntimeError(f"PE audit failed for bixi_devgen.exe: missing {must}")
+    if "BaseRelocationTableRVA: 0x0\n" in hdr or "BaseRelocationTableSize: 0x0\n" in hdr:
+        raise RuntimeError("PE audit failed for bixi_devgen.exe: empty BaseRelocationTable")
+    print("[AUDIT] bixi_devgen.unsigned.exe: PE32+ ARM64 CUI + .reloc + .pdata [PASS]")
 
     out_exe.parent.mkdir(parents=True, exist_ok=True)
+    out_exe.unlink(missing_ok=True)
     subprocess.run(
         [
             "osslsigncode", "sign",

@@ -27,13 +27,13 @@
 #define BCELL_FRAME_MAX  1536u
 #define BCELL_RX_SLOTS   128u
 
-/* Adapter MAC 02:42:49:58:49:35 ("\x02BIXI5") & Virtual Gateway MAC 02:42:49:58:49:01 */
-static const UCHAR gAdapterMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x35 };
-static const UCHAR gGatewayMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x01 };
+/* Adapter MAC 02:42:49:58:49:50 & Virtual Gateway MAC 02:42:49:58:49:5E (distinct from BT 01 / Wi-Fi 08) */
+static const UCHAR gAdapterMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x50 };
+static const UCHAR gGatewayMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x5E };
 static const UCHAR gBcastMac[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 static const UCHAR gDefaultGwLinkLocal[16] = {
     0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x42, 0x49, 0xFF, 0xFE, 0x58, 0x49, 0x01
+    0x00, 0x42, 0x49, 0xFF, 0xFE, 0x58, 0x49, 0x5E
 };
 static const UCHAR gAllNodesMulticast[16] = {
     0xFF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -64,6 +64,7 @@ typedef struct _BCELL_DEVICE {
     BIXI_MODEM_LINK_CLIENT    Client;
     BIXI_MODEM_NET_CONFIG     Cfg;
     BOOLEAN                   MediaConnected;
+    ULONG64                   LastLinkSpeed;
 
     NETPACKETQUEUE            TxQueue;
     BOOLEAN                   TxNotify;
@@ -578,19 +579,24 @@ CellApplyNetConfig(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg)
     if (Dev->Adapter) {
         if (Cfg->LinkUp) {
             ULONG64 speed = (Cfg->Rat == 12u) ? 1000000000ULL : 300000000ULL;
-            NET_ADAPTER_LINK_STATE_INIT(
-                &linkState,
-                speed,
-                MediaConnectStateConnected,
-                MediaDuplexStateFull,
-                NetAdapterPauseFunctionTypeUnsupported,
-                NetAdapterAutoNegotiationFlagNone);
-            Dev->MediaConnected = TRUE;
-        } else {
+            if (!Dev->MediaConnected || Dev->LastLinkSpeed != speed) {
+                NET_ADAPTER_LINK_STATE_INIT(
+                    &linkState,
+                    speed,
+                    MediaConnectStateConnected,
+                    MediaDuplexStateFull,
+                    NetAdapterPauseFunctionTypeUnsupported,
+                    NetAdapterAutoNegotiationFlagNone);
+                Dev->MediaConnected = TRUE;
+                Dev->LastLinkSpeed  = speed;
+                NetAdapterSetLinkState(Dev->Adapter, &linkState);
+            }
+        } else if (Dev->MediaConnected) {
             NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&linkState);
             Dev->MediaConnected = FALSE;
+            Dev->LastLinkSpeed  = 0;
+            NetAdapterSetLinkState(Dev->Adapter, &linkState);
         }
-        NetAdapterSetLinkState(Dev->Adapter, &linkState);
     }
 
     if (Cfg->LinkUp && nowV6Up && !wasV6Up) {
