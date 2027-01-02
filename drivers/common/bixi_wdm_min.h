@@ -477,7 +477,10 @@ typedef enum _BATTERY_QUERY_INFORMATION_LEVEL {
 typedef enum _BATTERY_SET_INFORMATION_LEVEL {
     BatteryCriticalBias = 0,
     BatteryCharge = 1,
-    BatteryDischarge = 2
+    BatteryDischarge = 2,
+    BatteryChargingSource = 3,
+    BatteryChargerId = 4,
+    BatteryChargerStatus = 5
 } BATTERY_SET_INFORMATION_LEVEL;
 
 typedef struct _BATTERY_INFORMATION {

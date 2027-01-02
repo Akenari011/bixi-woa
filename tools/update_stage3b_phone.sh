@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.4-stage3b-touch-battery}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.4.5-stage3b-touch-battery}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -273,11 +273,11 @@ blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 sync
 
 echo "=================================================================="
-echo " [Stage 3B v0.4.4 升级与 0x74 自愈完成]"
-echo "   • 0x74 修复：全量 HvCheckHive 校验并无损自愈 SOFTWARE (seq1!=seq2) 与 SYSTEM (Enum\\HID 空 lh / flags)"
-echo "   • 永久防护：写入前自动备份至 ${BACKUP_DIR}，不再离线改写 SOFTWARE、不再截断 .LOG1/.LOG2 为 0 字节"
-echo "   • 0x2B 修复：BixiTouchS3910 v0.4.4 (全异步 CSQ) + BixiBattery v0.4.4 (V1_1 Fdo + 工作线程注册)"
-echo "   • 外屏保护：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏，BixiBootMenu.efi 零改动"
+echo " [Stage 3B v0.4.5 升级完成]"
+echo "   • 0x2B 彻底根治：修复 BixiBattery 将未处理 IOCTL (0x00294050) 转发 ACPI 触发 CAD.sys 递归栈溢出，并按 SimBatt 加 ClassInitLock"
+echo "   • 0x74 永久防护：写入前自动备份至 ${BACKUP_DIR}，不离线改 SOFTWARE、不截断 .LOG1/.LOG2，全量 HvCheckHive 自愈校验"
+echo "   • 10 指与电量  ：BixiTouchS3910 v0.4.5 (全异步 CSQ) + BixiBattery v0.4.5 (双电芯 BQ27Z561) + .pdata 栈展开表"
+echo "   • 外屏保护    ：BixiWoaLoader.efi (${RELEASE_TAG}) 保持外屏 GPIO 110 自动息屏，BixiBootMenu.efi 零改动"
 echo ""
 echo " 现在重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
 echo " 进桌面前会自动跑约 5 秒静默装驱动窗口，随后无需重启直接进入桌面（10 指手势 + 任务栏电量立即可用）！"

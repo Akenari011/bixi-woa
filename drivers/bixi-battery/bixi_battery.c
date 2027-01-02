@@ -102,6 +102,7 @@ typedef struct _BIXI_BAT_EXT {
     uint64_t           CntFrqHz;
 
     KSPIN_LOCK         Lock;
+    KEVENT             ClassInitLock;
     ULONG              BatteryTag;
     BOOLEAN            Started;
     BOOLEAN            NotifyEnabled;
@@ -688,7 +689,7 @@ static VOID BixiBatPollThread(PVOID StartContext) {
 
     BixiBatLogFile(
         ext,
-        "[STAGE 1] v0.4.4 poll thread started (FDO=%p PDO=%p TLMM=%p cntfrq=%llu Hz)\r\n",
+        "[STAGE 1] v0.4.5 poll thread started (FDO=%p PDO=%p TLMM=%p cntfrq=%llu Hz)\r\n",
         ext->Fdo,
         ext->Pdo,
         (const void *)ext->TlmmBase,
@@ -723,7 +724,11 @@ static VOID BixiBatPollThread(PVOID StartContext) {
         return;
     }
 
-    /* Stage 3: register with BATTC.SYS using BATTERY_MINIPORT_INFO_V1_1 (includes Fdo) */
+    /*
+     * Stage 3: register with BATTC.SYS using BATTERY_MINIPORT_INFO_V1_1 under
+     * ClassInitLock (matching Microsoft SimBatt) so incoming CAD.sys IOCTLs
+     * triggered by IoSetDeviceInterfaceState wait until ext->ClassData is set.
+     */
     if (ext->ClassData == NULL) {
         BATTERY_MINIPORT_INFO_V1_1 mi;
         PVOID classData = NULL;
@@ -741,10 +746,15 @@ static VOID BixiBatPollThread(PVOID StartContext) {
         mi.DeviceName          = NULL;
         mi.Fdo                 = ext->Fdo;
 
+        KeWaitForSingleObject(&ext->ClassInitLock, Executive, KernelMode, FALSE, NULL);
         st = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&mi, &classData);
         if (NT_SUCCESS(st) && classData != NULL) {
-            __asm__ __volatile__("dmb ish" ::: "memory");
             ext->ClassData = classData;
+            __asm__ __volatile__("dmb ish" ::: "memory");
+        }
+        KeSetEvent(&ext->ClassInitLock, IO_NO_INCREMENT, FALSE);
+
+        if (NT_SUCCESS(st) && classData != NULL) {
             BixiBatLogFile(ext, "[STAGE 3] BatteryClassInitializeDevice(V1_1) OK (ClassData=%p)\r\n", classData);
         } else {
             BixiBatLogFile(ext, "[STAGE 3] BatteryClassInitializeDevice(V1_1) FAILED: 0x%08X\r\n", (unsigned)st);
@@ -967,7 +977,7 @@ static NTSTATUS BixiBatQueryInformation(
 
     default:
         *ReturnedLength = 0;
-        return STATUS_INVALID_DEVICE_REQUEST;
+        return STATUS_INVALID_PARAMETER;
     }
 }
 
@@ -977,11 +987,25 @@ static NTSTATUS BixiBatSetInformation(
     BATTERY_SET_INFORMATION_LEVEL Level,
     PVOID Buffer)
 {
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(BatteryTag);
-    UNREFERENCED_PARAMETER(Level);
-    UNREFERENCED_PARAMETER(Buffer);
-    return STATUS_INVALID_DEVICE_REQUEST;
+    BIXI_BAT_EXT *ext = (BIXI_BAT_EXT *)Context;
+    KIRQL irql;
+    ULONG tag;
+
+    if (ext == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+    tag  = ext->BatteryTag;
+    KeReleaseSpinLock(&ext->Lock, irql);
+
+    if (BatteryTag == BATTERY_TAG_INVALID || BatteryTag != tag) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    if (Level == BatteryChargingSource) {
+        return (Buffer != NULL) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS BixiBatQueryStatus(
@@ -1090,11 +1114,13 @@ static VOID BixiBatStopHardware(BIXI_BAT_EXT *ext) {
         ext->ThreadObj = NULL;
     }
 
+    KeWaitForSingleObject(&ext->ClassInitLock, Executive, KernelMode, FALSE, NULL);
     classData = ext->ClassData;
     ext->ClassData = NULL;
     if (classData != NULL) {
         BatteryClassUnload(classData);
     }
+    KeSetEvent(&ext->ClassInitLock, IO_NO_INCREMENT, FALSE);
 
     if (ext->TlmmBase != NULL) {
         MmUnmapIoSpace((PVOID)ext->TlmmBase, BIXI_TLMM_WINDOW_SIZE);
@@ -1168,18 +1194,35 @@ static NTSTATUS BixiBatCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 static NTSTATUS BixiBatDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     BIXI_BAT_EXT *ext = (BIXI_BAT_EXT *)DeviceObject->DeviceExtension;
-    PVOID classData = ext->ClassData;
-    NTSTATUS st;
+    NTSTATUS st = STATUS_NOT_SUPPORTED;
 
-    if (classData != NULL) {
-        st = BatteryClassIoctl(classData, Irp);
-        if (st != STATUS_NOT_SUPPORTED) {
-            return st;
-        }
+    /*
+     * Serialize with BatteryClassInitializeDevice / BatteryClassUnload just like
+     * Microsoft SimBatt's ClassInitLock so IOCTLs from CAD.sys arriving during
+     * device interface activation never observe ext->ClassData == NULL.
+     */
+    KeWaitForSingleObject(&ext->ClassInitLock, Executive, KernelMode, FALSE, NULL);
+    if (ext->ClassData != NULL) {
+        st = BatteryClassIoctl(ext->ClassData, Irp);
+    }
+    KeSetEvent(&ext->ClassInitLock, IO_NO_INCREMENT, FALSE);
+
+    if (st != STATUS_NOT_SUPPORTED) {
+        return st;
     }
 
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(ext->LowerDevice, Irp);
+    /*
+     * CRITICAL: NEVER forward unhandled IRP_MJ_DEVICE_CONTROL (e.g. CAD.sys
+     * IOCTL_BATTERY_CHARGING_SOURCE_CHANGE 0x00294050) down to ACPI.sys PDO!
+     * ACPI.sys ignores non-ACPI IOCTLs and completes them with Irp->IoStatus.Status
+     * untouched (STATUS_SUCCESS), causing CAD.sys's completion routine to re-issue
+     * synchronously in an infinite recursion -> BSOD 0x2B (PANIC_STACK_SWITCH).
+     * Complete directly with STATUS_NOT_SUPPORTED (matching Microsoft SimBatt).
+     */
+    Irp->IoStatus.Status      = STATUS_NOT_SUPPORTED;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS BixiBatPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -1267,6 +1310,7 @@ static NTSTATUS BixiBatAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Phy
     ext = (BIXI_BAT_EXT *)fdo->DeviceExtension;
     BixiMemZero(ext, sizeof(*ext));
     KeInitializeSpinLock(&ext->Lock);
+    KeInitializeEvent(&ext->ClassInitLock, SynchronizationEvent, TRUE);
     ext->Fdo        = fdo;
     ext->Pdo        = PhysicalDeviceObject;
     ext->BatteryTag = 1U;
@@ -1303,7 +1347,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_POWER]           = BixiBatPower;
     DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL]  = BixiBatSystemControl;
 
-    DbgPrint("[BixiBattery] DriverEntry v0.4.4 (Dual-Cell TI BQ27Z561 3900+1265 mAh, anchor=%p)\n",
+    DbgPrint("[BixiBattery] DriverEntry v0.4.5 (Dual-Cell TI BQ27Z561 3900+1265 mAh, anchor=%p)\n",
              g_BixiBatRelocAnchor);
     return STATUS_SUCCESS;
 }

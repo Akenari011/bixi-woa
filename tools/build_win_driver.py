@@ -214,6 +214,7 @@ def build_driver(driver_dir: Path, name: str, hwid: str) -> Path:
             "--target=aarch64-pc-windows-msvc",
             "-ffreestanding",
             "-fno-stack-protector",
+            "-funwind-tables",
             "-mno-outline-atomics",
             "-mgeneral-regs-only",
             "-fno-builtin",

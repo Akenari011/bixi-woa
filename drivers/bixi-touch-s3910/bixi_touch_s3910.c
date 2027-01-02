@@ -523,11 +523,24 @@ static void BixiDrainQueuedReports(BIXI_TOUCH_CTX *ctx) {
     for (;;) {
         BIXI_HID_TOUCH_REPORT rep;
         BOOLEAN haveRep = FALSE;
+
+        /* Fast-path check before touching CSQ to avoid pop/reinsert churn while idle */
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
+        if (ctx->ReportHead != ctx->ReportTail) {
+            haveRep = TRUE;
+        }
+        KeReleaseSpinLock(&ctx->QueueLock, irql);
+        if (!haveRep) {
+            return;
+        }
+
         PIRP irp = IoCsqRemoveNextIrp(&ctx->ReadCsq, NULL);
         if (irp == NULL) {
             return;
         }
-        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
+
+        haveRep = FALSE;
+        irql = KeAcquireSpinLockRaiseToDpc(&ctx->QueueLock);
         if (ctx->ReportHead != ctx->ReportTail) {
             rep = ctx->ReportQueue[ctx->ReportHead];
             ctx->ReportHead = (ctx->ReportHead + 1U) % REPORT_QUEUE_CAP;
@@ -535,7 +548,6 @@ static void BixiDrainQueuedReports(BIXI_TOUCH_CTX *ctx) {
         }
         KeReleaseSpinLock(&ctx->QueueLock, irql);
         if (!haveRep) {
-            /* Put the IRP back at the head/tail since queue is empty */
             IoCsqInsertIrp(&ctx->ReadCsq, irp, NULL);
             return;
         }
@@ -1787,7 +1799,7 @@ static NTSTATUS BixiInternalIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             attr.Size = sizeof(HID_DEVICE_ATTRIBUTES);
             attr.VendorID = 0x06CB;      /* Synaptics */
             attr.ProductID = 0x3911;     /* S3910 10-pt Multi-Touch (distinct from v0.3 mouse PID 0x3910) */
-            attr.VersionNumber = 0x0005; /* v0.4.3: Stack-safe Native 10-point multi-touch digitizer */
+            attr.VersionNumber = 0x0006; /* v0.4.5: Native 10-point multi-touch digitizer */
             BixiMemCopy(Irp->UserBuffer, &attr, sizeof(attr));
             info = sizeof(attr);
         }
@@ -1892,7 +1904,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
 static PVOID volatile g_BixiRelocAnchor = (PVOID)(ULONG_PTR)&DriverEntry;
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.4, anchor=%p)", g_BixiRelocAnchor);
+    BixiLog("DriverEntry: registering native 10-point multi-touch HID minidriver (v0.4.5, anchor=%p)", g_BixiRelocAnchor);
 
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = BixiInternalIoctlDispatch;
     DriverObject->MajorFunction[IRP_MJ_PNP]                     = BixiPnpDispatch;
