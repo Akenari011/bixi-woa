@@ -199,7 +199,7 @@ done:
 }
 
 static NTSTATUS
-ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware)
+ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware, PULONG FwBytes, PULONG FwEntry)
 {
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES attr;
@@ -207,9 +207,11 @@ ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware)
     FILE_STANDARD_INFORMATION info;
     LARGE_INTEGER offset = {0};
     HANDLE file;
-    ULONG entry;
+    ULONG entry = 0;
     NTSTATUS status;
 
+    *FwBytes = 0;
+    *FwEntry = 0;
     RtlInitUnicodeString(&name, Path);
     InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     status = ZwOpenFile(&file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &iosb,
@@ -218,9 +220,12 @@ ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware)
         return status;
     status = ZwQueryInformationFile(file, &iosb, &info, sizeof(info), FileStandardInformation);
     if (NT_SUCCESS(status)) {
-        if (info.EndOfFile.QuadPart != PEACH_FW_BYTES) {
+        if (info.EndOfFile.QuadPart < PEACH_FW_MIN_BYTES ||
+            info.EndOfFile.QuadPart > PEACH_FW_MAX_BYTES) {
+            *FwBytes = (ULONG)info.EndOfFile.QuadPart;
             status = STATUS_INVALID_IMAGE_FORMAT;
         } else {
+            *FwBytes = (ULONG)info.EndOfFile.QuadPart;
             status = ZwReadFile(file, NULL, NULL, NULL, &iosb, Image, PEACH_SBL_BYTES, &offset, NULL);
             if (NT_SUCCESS(status) && iosb.Information != PEACH_SBL_BYTES)
                 status = STATUS_END_OF_FILE;
@@ -228,8 +233,9 @@ ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware)
     }
     if (NT_SUCCESS(status)) {
         RtlCopyMemory(&entry, Image + 24, sizeof(entry));
+        *FwEntry = entry;
         if (RtlCompareMemory(Image, "\x7f""ELF\x01\x01\x01", 7) != 7 ||
-            Image[18] != 40 || Image[19] || entry != 0x017eb800)
+            Image[18] != 40 || Image[19] || !entry)
             status = STATUS_INVALID_IMAGE_FORMAT;
     }
     if (NT_SUCCESS(status))
@@ -472,9 +478,24 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
         PeachBhiLog(device, L"bhi-file-buffer-failed", STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
-    status = ReadImage(path, image, &firmware);
-    if (NT_SUCCESS(status) && p->Mode >= PeachMhi && !Flag(&b->StopRequested))
-        status = PeachMhiPrepare(device, firmware);
+    {
+        ULONG fwBytes = 0, fwEntry = 0;
+        status = ReadImage(path, image, &firmware, &fwBytes, &fwEntry);
+        {
+            WDFKEY diagKey;
+            if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(device), KEY_SET_VALUE,
+                                                               WDF_NO_OBJECT_ATTRIBUTES, &diagKey))) {
+                UNICODE_STRING dn;
+                RtlInitUnicodeString(&dn, L"BhiFwBytes");
+                (void)WdfRegistryAssignULong(diagKey, &dn, fwBytes);
+                RtlInitUnicodeString(&dn, L"BhiFwEntry");
+                (void)WdfRegistryAssignULong(diagKey, &dn, fwEntry);
+                WdfRegistryClose(diagKey);
+            }
+        }
+        if (NT_SUCCESS(status) && p->Mode >= PeachMhi && !Flag(&b->StopRequested))
+            status = PeachMhiPrepare(device, firmware, fwBytes);
+    }
     if (firmware)
         ZwClose(firmware);
     if (!NT_SUCCESS(status) || Flag(&b->StopRequested)) {

@@ -586,7 +586,7 @@ static NTSTATUS ChildStatus(const PVOID c, PDXGK_CHILD_STATUS s, BOOLEAN nd)
 #define V_BLANK 32u
 static void Timing(UCHAR *d, ULONG hz)                          // an EDID detailed timing
 {
-    ULONG clk = (PAN_W + H_BLANK) * (PAN_H + V_BLANK) / 100 * hz / 100, mmw = 72, mmh = 158;
+    ULONG clk = (PAN_W + H_BLANK) * (PAN_H + V_BLANK) / 100 * hz / 100, mmw = 68, mmh = 161;
     d[0] = (UCHAR)clk; d[1] = (UCHAR)(clk >> 8);
     d[2] = (UCHAR)PAN_W; d[3] = (UCHAR)H_BLANK; d[4] = (UCHAR)((PAN_W >> 8) << 4);
     d[5] = (UCHAR)PAN_H; d[6] = (UCHAR)V_BLANK; d[7] = (UCHAR)((PAN_H >> 8) << 4);
@@ -595,7 +595,7 @@ static void Timing(UCHAR *d, ULONG hz)                          // an EDID detai
 }
 static NTSTATUS ChildDescriptor(const PVOID c, ULONG uid, PDXGK_DEVICE_DESCRIPTOR d)
 {
-    static const UCHAR head[] = { 0, 255, 255, 255, 255, 255, 255, 0, 0x3B, 0x0A /* NXJ */, 0x89, 0x07, 0, 0, 0, 0, 1, 36, 1, 4, 0xA5, 7, 16, 0x78, 0x06,
+    static const UCHAR head[] = { 0, 255, 255, 255, 255, 255, 255, 0, 0x61, 0xA9 /* XMI */, 0x08, 0xB1, 0, 0, 0, 0, 1, 36, 1, 4, 0xA5, 7, 16, 0x78, 0x06,
                                   0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };
     UCHAR e[128], sum = 0;
     ULONG n;
@@ -606,7 +606,7 @@ static NTSTATUS ChildDescriptor(const PVOID c, ULONG uid, PDXGK_DEVICE_DESCRIPTO
     for (n = 38; n < 54; n++) e[n] = 1;
     Timing(e + 54, gMaxHz);
     Timing(e + 72, 60);
-    e[93] = 0xFC; RtlCopyMemory(e + 95, "RedMagic 10S\n", 13);
+    e[93] = 0xFC; RtlCopyMemory(e + 95, "MIX Flip 2\n  ", 13);
     if (gMaxHz == 144) Timing(e + 108, 120); else e[111] = 0x10;
     for (n = 0; n < 127; n++) sum += e[n];
     e[127] = (UCHAR)(0 - sum);

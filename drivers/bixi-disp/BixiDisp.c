@@ -634,6 +634,11 @@ static ULONGLONG Shared(void)
     ULONGLONG n = mb ? (ULONGLONG)mb << 20 : Ram() / 10 * 3;
     return min(n & ~0xFFFFFULL, AP_SIZE);
 }
+static SIZE_T Dedicated(void)
+{
+    ULONG mb = RegGet(L"DedMB", 128);
+    return mb ? (SIZE_T)mb << 20 : 0;
+}
 static ULONG gWddm = 0x1300;                                    // Parameters\\Wddm: 0x2400 (Task Manager shows everything) or 0x1300
 static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
 {
@@ -663,18 +668,25 @@ static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
     case DXGKQAITYPE_QUERYSEGMENT3: {
         DXGK_QUERYSEGMENTOUT3 *s = q->pOutputData;
         DXGK_SEGMENTDESCRIPTOR3 *d;
+        SIZE_T ded = Dedicated();
+        UINT nseg = ded ? 2 : 1;
         if (q->OutputDataSize < sizeof(*s)) return STATUS_BUFFER_TOO_SMALL;
-        if (!(d = s->pSegmentDescriptor)) { s->NbSegment = 1; return STATUS_SUCCESS; }
-        RtlZeroMemory(d, sizeof(*d));
+        if (!(d = s->pSegmentDescriptor)) { s->NbSegment = nseg; return STATUS_SUCCESS; }
+        RtlZeroMemory(d, min(s->NbSegment, nseg) * sizeof(*d));
         s->PagingBufferPrivateDataSize = 16 * sizeof(CMD);
         s->PagingBufferSegmentId = 1;
         s->PagingBufferSize = 16 * PAGE_SIZE;
-        d->BaseAddress.QuadPart = AP_BASE;                      // only addresses: this is what may be shared, not memory taken away
-        d->Size = AP_SIZE;
-        d->CommitLimit = Shared();
-        d->Flags.Aperture = 1;
-        d->Flags.CacheCoherent = 1;
-        d->Flags.DirectFlip = RegGet(L"DirectFlip", 0) != 0;
+        d[0].BaseAddress.QuadPart = AP_BASE;                    // only addresses: this is what may be shared, not memory taken away
+        d[0].Size = AP_SIZE;
+        d[0].CommitLimit = Shared();
+        d[0].Flags.Aperture = 1;
+        d[0].Flags.CacheCoherent = 1;
+        d[0].Flags.DirectFlip = RegGet(L"DirectFlip", 0) != 0;
+        if (ded && s->NbSegment >= 2) {
+            d[1].BaseAddress.QuadPart = AP_BASE + AP_SIZE;      // reports 128 MB DedicatedVideoMemory to DXGI / Win11 Settings About; all allocations stay on segment 1
+            d[1].Size = ded;
+            d[1].Flags.Value = 0;
+        }
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_HISTORYBUFFERPRECISION:                    // Windows resets the adapter if this one is refused
@@ -690,10 +702,13 @@ static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
     case DXGKQAITYPE_QUERYSEGMENT4: {
         DXGK_QUERYSEGMENTOUT4 *s = q->pOutputData;
         DXGK_SEGMENTDESCRIPTOR4 *d;
+        SIZE_T ded = Dedicated(), stride;
+        UINT nseg = ded ? 2 : 1;
         if (q->OutputDataSize < sizeof(*s)) return STATUS_BUFFER_TOO_SMALL;
-        if (!s->pSegmentDescriptor) { s->NbSegment = 1; s->SegmentDescriptorStride = sizeof(*d); return STATUS_SUCCESS; }
+        if (!s->pSegmentDescriptor) { s->NbSegment = nseg; s->SegmentDescriptorStride = sizeof(*d); return STATUS_SUCCESS; }
+        stride = s->SegmentDescriptorStride ? s->SegmentDescriptorStride : sizeof(*d);
         d = (DXGK_SEGMENTDESCRIPTOR4 *)s->pSegmentDescriptor;
-        RtlZeroMemory(d, min(sizeof(*d), s->SegmentDescriptorStride));
+        RtlZeroMemory(d, min(sizeof(*d), stride));
         s->PagingBufferPrivateDataSize = 16 * sizeof(CMD);
         s->PagingBufferSegmentId = 1;
         s->PagingBufferSize = 16 * PAGE_SIZE;
@@ -702,6 +717,13 @@ static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
         d->CommitLimit = Shared();
         d->Flags.Aperture = 1;
         d->Flags.CacheCoherent = 1;
+        if (ded && s->NbSegment >= 2) {
+            DXGK_SEGMENTDESCRIPTOR4 *d1 = (DXGK_SEGMENTDESCRIPTOR4 *)(s->pSegmentDescriptor + stride);
+            RtlZeroMemory(d1, min(sizeof(*d1), stride));
+            d1->BaseAddress.QuadPart = AP_BASE + AP_SIZE;
+            d1->Size = ded;
+            d1->Flags.Value = 0;
+        }
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_PHYSICALADAPTERCAPS: {

@@ -24,7 +24,7 @@ enum {
     RxCount = 8, RxBytes = PEACH_IPCR_BYTES, PacketLimit = 4, SampleLimit = 64,
     InboxCount = 16,
     SegmentBytes = PEACH_SBL_BYTES,
-    SegmentCount = (PEACH_FW_BYTES - PEACH_SBL_BYTES + SegmentBytes - 1) / SegmentBytes,
+    MaxSegments = PEACH_MAX_SEGMENTS,
     RddmBytes = 0x780000, RddmSegments = RddmBytes / SegmentBytes,
     DumpHeaderPrefix = 8, DumpEntrySize = 64, DumpMaxEntries = 32,
     StartCommand = 0x12, CommandCompletion = 0x21, TransferEvent = 0x22,
@@ -80,7 +80,8 @@ typedef struct {
 } PEACH_IPCR_PACKET;
 
 struct _PEACH_MHI_CONTEXT {
-    PEACH_DMA Segments[SegmentCount], Vectors, Control, Rx, Tx;
+    PEACH_DMA Segments[MaxSegments], Vectors, Control, Rx, Tx;
+    ULONG FwBytes, SegmentCount;
     PEACH_DMA Dump[RddmSegments], DumpVectors;
     PEACH_EVENT_RING Events[StockPostedEvents];
     PEACH_IPCR_PACKET *Inbox;
@@ -107,7 +108,7 @@ C_ASSERT(FIELD_OFFSET(MHI_RING_CONTEXT, Read) == 28);
 C_ASSERT(sizeof(MHI_TRE) == 16);
 C_ASSERT(sizeof(MHI_START_SAMPLE) == 136);
 C_ASSERT(sizeof(MHI_VECTOR) == 16);
-C_ASSERT(SegmentCount * sizeof(MHI_VECTOR) == 0xd0);
+C_ASSERT(MaxSegments * sizeof(MHI_VECTOR) <= PAGE_SIZE);
 C_ASSERT(RddmSegments * sizeof(MHI_VECTOR) == 0xf0);
 C_ASSERT(ChannelCount * sizeof(MHI_RING_CONTEXT) <= EventContextOffset);
 
@@ -254,7 +255,7 @@ PeachFreeDma(PEACH_DEVICE *p, PEACH_DMA *dma)
 static VOID ImageSums(PEACH_MHI_CONTEXT *m, ULONG *Image, ULONG *Vector); // owner 0.18.0.4
 
 NTSTATUS
-PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
+PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware, ULONG FwBytes)
 {
     PEACH_DEVICE *p = PeachGet(Device);
     PEACH_MHI_CONTEXT *m;
@@ -262,12 +263,20 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
     LARGE_INTEGER offset;
     LARGE_INTEGER reportTime;
     IO_STATUS_BLOCK iosb;
-    ULONG i, size;
+    ULONG i, size, segCount;
     NTSTATUS status;
+
+    if (FwBytes <= PEACH_SBL_BYTES || FwBytes > PEACH_FW_MAX_BYTES)
+        return PeachBhiLog(Device, L"mhi-fw-size-invalid", STATUS_INVALID_IMAGE_FORMAT);
+    segCount = (FwBytes - PEACH_SBL_BYTES + SegmentBytes - 1) / SegmentBytes;
+    if (!segCount || segCount > MaxSegments)
+        return PeachBhiLog(Device, L"mhi-fw-segments-invalid", STATUS_INVALID_IMAGE_FORMAT);
 
     m = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m), 'ihMN');
     if (!m)
         return PeachBhiLog(Device, L"mhi-context-allocation-failed", STATUS_INSUFFICIENT_RESOURCES);
+    m->FwBytes = FwBytes;
+    m->SegmentCount = segCount;
     p->Mhi = m;
     status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_SET_VALUE | KEY_QUERY_VALUE,
                                                 WDF_NO_OBJECT_ATTRIBUTES, &m->Key);
@@ -277,6 +286,8 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
     m->SkipIpcr = p->Mode == PeachMhi && ReadFlag(m->Key, L"MhiSkipIpcr");
     m->ReadMisc = ReadFlag(m->Key, L"MhiReadMisc");
     SaveDword(m, L"MhiReportSchema", 6);
+    SaveDword(m, L"MhiFwBytes", m->FwBytes);
+    SaveDword(m, L"MhiSegmentCount", m->SegmentCount);
     SaveDword(m, L"MhiStartSampleCount", 0);
     SaveDword(m, L"MhiEffectiveEventCount", m->UseStockEvents ? StockEvents : DefaultEvents);
     SaveDword(m, L"MhiEffectiveSkipIpcr", m->SkipIpcr);
@@ -297,7 +308,7 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
     SaveValue(m, L"MhiReportTime", REG_QWORD, &reportTime, sizeof(reportTime));
     Report(m, L"mhi-stage-image", STATUS_SUCCESS);
 
-    status = PeachAllocateDma(p, &m->Vectors, SegmentCount * sizeof(MHI_VECTOR));
+    status = PeachAllocateDma(p, &m->Vectors, m->SegmentCount * sizeof(MHI_VECTOR));
     if (NT_SUCCESS(status))
         status = PeachAllocateDma(p, &m->Control, m->UseStockEvents ? StockControlBytes : ControlBytes);
     if (NT_SUCCESS(status))
@@ -312,12 +323,12 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
     }
     vectors = m->Vectors.Va;
     offset.QuadPart = PEACH_SBL_BYTES;
-    for (i = 0; NT_SUCCESS(status) && i < SegmentCount; ++i) {
+    for (i = 0; NT_SUCCESS(status) && i < m->SegmentCount; ++i) {
         if (PeachMhiStopped(p)) {
             status = STATUS_CANCELLED;
             break;
         }
-        size = min((ULONG)(PEACH_FW_BYTES - offset.QuadPart), (ULONG)SegmentBytes);
+        size = min((ULONG)(m->FwBytes - offset.QuadPart), (ULONG)SegmentBytes);
         status = PeachAllocateDma(p, &m->Segments[i], size);
         if (!NT_SUCCESS(status))
             break;
@@ -465,7 +476,7 @@ StartController(PEACH_DEVICE *p)
     }
     low = min(low, m->Vectors.Logical.LowPart);
     high = max(high, m->Vectors.Logical.LowPart + m->Vectors.Size - 1);
-    for (i = 0; i < SegmentCount; ++i) {
+    for (i = 0; i < m->SegmentCount; ++i) {
         low = min(low, m->Segments[i].Logical.LowPart);
         high = max(high, m->Segments[i].Logical.LowPart + m->Segments[i].Size - 1);
     }
@@ -760,7 +771,7 @@ static VOID
 ImageSums(PEACH_MHI_CONTEXT *m, ULONG *Image, ULONG *Vector)
 {
     ULONG i, j, sum = 0;
-    for (i = 0; i < SegmentCount; ++i) {
+    for (i = 0; i < m->SegmentCount; ++i) {
         const ULONG *w = m->Segments[i].Va;
         if (!w)
             continue;
@@ -793,7 +804,7 @@ SubmitBhie(PEACH_DEVICE *p)
         ULONG i;
         NTSTATUS rs = m->Firmware ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         offset.QuadPart = PEACH_SBL_BYTES;
-        for (i = 0; NT_SUCCESS(rs) && i < SegmentCount; ++i) {
+        for (i = 0; NT_SUCCESS(rs) && i < m->SegmentCount; ++i) {
             if (!m->Segments[i].Va)
                 break;
             rs = ZwReadFile(m->Firmware, NULL, NULL, NULL, &iosb, m->Segments[i].Va, m->Segments[i].Size, &offset, NULL);
@@ -1482,7 +1493,7 @@ PeachMhiCleanup(PEACH_DEVICE *p)
         WdfRegistryClose(m->Key);
     }
     if (!m->BhiePublished) {
-        for (i = 0; i < SegmentCount; ++i)
+        for (i = 0; i < m->SegmentCount; ++i)
             PeachFreeDma(p, &m->Segments[i]);
         PeachFreeDma(p, &m->Vectors);
     }

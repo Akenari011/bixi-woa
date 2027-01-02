@@ -6,8 +6,10 @@
 
 enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7, PeachScan = 8, PeachConnect = 9, PeachLink = 10, PeachWlan = 11 };
 
-#define PEACH_SBL_BYTES 0x80000UL
-#define PEACH_FW_BYTES  6869056UL
+#define PEACH_SBL_BYTES     0x80000UL
+#define PEACH_FW_MIN_BYTES  (PEACH_SBL_BYTES + 0x10000UL)
+#define PEACH_FW_MAX_BYTES  (32UL * 1024UL * 1024UL)
+#define PEACH_MAX_SEGMENTS  64UL
 
 typedef struct _PEACH_MHI_CONTEXT PEACH_MHI_CONTEXT;
 
@@ -70,7 +72,7 @@ VOID PeachBhiJoin(PEACH_BHI_CONTEXT *b);
 VOID PeachBhiStop(WDFDEVICE Device, BOOLEAN HardwareAvailable);
 VOID PeachBhiRelease(WDFDEVICE Device);
 EVT_WDF_WORKITEM PeachBhiWorker;
-NTSTATUS PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware);
+NTSTATUS PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware, ULONG FwBytes);
 NTSTATUS PeachMhiArmRddm(PEACH_DEVICE *p);
 VOID PeachMhiRun(WDFDEVICE Device);
 NTSTATUS PeachBhiRestart(PEACH_DEVICE *p, ULONG Method, ULONG *WaitMs);

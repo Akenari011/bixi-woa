@@ -7,7 +7,7 @@ Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%P%
 CatalogFile=BixiDisp.cat
-DriverVer=01/02/2027,2.5.2.0
+DriverVer=01/02/2027,2.5.3.0
 PnpLockdown=1
 [DestinationDirs]
 DefaultDestDir=13
@@ -54,6 +54,8 @@ HKR,,HardwareInformation.AdapterString,0x00000000,"Qualcomm Adreno 830 (Xiaomi M
 HKR,,HardwareInformation.ChipType,0x00000000,"Qualcomm Adreno 830"
 HKR,,HardwareInformation.DacType,0x00000000,"Internal"
 HKR,,HardwareInformation.BiosString,0x00000000,"GMU Gen8"
+HKR,,HardwareInformation.MemorySize,0x00000001,00,00,00,08
+HKR,,HardwareInformation.qwMemorySize,0x000B0001,0x08000000
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager",SystemPartitionCommitLimitPercentage,0x00010001,30
 [I.Services]
 AddService=BixiDisp,2,S

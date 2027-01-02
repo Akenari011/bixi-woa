@@ -81,6 +81,7 @@ if exist "%STAGE%\BixiBt\BixiBt.inf" (
 
 echo. >> %LOG%
 echo [5/9] Installing WCN7860 Wi-Fi PCIe Transport (BixiPeach.inf) ^& Native WiFiCx Adapter (BixiWifi.inf)... >> %LOG%
+reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiPeach\Parameters /v StartTries /t REG_DWORD /d 0 /f >nul 2>&1
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiWifi\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
 if exist "%STAGE%\BixiPeach\BixiPeach.inf" (
     call :InstallInf "%STAGE%\BixiPeach\BixiPeach.inf" bixi_pnp_peach 25

@@ -17,7 +17,7 @@ enum {
     WlfwSoftSku = 0x60,
     WlfwCalDownload = 0x28, WlfwCalUpdate = 0x2a, WlfwCalDone = 0x3e, WlfwQdssMem = 0x3f,
     WlfwQdssConfig = 0x44, WlfwAntennaSwitch = 0x47, WlfwAntennaGrant = 0x48, TmeHardwareRestricted = 0x53,
-    WlfwChunk = 6144, WlfwAssetLimit = 1024 * 1024, WlfwBdfLimit = 256 * 1024,
+    WlfwChunk = 6144, WlfwAssetLimit = 4 * 1024 * 1024, WlfwBdfLimit = 1024 * 1024,
     WlfwMemSlots = 52, WlfwMemLimit = 64 * 1024 * 1024, WlfwLogLimit = 512,
     WlfwAlignment = 64 * 1024,
     TlvPrefix = 48, StageMs = 10000, ReadyMinMs = 20000, ReadyMs = 60000, RunMs = 120000, TxMs = 3000,
