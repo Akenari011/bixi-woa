@@ -482,7 +482,12 @@ SvcMemshareRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULON
         if (!cv || len < 4) { BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 2); goto send; }
         RtlCopyMemory(&cid, cv, 4);
         c = MemFindClient(cid);
-        if (!c) { BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 3); goto send; }
+        if (!c) {
+            BmLog("MEMSHARE: QUERY_SIZE unknown cid=%u", cid);
+            BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 3);
+            goto send;
+        }
+        BmLog("MEMSHARE: QUERY_SIZE cid=%u -> 0x%x", cid, c->DtsSize);
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 0, 0);
         BmQmiTlvPutU32(resp, sizeof(resp), &rpos, 0x10u, c->DtsSize);
     } else if (msgId == QMI_MEM_ALLOC_GENERIC) {
@@ -501,7 +506,11 @@ SvcMemshareRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULON
         RtlCopyMemory(&cid,      v2, 4);
         RtlCopyMemory(&seqId,    v4, 4);
         c = MemFindClient(cid);
-        if (!c) { BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 2); goto send; }
+        if (!c) {
+            BmLog("MEMSHARE: ALLOC unknown cid=%u bytes=0x%x", cid, numBytes);
+            BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 2);
+            goto send;
+        }
         if (numBytes == 0) {
             BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 0, 0);
             BmQmiTlvPutU32(resp, sizeof(resp), &rpos, 0x10u, seqId);
@@ -610,11 +619,13 @@ SvcServregRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG
             total++;
         }
         listBuf[0] = sentCnt;
+        BmLog("SERVREG: GET_DOMAIN_LIST svc=%hs off=%u -> total=%u sent=%u", svcName, domOff, total, sentCnt);
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 0, 0);
         BmQmiTlvPutU16(resp, sizeof(resp), &rpos, 0x10u, total);
         BmQmiTlvPutU16(resp, sizeof(resp), &rpos, 0x11u, 1u);
         if (sentCnt > 0) BmQmiTlvPut(resp, sizeof(resp), &rpos, 0x12u, listBuf, (USHORT)lpos);
     } else if (msgId == QMI_SERVREG_PFR) {
+        BmLog("SERVREG: PFR from node=%u port=%u", FromNode, FromPort);
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 0, 0);
     } else {
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 1);
@@ -634,7 +645,7 @@ send:
 #define TFTP_ERROR      5u
 #define TFTP_OACK       6u
 #define TFTP_BLOCK_MAX  7168u
-#define TFTP_MAX_FILES  24u
+#define TFTP_MAX_FILES  64u
 #define TFTP_MAX_SESS   8u
 #define TFTP_NAME_MAX   160u
 #define TFTP_FILE_CAP   (4u * 1024u * 1024u)
@@ -654,7 +665,7 @@ typedef struct _TFTP_SESS {
     BOOLEAN    SentLast;
     ULONG      Node, Port;
     TFTP_FILE *File;
-    ULONG      Blksize, Wsize;
+    ULONG      Blksize, Wsize, Block;
     ULONG      Start, Limit;
     ULONG      Next, WindowEnd;
 } TFTP_SESS;
@@ -668,6 +679,23 @@ static ULONG     gTftpPort = 0;
 static TFTP_FILE gTftpFiles[TFTP_MAX_FILES];
 static TFTP_SESS gTftpSess[TFTP_MAX_SESS];
 static UCHAR     gTftpPkt[4 + TFTP_BLOCK_MAX];
+
+static ULONG
+TftpClampBlksize(ULONG Req)
+{
+    if (Req == 0) return 512u;
+    if (Req < 8u) return 8u;
+    if (Req > TFTP_BLOCK_MAX) return TFTP_BLOCK_MAX;
+    return Req;
+}
+
+static ULONG
+TftpClampWsize(ULONG Req)
+{
+    if (Req == 0) return 1u;
+    if (Req > 32u) return 32u;
+    return Req;
+}
 
 static VOID
 TftpSendError(ULONG Node, ULONG Port, USHORT Code, const CHAR *Text)
@@ -849,7 +877,12 @@ TftpSessionOf(ULONG Node, ULONG Port, BOOLEAN Make)
 {
     TFTP_SESS *spare = NULL;
     for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
-        if (gTftpSess[i].Active && gTftpSess[i].Node == Node && gTftpSess[i].Port == Port) return &gTftpSess[i];
+        if (gTftpSess[i].Active && gTftpSess[i].Node == Node && gTftpSess[i].Port == Port) {
+            if (!Make) return &gTftpSess[i];
+            /* Fresh RRQ/WRQ on the same client port must reset all prior session fields */
+            spare = &gTftpSess[i];
+            break;
+        }
         if (!gTftpSess[i].Active && !spare) spare = &gTftpSess[i];
     }
     if (!Make) return NULL;
@@ -884,47 +917,69 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
         TftpParseOpts(p, end, &opts);
 
         gModem.TftpReqs++;
-        if (gModem.TftpReqs <= 24u) {
-            BmLog("TFTP: %hs %hs (blk=%u w=%u r=%u seek=%u unl=%u)",
-                  (op == TFTP_RRQ) ? "RRQ" : "WRQ", name,
-                  opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek, opts.Unlink);
-        }
 
-        if (op == TFTP_WRQ && opts.HasUnlink && opts.Unlink != 0) {
+        if (opts.HasUnlink) {
+            BOOLEAN found = FALSE;
+            if (op != TFTP_WRQ || strncmp(name, "/readwrite/", 11) != 0) {
+                TftpSendError(FromNode, FromPort, (op != TFTP_WRQ) ? 8u : 2u, "Access violation");
+                return;
+            }
+            s = TftpSessionOf(FromNode, FromPort, FALSE);
+            if (s) s->Active = FALSE;
             for (ULONG i = 0; i < TFTP_MAX_FILES; i++) {
                 if (gTftpFiles[i].Used && gTftpFiles[i].Writable && strcmp(gTftpFiles[i].Name, name) == 0) {
                     if (gTftpFiles[i].Data) ExFreePoolWithTag(gTftpFiles[i].Data, BIXI_MODEM_TAG);
                     RtlZeroMemory(&gTftpFiles[i], sizeof(gTftpFiles[i]));
+                    found = TRUE;
                 }
             }
-            s = TftpSessionOf(FromNode, FromPort, TRUE);
-            s->Blksize = (opts.Blksize >= 8 && opts.Blksize <= TFTP_BLOCK_MAX) ? opts.Blksize : 512u;
-            s->Wsize   = (opts.Wsize >= 1 && opts.Wsize <= 16) ? opts.Wsize : 1u;
-            TftpSendOack(s, &opts, 0);
-            s->Active = FALSE;
+            if (!found) {
+                TftpSendError(FromNode, FromPort, 1u, "File not found");
+                return;
+            }
+            {
+                TFTP_SESS reply;
+                RtlZeroMemory(&reply, sizeof(reply));
+                reply.Node    = FromNode;
+                reply.Port    = FromPort;
+                reply.Blksize = TftpClampBlksize(opts.Blksize);
+                reply.Wsize   = TftpClampWsize(opts.Wsize);
+                opts.HasTsize = opts.HasRsize = opts.HasSeek = FALSE;
+                TftpSendOack(&reply, &opts, 0);
+            }
             return;
         }
 
         if (op == TFTP_RRQ) {
             f = TftpFindOrOpen(name, FALSE);
             if (!f) {
+                if (gModem.TftpReqs <= 48u) {
+                    BmLog("TFTP: RRQ MISS %hs (blk=%u w=%u r=%u seek=%u)",
+                          name, opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek);
+                }
                 TftpSendError(FromNode, FromPort, 1u, "File not found");
                 return;
             }
+            if (gModem.TftpReqs <= 32u) {
+                BmLog("TFTP: RRQ %hs -> %u B (blk=%u w=%u r=%u seek=%u)",
+                      name, f->Size, opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek);
+            }
             s = TftpSessionOf(FromNode, FromPort, TRUE);
-            s->Writing  = FALSE;
-            s->File     = f;
-            s->Blksize  = (opts.Blksize >= 8 && opts.Blksize <= TFTP_BLOCK_MAX) ? opts.Blksize : 512u;
-            s->Wsize    = (opts.Wsize >= 1 && opts.Wsize <= 16) ? opts.Wsize : 1u;
-            s->Start    = (opts.HasSeek && opts.Seek < f->Size) ? opts.Seek : (opts.HasSeek ? f->Size : 0u);
-            s->Limit    = f->Size;
+            s->Writing   = FALSE;
+            s->File      = f;
+            s->Blksize   = TftpClampBlksize(opts.Blksize);
+            s->Wsize     = TftpClampWsize(opts.Wsize);
+            s->Start     = (opts.HasSeek && opts.Seek < f->Size) ? opts.Seek : (opts.HasSeek ? f->Size : 0u);
+            s->Limit     = f->Size;
             if (opts.HasRsize && opts.Rsize < (s->Limit - s->Start)) s->Limit = s->Start + opts.Rsize;
             s->Next      = 1u;
             s->WindowEnd = s->Wsize;
             s->SentLast  = FALSE;
             if (opts.Any) {
-                TftpSendOack(s, &opts, s->Limit - s->Start);
+                /* Critical: OACK tsize MUST report full file->Size even on rsize=0 stat() probes! */
+                TftpSendOack(s, &opts, f->Size);
             } else {
+                s->WindowEnd = 1u;
                 TftpPump(s);
             }
         } else {
@@ -933,66 +988,82 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
                 TftpSendError(FromNode, FromPort, 3u, "No space");
                 return;
             }
+            if (gModem.TftpReqs <= 32u) {
+                BmLog("TFTP: WRQ %hs (blk=%u w=%u tsz=%u seek=%u)",
+                      name, opts.Blksize, opts.Wsize, opts.Tsize, opts.Seek);
+            }
             if (!opts.HasSeek) f->Size = 0;
             s = TftpSessionOf(FromNode, FromPort, TRUE);
             s->Writing  = TRUE;
             s->File     = f;
-            s->Blksize  = (opts.Blksize >= 8 && opts.Blksize <= TFTP_BLOCK_MAX) ? opts.Blksize : 512u;
-            s->Wsize    = (opts.Wsize >= 1 && opts.Wsize <= 16) ? opts.Wsize : 1u;
+            s->Blksize  = TftpClampBlksize(opts.Blksize);
+            s->Wsize    = TftpClampWsize(opts.Wsize);
             s->Start    = opts.HasSeek ? opts.Seek : 0u;
+            s->Block    = 0u;
             s->Next     = 1u;
-            if (opts.Any) TftpSendOack(s, &opts, 0);
+            if (opts.Any) TftpSendOack(s, &opts, opts.Tsize);
             else          TftpSendAck(s, 0);
         }
     } else if (op == TFTP_ACK) {
-        USHORT blk = ((USHORT)Data[2] << 8) | Data[3];
+        ULONG blk = ((ULONG)Data[2] << 8) | Data[3];
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (!s || s->Writing) return;
-        if (blk == 0) {
-            s->Next      = 1u;
-            s->WindowEnd = s->Wsize;
-            TftpPump(s);
-        } else if (s->SentLast && blk == (USHORT)(s->Next - 1u)) {
+        if (s->SentLast && blk + 1u == s->Next) {
             s->Active = FALSE;
         } else {
-            s->Next      = (ULONG)blk + 1u;
-            s->WindowEnd = s->Next + s->Wsize - 1u;
+            s->Next      = blk + 1u;
+            s->SentLast  = FALSE;
+            s->WindowEnd = blk + s->Wsize;
             TftpPump(s);
         }
     } else if (op == TFTP_DATA) {
-        USHORT blk = ((USHORT)Data[2] << 8) | Data[3];
+        ULONG blk = ((ULONG)Data[2] << 8) | Data[3];
         ULONG dlen = Size - 4u;
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (!s || !s->Writing || !s->File) return;
-        if (blk == (USHORT)s->Next) {
-            ULONGLONG pos = (ULONGLONG)s->Start + (ULONGLONG)(s->Next - 1u) * s->Blksize;
+        if (blk == s->Block + 1u) {
+            ULONGLONG pos = (ULONGLONG)s->Start + (ULONGLONG)blk * s->Blksize - s->Blksize;
             ULONGLONG endPos = pos + dlen;
-            if (endPos <= TFTP_FILE_CAP) {
-                if (endPos > s->File->Room) {
-                    ULONG newRoom = ((ULONG)endPos + 4095u) & ~4095u;
-                    PUCHAR nb = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, newRoom, BIXI_MODEM_TAG);
-                    if (nb) {
-                        RtlZeroMemory(nb, newRoom);
-                        if (s->File->Data && s->File->Size > 0) {
-                            RtlCopyMemory(nb, s->File->Data, s->File->Size);
-                        }
-                        if (s->File->Data) ExFreePoolWithTag(s->File->Data, BIXI_MODEM_TAG);
-                        s->File->Data = nb;
-                        s->File->Room = newRoom;
-                    }
-                }
-                if (s->File->Data && endPos <= s->File->Room) {
-                    if (dlen > 0) RtlCopyMemory(s->File->Data + pos, Data + 4, dlen);
-                    if (endPos > s->File->Size) s->File->Size = (ULONG)endPos;
-                }
+            if (endPos > TFTP_FILE_CAP) {
+                TftpSendError(FromNode, FromPort, 3u, "No room");
+                s->Active = FALSE;
+                return;
             }
-            s->Next++;
+            if (endPos > s->File->Room) {
+                ULONG newRoom = ((ULONG)endPos + 4095u) & ~4095u;
+                PUCHAR nb = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, newRoom, BIXI_MODEM_TAG);
+                if (!nb) {
+                    TftpSendError(FromNode, FromPort, 3u, "No room");
+                    s->Active = FALSE;
+                    return;
+                }
+                RtlZeroMemory(nb, newRoom);
+                if (s->File->Data && s->File->Size > 0) {
+                    RtlCopyMemory(nb, s->File->Data, s->File->Size);
+                }
+                if (s->File->Data) ExFreePoolWithTag(s->File->Data, BIXI_MODEM_TAG);
+                s->File->Data = nb;
+                s->File->Room = newRoom;
+            }
+            if (dlen > 0 && s->File->Data) RtlCopyMemory(s->File->Data + pos, Data + 4, dlen);
+            if (endPos > s->File->Size) s->File->Size = (ULONG)endPos;
+            s->Block = blk;
         }
-        TftpSendAck(s, blk);
-        if (dlen < s->Blksize) s->Active = FALSE;
+        if ((blk % s->Wsize) == 0 || dlen < s->Blksize) {
+            TftpSendAck(s, s->Block);
+        }
+        if (dlen < s->Blksize && blk == s->Block) {
+            s->Active = FALSE;
+        }
     } else if (op == TFTP_ERROR) {
+        ULONG code = ((ULONG)Data[2] << 8) | Data[3];
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
-        if (s) s->Active = FALSE;
+        if (s) {
+            if (gModem.TftpReqs <= 48u && s->File) {
+                BmLog("TFTP: client ERROR %u on %hs", code, s->File->Name);
+            }
+            s->Active = FALSE;
+        }
     }
 }
 
@@ -1055,10 +1126,21 @@ BmServicesStart(VOID)
 VOID
 BmServicesPoll(VOID)
 {
-    for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
-        if (gTftpSess[i].Active && !gTftpSess[i].Writing && !gTftpSess[i].SentLast) {
-            TftpPump(&gTftpSess[i]);
+    for (ULONG turn = 0; turn < 12u; turn++) {
+        BOOLEAN pending = FALSE;
+        for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
+            TFTP_SESS *s = &gTftpSess[i];
+            if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
+                TftpPump(s);
+                if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
+                    pending = TRUE;
+                }
+            }
         }
+        if (!pending) break;
+        KeStallExecutionProcessor(250);
+        BmGlinkPollRx();
+        BmQrtrFlushResumes();
     }
 }
 

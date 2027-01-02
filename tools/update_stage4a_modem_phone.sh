@@ -25,7 +25,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.1-stage4a-irql-fix}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.2-stage4a-tftp-rpmh-nas-fix}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
@@ -243,6 +243,11 @@ cp -f "${STAGE}/SYSTEM" "${BACKUP_DIR}/SYSTEM"
 echo "[4/5] 写入 BixiModem.sys 与 SYSTEM 到 win_os (NTFS) 并做 SHA-256 读回校验..."
 "${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiModem.sys"             /Windows/Temp/BixiModem.sys
+if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/drivers/BixiModem.sys >/dev/null 2>&1; then
+  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiModem.sys"           /Windows/System32/drivers/BixiModem.sys
+  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/drivers/BixiModem.sys > "${STAGE}/sys_drv_live.rb"
+  verify_sha "${STAGE}/sys_drv_live.rb" "${SHA_MODEM_SYS}"
+fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiStage4AModemSetup.cmd" /Windows/Temp/BixiStage4AModemSetup.cmd
 if [ "${NEED_FW_TAR}" -eq 1 ]; then
   "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${FW_TAR}"                            /Windows/Temp/bixi_modem_fw.tar

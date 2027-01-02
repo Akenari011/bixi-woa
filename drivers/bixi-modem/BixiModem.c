@@ -351,7 +351,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A v0.6.1 starting (SM8750-AB Snapdragon X80 5G)");
+    BmLog("BixiModem Stage 4A v0.6.2 starting (SM8750-AB Snapdragon X80 5G)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;

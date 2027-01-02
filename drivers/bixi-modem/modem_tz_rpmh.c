@@ -476,7 +476,7 @@ CmdDbLookup(const CHAR *Name, const UCHAR **DataOut, ULONG *LenOut)
         PHYSICAL_ADDRESS pa;
         pa.QuadPart = (LONGLONG)BIXI_CMD_DB_PHYS;
         gCmdDbVa = (const CMD_DB_HEADER *)MmMapIoSpaceEx(
-            pa, BIXI_CMD_DB_SIZE, PAGE_READONLY | PAGE_WRITECOMBINE);
+            pa, BIXI_CMD_DB_SIZE, PAGE_READONLY);
         if (!gCmdDbVa) return 0;
     }
     if (gCmdDbVa->Magic[0] != 0xDB || gCmdDbVa->Magic[1] != 0x30 ||
@@ -522,11 +522,11 @@ RpmhTcsSendOne(ULONG Addr, ULONG Val)
     if (id == 0xFFFFFFFFu) return FALSE;
     major = (id >> 16) & 0xFFu;
     if (major >= 3u) {
-        offCtrl = 0x20u; offStatus = 0x24u; offEnable = 0x28u;
-        offWait = 0x2Cu; offCmd = 0x34u; stride = 24u;
+        offWait = 0x20u; offCtrl = 0x24u; offStatus = 0x28u;
+        offEnable = 0x2Cu; offCmd = 0x34u; stride = 24u;
     } else {
-        offCtrl = 0x10u; offStatus = 0x14u; offEnable = 0x18u;
-        offWait = 0x1Cu; offCmd = 0x30u; stride = 20u;
+        offWait = 0x10u; offCtrl = 0x14u; offStatus = 0x18u;
+        offEnable = 0x1Cu; offCmd = 0x30u; stride = 20u;
     }
 
     /* Pick an idle active TCS slot (preferring 1..2 if slot 0 holds UEFI's inherited DDR vote). */

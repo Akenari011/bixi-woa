@@ -13,7 +13,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4A v0.6.1: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
+echo  bixi-woa Stage 4A v0.6.2: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
 echo  Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -34,29 +34,33 @@ if exist "%FWDIR%\modem_dtb.mdt" echo [OK] modem_dtb.mdt present >> %LOG%
 if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
-echo [2/4] Installing BixiModem.sys kernel service (start= auto)... >> %LOG%
-sc stop BixiModem >> %LOG% 2>&1
-ping -n 2 127.0.0.1 >nul 2>&1
-if exist C:\Windows\Temp\BixiModem.sys (
-    copy /Y C:\Windows\Temp\BixiModem.sys C:\Windows\System32\drivers\BixiModem.sys >> %LOG% 2>&1
-) else (
-    echo [ERROR] C:\Windows\Temp\BixiModem.sys not found >> %LOG%
-)
-
-sc query BixiModem >nul 2>&1
+echo [2/4] Ensuring BixiModem.sys v0.6.2 kernel service (start= auto)... >> %LOG%
+sc query BixiModem | findstr /I "RUNNING" >nul 2>&1
 if errorlevel 1 (
-    sc create BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto DisplayName= "bixi Snapdragon X80 5G Modem" >> %LOG% 2>&1
-) else (
-    sc config BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto >> %LOG% 2>&1
-)
-reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v Enabled /t REG_DWORD /d 1 /f >nul 2>&1
-reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v StartTries /t REG_DWORD /d 0 /f >nul 2>&1
-del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
+    if exist C:\Windows\Temp\BixiModem.sys (
+        copy /Y C:\Windows\Temp\BixiModem.sys C:\Windows\System32\drivers\BixiModem.sys >> %LOG% 2>&1
+    ) else (
+        echo [ERROR] C:\Windows\Temp\BixiModem.sys not found >> %LOG%
+    )
+    sc query BixiModem >nul 2>&1
+    if errorlevel 1 (
+        sc create BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto DisplayName= "bixi Snapdragon X80 5G Modem" >> %LOG% 2>&1
+    ) else (
+        sc config BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto >> %LOG% 2>&1
+    )
+    reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v Enabled /t REG_DWORD /d 1 /f >nul 2>&1
+    reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v StartTries /t REG_DWORD /d 0 /f >nul 2>&1
+    del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
 
-echo. >> %LOG%
-echo [3/4] Starting BixiModem live and waiting 28s for MPSS PAS + GLINK + QRTR + QMI 5G/LTE... >> %LOG%
-sc start BixiModem >> %LOG% 2>&1
-ping -n 29 127.0.0.1 >nul 2>&1
+    echo. >> %LOG%
+    echo [3/4] Starting BixiModem live and waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
+    sc start BixiModem >> %LOG% 2>&1
+) else (
+    echo [OK] BixiModem v0.6.2 already RUNNING from pre-updated System32\drivers\BixiModem.sys >> %LOG%
+    echo. >> %LOG%
+    echo [3/4] Waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
+)
+ping -n 33 127.0.0.1 >nul 2>&1
 
 echo. >> %LOG%
 echo [4/4] Capturing live BixiModem telemetry & log... >> %LOG%
