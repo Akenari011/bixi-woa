@@ -1211,8 +1211,8 @@ NxwfDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     dev->Best5 = dev->Best5Now = -128;
     dev->Device = device;
     dev->RadioOn = TRUE;
-    dev->Mac[0] = 0x02; dev->Mac[1] = 0x4e; dev->Mac[2] = 0x58;
-    dev->Mac[3] = 0x37; dev->Mac[4] = 0x38; dev->Mac[5] = 0x39;
+    dev->Mac[0] = 0x02; dev->Mac[1] = 0x42; dev->Mac[2] = 0x49;
+    dev->Mac[3] = 0x58; dev->Mac[4] = 0x49; dev->Mac[5] = 0x08;
     RegDword(L"MacFromReg", RegReadMac(dev->Mac) ? 1 : 0);
 
     st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->Lock);

@@ -1541,8 +1541,15 @@ ScanAfterReady(PEACH_CE *c)
     PEACH_SCAN_CAPS caps = {0};
     ULONG i, maskSeen[2] = {0};
 
-    if (!c->MacValid)
-        return STATUS_DEVICE_PROTOCOL_ERROR;
+    if (!c->MacValid) {
+        // Xiaomi bixi stores factory WLAN MAC in Android persist (wlan_mac.bin), so WCN7860
+        // WMI_READY_EVENTID reports 00:00:00:00:00:00. Use the deterministic locally-administered
+        // unicast MAC shared with BixiWifi (overridden by SOFTWARE\nxpeach StaMac if provisioned).
+        static const UCHAR fallbackMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x08 };
+        RtlCopyMemory(c->Mac, fallbackMac, sizeof(c->Mac));
+        c->MacValid = TRUE;
+        SaveUlong(c, L"WmiMacFallback", 1);
+    }
     RtlCopyMemory(caps.Mac, c->Mac, sizeof(caps.Mac));
     caps.MaxScanChannels = c->MaxScanChannels ? c->MaxScanChannels : 64;
     caps.SyncDelete = (c->ServiceBitmap[92 / 32] & (1UL << (92 % 32))) != 0;

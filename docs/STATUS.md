@@ -1,6 +1,6 @@
 # Xiaomi MIX Flip 2 (`bixi`) Windows 11 ARM64 移植进度表
 
-> 最后更新：2027-01-02（**Stage 3C `v0.5.2` 真机验证内屏 `1224×2912 120Hz` + 原生亮度滑块 + Adreno 830 GPU + WCN7860 蓝牙 5.4 + `apps_smmu=127` + 原生 Wi-Fi 磁贴全通！** 现已签发 **`v0.5.3-stage3c-wifi-polish`** 修复 `BixiPeach` 硬编码红魔 `amss20.bin` 长度导致 `bhi-file-not-ready (0xc000007b)`、修正 EDID 显示器名为 `MIX Flip 2` (`XMI`, `68×161 mm`)，并向 DXGI 报告 `128 MB` 专用 VRAM 修复设置→关于显卡卡片！）
+> 最后更新：2027-01-02（**Stage 3C `v0.5.3` 真机验证 WCN7860 BHI + MHI + QMI + 冷校准 + AOP 电压投票 + HTC + `WMI_READY (WmiFinalReady=1)` 全链路一次通关！** 现已签发 **`v0.5.4-stage3c-wifi-mac`** 修复小米 `bixi` `WMI_READY` 返回全零 MAC 导致 `ScanAfterReady` 报 `0xC0000186` 的最后一道检查，对齐 `BixiPeach`/`BixiWifi` 首启一致 MAC `02:42:49:58:49:08`！）
 >
 > 图例：✅ 已真机验证通过 · 🔧 开发/已编译待真机测试 · 🟡 部分可用/有限制 · ⏳ 计划中 · ❌ 硬件不支持
 
@@ -18,7 +18,7 @@
 | **Stage 2C** | 移植并实机验证 `Synaptics S3910` 内屏触控驱动（`BixiTouchS3910.sys r8`）+ 8 核/12G 自检与任务管理器手触交互 | **零（不改 GPT）** | ✅ **真机实测全面通关！** |
 | **Stage 3A** | 适配四系统 `win_esp`/`win_os` 引导、原生 UFS 4.0 (`ACPI\QCOM24A5` + `BixiUfsAdapt.sys`)、`BixiEspFix.sys`、内存态 `BixiRtVarDxe`、外屏防烧屏自动息屏 (`GPIO 110`) 与纯手机端零 OTG 完整 Win11 直进桌面 | **零改 GPT（复用已分好 `sda35`/`sda38`）** | ✅ **真机实测全面通关！** |
 | **Stage 3B** | 原生 Win11 10 指多点触控 (`BixiTouchS3910.sys` v0.4.5) + 双电芯 TI `BQ27Z561` 原生电池电量计 (`BixiBattery.sys` v0.4.5) + 3 秒免重装升级与 `HvCheckHive` 零损自愈 | **零改 GPT** | ✅ **真机实测全面通关！** |
-| **Stage 3C** | **Adreno 830 GPU (✅)** + **内屏 120Hz & 亮度 (✅)** + **WCN7860 蓝牙 5.4 (✅)** + **WCN7860 Wi-Fi (🔧 `v0.5.3`)** + 永久禁更新 (✅) | **零改 GPT** | 🟡 **GPU/120Hz/蓝牙已通关，Wi-Fi 待验** |
+| **Stage 3C** | **Adreno 830 GPU (✅)** + **内屏 120Hz & 亮度 (✅)** + **WCN7860 蓝牙 5.4 (✅)** + **WCN7860 Wi-Fi (🔧 `v0.5.4` WMI MAC)** + 永久禁更新 (✅) | **零改 GPT** | 🟡 **GPU/120Hz/蓝牙已通关，Wi-Fi 最后一步** |
 | **Stage 4** | 3× `CS35L43` 扬声器音频、休眠唤醒、外屏 (`1208×1392`) 与双屏合盖状态、指纹与进阶打磨 | 低 | ⏳ 计划中 |
 
 ---
@@ -28,7 +28,7 @@
 | 类别 | 组件 / 功能 | 硬件规格 | 当前状态 | 备注 |
 | --- | --- | --- | --- | --- |
 | **引导** | `PABL-FB` + 四系统总菜单 `BixiBootMenu.efi` 链式引导 | `UEFI 2.70` / `EL1` / `三绿伪回锁兼容` | ✅ 真机通过 | `BixiBootMenu.efi` 链式拉起 `win_esp:\EFI\bixi-woa\BixiWoaLoader.efi` |
-| **引导** | `BixiWoaLoader.efi` (`v0.5.3`) 四系统 Windows 加载器 | `<4 GiB` 干净 ACPI + PCIe0 `17CB:110E` + `MCFG`/`GICv2m INTID 178` + 外屏 `GPIO 110` 息屏 + `BixiRtVarDxe` | ✅ **真机通过** | 实测 `cmd-db @ 0x81C60000` 9 路供电 + `Bus1:0.0 ID=0x110E17CB` 一次训链成功 |
+| **引导** | `BixiWoaLoader.efi` (`v0.5.4`) 四系统 Windows 加载器 | `<4 GiB` 干净 ACPI + PCIe0 `17CB:110E` + `MCFG`/`GICv2m INTID 178` + 外屏 `GPIO 110` 息屏 + `BixiRtVarDxe` | ✅ **真机通过** | 实测 `cmd-db @ 0x81C60000` 9 路供电 + `Bus1:0.0 ID=0x110E17CB` 一次训链成功 |
 | **引导** | `Mu-Silicium` `bixiPkg` 独立 UEFI | SM8750-AB (`PakalaPkg`) | 🔧 已编出 | 53 PE 全验证通过，供非 PABL-FB 解锁设备使用 |
 | **引导** | SM8750/`bixi` Windows ACPI (`DSDT/FADT/MADT/GTDT/PPTT/MCFG`) | 8 核 Oryon V2 + GICv3/v2m + `UFS0` + `TSC1` + `BAT0` + `PCI0` + `WIF0` + `GPU0` | ✅ **真机通过** | `PCI0`/`WIF0`/`GPU0`/`BTH0`/`BAT0`/`TSC1`/`UFS0` 全部枚举正常 |
 | **显示** | 内屏基础显示（SimpleFB / GOP）+ 外屏防烧屏自动息屏 | 内屏 `1224×2912` (`0xFC800000`) / 外屏 `TLMM GPIO 110` 复位拉低 | ✅ 真机通过 | PixelFormat=1 (BGRX), Stride=1224，外屏进 Win11 自动息屏 |
@@ -38,7 +38,7 @@
 | **电源** | 双电芯电量计（原生 Win11 任务栏与设置电量） | 双 TI **`BQ27Z561`** (`3900+1265 mAh`, `TLMM GPIO 52/53 & 56/57`, `ACPI\BIXI2756`) | ✅ **真机通关 (`v0.4.5`)** | 纯开漏 GPIO Bit-Bang I2C + `BATTC.SYS` (`SimBatt ClassInitLock`)，实测 `87%` / 预计续航 `9h49m` |
 | **图形** | Adreno 830 硬件 3D 加速 (WDDM 2.4 + D3D9/10/11 + Vulkan 1.4 + OpenGL 4.6) | `BixiGpu.sys` (`Stage=12`) + `BixiDisp.sys` (`v2.5.3`) + `nxd3d` / Turnip / Zink | ✅ **真机通关 (`v0.5.3`)** | 3D 曲线 + `35 °C` + `3623/3623` 零丢帧，`v0.5.3` 新增 `128 MB` 专用 VRAM 段修复设置→关于显卡卡片 |
 | **网络** | WCN7860 蓝牙 5.4 (`UART14` / `QUP2_SE6`) | `ACPI\BIXI7860` (`BixiBt.sys` -> 原生 `bthmini.sys`) | ✅ **真机通关 (`v0.5.1`)** | `3.2 Mbps` + `gngbtfw20.mbn`/`gngbtnv20.*` + `Tag 17/27`，原生蓝牙搜索正常 |
-| **网络** | WCN7860 Wi-Fi (2.4/5 GHz 原生 Win11 WiFiCx) | `PCI\VEN_17CB&DEV_110E` (`BixiPeach.sys` + `BixiWifi.sys`, `ACPI\BIXI7861`) | 🔧 **已修 (`v0.5.3`)** | `v0.5.2` 已验证 `SmmuVerified=1` + 原生 Wi-Fi 磁贴；`v0.5.3` 移除红魔 `amss20.bin` 固定长度与入口硬编码，支持动态 BHIe 分段 |
+| **网络** | WCN7860 Wi-Fi (2.4/5 GHz 原生 Win11 WiFiCx) | `PCI\VEN_17CB&DEV_110E` (`BixiPeach.sys` + `BixiWifi.sys`, `ACPI\BIXI7861`) | 🔧 **已修 (`v0.5.4`)** | `v0.5.3` 已实机跑通 BHI/MHI/QMI/冷校准/AOP/HTC/`WMI_READY`；`v0.5.4` 修复 `bixi` 全零 MAC 回退 `02:42:49:58:49:08` |
 | **显示** | 内屏 120Hz 刷新率 + 14-bit 亮度调节 + `MIX Flip 2` EDID | `xiaomi,o8_42_02_0a_prim_dsc_cmd` (`BixiDisp.sys` v2.5.3) | ✅ **真机通关 (`v0.5.2`/`v0.5.3`)** | 实测 `1224×2912, 120 Hz` (`beat 8282 us`) + 蓝条亮度滑块；`v0.5.3` 修正 EDID 名称 `MIX Flip 2` (`XMI`, `68×161 mm`) |
 | **显示** | 外屏与合盖切屏 | `1208×1392` + ADSP SSC 软霍尔 | ⏳ Stage 4 | 进阶项 |
 | **显示** | USB-C 有线 DP Alt Mode 视频输出 | 仅硬件接 eUSB2 HS | ❌ 硬件不支持 | 改用无线投屏 / 串流 / DisplayLink |
