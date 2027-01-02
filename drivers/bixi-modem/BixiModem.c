@@ -148,7 +148,8 @@ BmLog(const CHAR *Fmt, ...)
         ULONG opts = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
 
         gLogLines++;
-        if (gLogLines <= 96u) {
+        /* Use synchronous write-through only during early hardware/PAS bring-up (Stages 1..8) */
+        if (gModem.Stage < 9u && gLogLines <= 48u) {
             opts |= FILE_WRITE_THROUGH;
             BmRegSetDword(L"LogCount", gLogLines);
             BmRegSetSz(L"LastLog", line);
@@ -355,12 +356,17 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A v0.6.3 starting (SM8750-AB Snapdragon X80 5G)");
+    BmLog("BixiModem Stage 4A v0.6.4 starting (SM8750-AB Snapdragon X80 5G)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;
-    for (ULONG w = 0; w < 50 && !gModem.Stopping; w++) {
-        if (BmFileExists(BIXI_FW_ROOT L"\\modem.mdt") && BmFileExists(BIXI_FW_ROOT L"\\modem_dtb.mdt")) break;
+    for (ULONG w = 0; w < 75 && !gModem.Stopping; w++) {
+        if (!BmFileExists(L"\\??\\C:\\Windows\\Temp\\bixi_modem_fw.tar") &&
+            !BmFileExists(L"\\??\\C:\\Windows\\Temp\\bixi_modem_extra.tar") &&
+            BmFileExists(BIXI_FW_ROOT L"\\modem.mdt") &&
+            BmFileExists(BIXI_FW_ROOT L"\\modem_dtb.mdt")) {
+            break;
+        }
         BmSleepMs(200);
     }
     if (!BmFileExists(BIXI_FW_ROOT L"\\modem.mdt") || !BmFileExists(BIXI_FW_ROOT L"\\modem_dtb.mdt")) {

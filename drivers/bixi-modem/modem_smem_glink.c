@@ -75,6 +75,7 @@ static struct {
     ULONG   IntentLogCount;
     BOOLEAN IntentReqPending;
     ULONG   IntentReqSize;
+    ULONG   IntentReqWaitTurns;
     BOOLEAN ReasmActive;
     BOOLEAN ReasmDrop;
     ULONG   ReasmLen;
@@ -444,8 +445,9 @@ GlinkAddIntentLocked(ULONG Id, ULONG Size)
         BmLog("GLINK: peer intent #%u id=%u sz=0x%x", gGlink.IntentLogCount, Id, Size);
     }
     if (gGlink.IntentReqPending && Size >= gGlink.IntentReqSize) {
-        gGlink.IntentReqPending = FALSE;
-        gGlink.IntentReqSize    = 0;
+        gGlink.IntentReqPending   = FALSE;
+        gGlink.IntentReqSize      = 0;
+        gGlink.IntentReqWaitTurns = 0;
     }
     for (ULONG i = 0; i < GLINK_MAX_INTENTS; i++) {
         if (gGlink.TheirIntents[i].Valid && gGlink.TheirIntents[i].Id == Id) {
@@ -478,6 +480,11 @@ GlinkTakeIntentLocked(ULONG MinSize, ULONG *IidOut)
         }
     }
     if (best < 0) return FALSE;
+    if (gGlink.IntentReqPending && gGlink.TheirIntents[best].Size >= gGlink.IntentReqSize) {
+        gGlink.IntentReqPending   = FALSE;
+        gGlink.IntentReqSize      = 0;
+        gGlink.IntentReqWaitTurns = 0;
+    }
     gGlink.TheirIntents[best].Busy = TRUE;
     *IidOut = gGlink.TheirIntents[best].Id;
     return TRUE;
@@ -584,10 +591,11 @@ BmGlinkSendQrtr(const VOID *Data, ULONG Len)
         return -107; /* ENOTCONN */
     }
     if (!GlinkTakeIntentLocked(Len, &iid)) {
-        if (!gGlink.IntentReqPending || Len > gGlink.IntentReqSize) {
+        if (!gGlink.IntentReqPending || Len > gGlink.IntentReqSize || ++gGlink.IntentReqWaitTurns >= 80u) {
             if (GlinkWriteRawLocked(GLINK_CMD_RX_INTENT_REQ, GLINK_OUR_CID, Len, NULL, 0)) {
-                gGlink.IntentReqPending = TRUE;
-                gGlink.IntentReqSize    = Len;
+                gGlink.IntentReqPending   = TRUE;
+                gGlink.IntentReqSize      = Len;
+                gGlink.IntentReqWaitTurns = 0;
             }
         }
         BmLockRelease(&gGlinkLock);

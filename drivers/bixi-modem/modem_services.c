@@ -653,11 +653,11 @@ send:
 #define TFTP_ACK        4u
 #define TFTP_ERROR      5u
 #define TFTP_OACK       6u
-#define TFTP_BLOCK_MAX  512u
+#define TFTP_BLOCK_MAX  7168u /* Matches verified bixi-ios annibale_tftp.inc (7204 B QRTR <= 8192 B) */
 #define TFTP_MAX_FILES  64u
 #define TFTP_MAX_SESS   8u
 #define TFTP_NAME_MAX   160u
-#define TFTP_FILE_CAP   (16u * 1024u * 1024u)
+#define TFTP_FILE_CAP   (32u * 1024u * 1024u)
 
 typedef struct _TFTP_FILE {
     BOOLEAN Used;
@@ -677,6 +677,7 @@ typedef struct _TFTP_SESS {
     ULONG      Blksize, Wsize, Block;
     ULONG      Start, Limit;
     ULONG      Next, WindowEnd;
+    ULONG      StallPolls;
 } TFTP_SESS;
 
 typedef struct _TFTP_OPTS {
@@ -738,7 +739,8 @@ TftpPump(TFTP_SESS *S)
         if (n > 0 && S->File && S->File->Data) RtlCopyMemory(gTftpPkt + 4, S->File->Data + at, n);
         if (BmQrtrSend(gTftpPort, S->Node, S->Port, gTftpPkt, 4 + n) != 0) return;
         S->Next++;
-        S->SentLast = (n < S->Blksize);
+        S->SentLast   = (n < S->Blksize);
+        S->StallPolls = 0;
     }
 }
 
@@ -800,7 +802,7 @@ static BOOLEAN
 TftpLoadDiskFile(const CHAR *ReqName, PUCHAR *BufOut, ULONG *SzOut)
 {
     /* Map /readonly/firmware/image/X -> C:\BixiFw\modem\X,
-     * /readonly/X or /readwrite/X -> C:\BixiFw\modem\rfs\X */
+     * /readonly/X, /readwrite/X, or /mnt/vendor/persist/... -> C:\BixiFw\modem\rfs\X */
     const CHAR *rel = ReqName;
     WCHAR wrel[160], full[256];
     ULONG wi = 0;
@@ -810,6 +812,14 @@ TftpLoadDiskFile(const CHAR *ReqName, PUCHAR *BufOut, ULONG *SzOut)
         rel += 25; isFw = TRUE;
     } else if (strncmp(rel, "/readonly/firmware/", 19) == 0) {
         rel += 19; isFw = TRUE;
+    } else if (strncmp(rel, "/mnt/vendor/persist/rfs/msm/mpss/", 33) == 0) {
+        rel += 33;
+    } else if (strncmp(rel, "/persist/rfs/msm/mpss/", 22) == 0) {
+        rel += 22;
+    } else if (strncmp(rel, "/mnt/vendor/persist/", 20) == 0) {
+        rel += 20;
+    } else if (strncmp(rel, "/persist/", 9) == 0) {
+        rel += 9;
     } else if (strncmp(rel, "/readonly/", 10) == 0) {
         rel += 10;
     } else if (strncmp(rel, "/readwrite/", 11) == 0) {
@@ -911,7 +921,7 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
     UNREFERENCED_PARAMETER(Ctx);
     if (Size < 4u) return;
     op = ((USHORT)Data[0] << 8) | Data[1];
-    gTftpFastPolls = 64u;
+    gTftpFastPolls = 128u;
 
     if (op == TFTP_RRQ || op == TFTP_WRQ) {
         const UCHAR *p = Data + 2, *end = Data + Size;
@@ -964,38 +974,39 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
         if (op == TFTP_RRQ) {
             f = TftpFindOrOpen(name, FALSE);
             if (!f) {
-                if (gModem.TftpReqs <= 48u) {
-                    BmLog("TFTP: RRQ MISS %hs (blk=%u w=%u r=%u seek=%u)",
-                          name, opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek);
-                }
                 TftpSendError(FromNode, FromPort, 1u, "File not found");
+                if (gModem.TftpReqs <= 128u) {
+                    BmLog("TFTP: RRQ MISS %hs (blk=%u w=%u r=%u seek=%u to=%u)",
+                          name, opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek, opts.TimeoutMs);
+                }
                 return;
             }
-            if (gModem.TftpReqs <= 32u) {
-                BmLog("TFTP: RRQ %hs -> %u B (blk=%u w=%u r=%u seek=%u)",
-                      name, f->Size, opts.Blksize, opts.Wsize, opts.Rsize, opts.Seek);
-            }
             s = TftpSessionOf(FromNode, FromPort, TRUE);
-            s->Writing   = FALSE;
-            s->File      = f;
-            s->Blksize   = TftpClampBlksize(opts.Blksize);
-            s->Wsize     = TftpClampWsize(opts.Wsize);
-            s->Start     = (opts.HasSeek && opts.Seek < f->Size) ? opts.Seek : (opts.HasSeek ? f->Size : 0u);
-            s->Limit     = f->Size;
+            s->Writing    = FALSE;
+            s->File       = f;
+            s->Blksize    = TftpClampBlksize(opts.Blksize);
+            s->Wsize      = TftpClampWsize(opts.Wsize);
+            s->Start      = (opts.HasSeek && opts.Seek < f->Size) ? opts.Seek : (opts.HasSeek ? f->Size : 0u);
+            s->Limit      = f->Size;
             if (opts.HasRsize && opts.Rsize < (s->Limit - s->Start)) s->Limit = s->Start + opts.Rsize;
-            s->Next      = 1u;
+            s->Next       = 1u;
             /*
              * RFC 2347: When options are negotiated, WindowEnd MUST remain 0 until the client
-             * replies with ACK(0) (or ERROR 9 on rsize=0 stat() probes). Never send DATA(1)
-             * prematurely right after OACK!
+             * replies with ACK(0) (or ERROR 9 on rsize=0 stat() probes). Send OACK BEFORE BmLog
+             * so NTFS file logging never delays the client's OACK timer.
              */
-            s->WindowEnd = 0u;
-            s->SentLast  = FALSE;
+            s->WindowEnd  = 0u;
+            s->SentLast   = FALSE;
+            s->StallPolls = 0u;
             if (opts.Any) {
                 TftpSendOack(s, &opts, f->Size);
             } else {
                 s->WindowEnd = 1u;
                 TftpPump(s);
+            }
+            if (gModem.TftpReqs <= 128u) {
+                BmLog("TFTP: RRQ %hs -> %u B (blk=%u->%u w=%u r=%u seek=%u to=%u)",
+                      name, f->Size, opts.Blksize, s->Blksize, opts.Wsize, opts.Rsize, opts.Seek, opts.TimeoutMs);
             }
         } else {
             if (strncmp(name, "/readwrite/", 11) != 0 &&
@@ -1009,32 +1020,40 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
                 TftpSendError(FromNode, FromPort, 3u, "No space");
                 return;
             }
-            if (gModem.TftpReqs <= 32u) {
-                BmLog("TFTP: WRQ %hs (blk=%u w=%u tsz=%u seek=%u)",
-                      name, opts.Blksize, opts.Wsize, opts.Tsize, opts.Seek);
-            }
             if (!opts.HasSeek) f->Size = 0;
             s = TftpSessionOf(FromNode, FromPort, TRUE);
-            s->Writing  = TRUE;
-            s->File     = f;
-            s->Blksize  = TftpClampBlksize(opts.Blksize);
-            s->Wsize    = TftpClampWsize(opts.Wsize);
-            s->Start    = opts.HasSeek ? opts.Seek : 0u;
-            s->Block    = 0u;
-            s->Next     = 1u;
+            s->Writing    = TRUE;
+            s->File       = f;
+            s->Blksize    = TftpClampBlksize(opts.Blksize);
+            s->Wsize      = TftpClampWsize(opts.Wsize);
+            s->Start      = opts.HasSeek ? opts.Seek : 0u;
+            s->Block      = 0u;
+            s->Next       = 1u;
+            s->StallPolls = 0u;
             if (opts.Any) TftpSendOack(s, &opts, opts.Tsize);
             else          TftpSendAck(s, 0);
+            if (gModem.TftpReqs <= 128u) {
+                BmLog("TFTP: WRQ %hs (blk=%u->%u w=%u tsz=%u seek=%u)",
+                      name, opts.Blksize, s->Blksize, opts.Wsize, opts.Tsize, opts.Seek);
+            }
         }
     } else if (op == TFTP_ACK) {
         ULONG blk = ((ULONG)Data[2] << 8) | Data[3];
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (!s || s->Writing) return;
+        s->StallPolls = 0u;
         if (s->SentLast && blk + 1u == s->Next) {
-            if (gModem.TftpReqs <= 48u && s->File) {
+            s->Active = FALSE;
+            if (gModem.TftpReqs <= 128u && s->File) {
                 BmLog("TFTP: RRQ DONE %hs (%u B, %u blks)",
                       s->File->Name, s->Limit - s->Start, blk);
             }
-            s->Active = FALSE;
+        } else if (blk == 0u && s->WindowEnd > 0u) {
+            /* Ignore duplicate ACK(0) once window 1 is already in flight */
+            return;
+        } else if (blk > 0u && blk + s->Wsize <= s->WindowEnd) {
+            /* Ignore stale duplicate ACK from an already-acknowledged window */
+            return;
         } else {
             s->Next      = blk + 1u;
             s->SentLast  = FALSE;
@@ -1046,6 +1065,7 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
         ULONG dlen = Size - 4u;
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (!s || !s->Writing || !s->File) return;
+        s->StallPolls = 0u;
         if (blk == s->Block + 1u) {
             ULONGLONG pos = (ULONGLONG)s->Start + (ULONGLONG)blk * s->Blksize - s->Blksize;
             ULONGLONG endPos = pos + dlen;
@@ -1078,19 +1098,19 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
             TftpSendAck(s, s->Block);
         }
         if (dlen < s->Blksize && blk == s->Block) {
-            if (gModem.TftpReqs <= 48u) {
+            s->Active = FALSE;
+            if (gModem.TftpReqs <= 128u) {
                 BmLog("TFTP: WRQ DONE %hs (%u B)", s->File->Name, s->File->Size);
             }
-            s->Active = FALSE;
         }
     } else if (op == TFTP_ERROR) {
         ULONG code = ((ULONG)Data[2] << 8) | Data[3];
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (s) {
-            if (gModem.TftpReqs <= 48u && s->File) {
+            s->Active = FALSE;
+            if (gModem.TftpReqs <= 128u && s->File) {
                 BmLog("TFTP: client ERROR %u on %hs", code, s->File->Name);
             }
-            s->Active = FALSE;
         }
     }
 }
@@ -1168,12 +1188,44 @@ BmServicesHasPendingTftp(VOID)
 VOID
 BmServicesPoll(VOID)
 {
-    for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
-        TFTP_SESS *s = &gTftpSess[i];
-        if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
-            TftpPump(s);
+    static BOOLEAN sInFastPoll = FALSE;
+
+    if (sInFastPoll) return;
+    sInFastPoll = TRUE;
+
+    /*
+     * Windows KeDelayExecutionThread(1 ms) sleeps a full 15.625 ms clock quantum, whereas
+     * MPSS pre-queues 0x80-byte GLINK intents and requires dynamic RX_INTENT_REQ round-trips
+     * (~80 us over SMEM+IPCC) for each 7168-byte TFTP DATA block within MPSS's TFTP window
+     * timeout. Micro-polling at 50 us intervals (bounded to 30 ms per worker turn) completes
+     * an entire 59 KiB RF/MCFG file (9 blocks) end-to-end in ~1.5 ms without ever sending
+     * DATA(1) before ACK(0) arrives (WindowEnd stays 0 until ACK(0)).
+     */
+    for (ULONG turn = 0; turn < 600u && !gModem.Stopping; turn++) {
+        BOOLEAN anyActive = FALSE;
+        for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
+            TFTP_SESS *s = &gTftpSess[i];
+            if (!s->Active) continue;
+            if (!s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
+                TftpPump(s);
+            }
+            if (!s->Active) continue;
+            if (s->StallPolls >= 20000u) {
+                s->Active = FALSE;
+                continue;
+            }
+            if (s->StallPolls < 2000u) {
+                s->StallPolls++;
+                anyActive = TRUE;
+            }
         }
+        if (!anyActive) break;
+        KeStallExecutionProcessor(50u);
+        BmGlinkPollRx();
+        BmQrtrFlushResumes();
     }
+
+    sInFastPoll = FALSE;
 }
 
 VOID

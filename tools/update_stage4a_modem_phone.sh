@@ -25,7 +25,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.3-stage4a-dmm-tftp-fix}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.4-stage4a-tftp-fastpump-fix}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
@@ -128,43 +128,70 @@ fetch_cached "${GH_BASE}/BixiStage4AModemSetup.cmd"   "${WOA_CACHE}/BixiStage4AM
 chmod 0755 "${HIVE_BIN}" "${NTFSFIX_BIN}" "${NTFSCAT_BIN}" "${NTFSCP_BIN}"
 
 NEED_FW_TAR=1
+NEED_EXTRA_TAR=0
 if [ "${BIXI_REFRESH_MODEM_FW:-0}" != "1" ] && \
    "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/modem.mdt >/dev/null 2>&1 && \
    "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/modem_dtb.mdt >/dev/null 2>&1 && \
    "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/efs/modemst1.bin >/dev/null 2>&1; then
   NEED_FW_TAR=0
-  echo "[2/5] 检测到 win_os:/BixiFw/modem/ 已就绪，秒级复用现有只读固件与 EFS 镜像！"
+  if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/.stage4a_full_image_v2 >/dev/null 2>&1; then
+    echo "[2/5] 检测到 win_os:/BixiFw/modem/ 完整固件与 DMM/TFTP 模块已就绪，秒级复用！"
+  else
+    NEED_EXTRA_TAR=1
+    echo "[2/5] 检测到基础固件已存在，补充同步 Slot B DMM/TFTP 动态模块 (.so/.jsn/.mbn)..."
+  fi
 fi
 
-if [ "${NEED_FW_TAR}" -eq 1 ]; then
-  echo "[2/5] 从本机 Slot B 只读提取 MPSS / IPA 固件、RFS 与 EFS 只读镜像..."
-
+mount_mfw_dirs() {
   MFW_DIRS=""
+  if [ -e /dev/block/by-name/modem_b ]; then
+    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
+    mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
+    for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
+      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+    done
+  fi
+  if [ -e /dev/block/by-name/modemfirmware_b ]; then
+    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
+    mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
+    for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
+      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+    done
+  fi
   for d in /vendor/modem_firmware/image /vendor/modem_firmware /vendor/firmware_mnt/image /firmware/image; do
     [ -d "$d" ] && MFW_DIRS="${MFW_DIRS} $d"
   done
+}
 
-  FOUND_MODEM_MDT=0
+copy_tftp_extras() {
+  dst_dir="$1"
+  extra_cnt=0
   for d in ${MFW_DIRS}; do
-    if [ -f "${d}/modem.mdt" ]; then FOUND_MODEM_MDT=1; break; fi
+    if [ -d "${d}/modem_pr" ] && [ ! -d "${dst_dir}/modem_pr" ]; then
+      cp -rf "${d}/modem_pr" "${dst_dir}/modem_pr" 2>/dev/null || true
+      echo "  [FW] 已同步 modem_pr/ (MCFG 运营商与射频配置)"
+    fi
+    for ext in so jsn mbn qdb bin elf tlv; do
+      for f in "${d}"/*.${ext}; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        case "${base}" in
+          adsp*|cdsp*|spss*|soccp*|vpu*|wlan*|bt*|ipa_fws*|modem.b*|modem_dtb.b*) continue ;;
+        esac
+        if [ ! -f "${dst_dir}/${base}" ]; then
+          cp -f "$f" "${dst_dir}/${base}"
+          extra_cnt=$((extra_cnt + 1))
+        fi
+      done
+    done
   done
+  echo "  [FW] 已同步 MPSS DMM/TFTP 附加模块: ${extra_cnt} 个文件"
+  echo "v2" > "${dst_dir}/.stage4a_full_image_v2"
+}
 
-  if [ "${FOUND_MODEM_MDT}" -eq 0 ]; then
-    if [ -e /dev/block/by-name/modemfirmware_b ]; then
-      mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
-      mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
-      for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
-        [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
-      done
-    fi
-    if [ -e /dev/block/by-name/modem_b ]; then
-      mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
-      mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
-      for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
-        [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
-      done
-    fi
-  fi
+if [ "${NEED_FW_TAR}" -eq 1 ]; then
+  echo "[2/5] 从本机 Slot B 只读提取 MPSS / IPA 固件、DMM 模块、RFS 与 EFS 只读镜像..."
+  mount_mfw_dirs
 
   copy_fw_glob() {
     pat="$1"
@@ -195,13 +222,7 @@ if [ "${NEED_FW_TAR}" -eq 1 ]; then
     exit 1
   fi
 
-  for d in ${MFW_DIRS}; do
-    if [ -d "${d}/modem_pr" ] && [ ! -d "${FW_STAGE}/modem_pr" ]; then
-      cp -rf "${d}/modem_pr" "${FW_STAGE}/modem_pr" 2>/dev/null || true
-      echo "  [FW] 已复制 modem_pr/ (MCFG 运营商配置)"
-      break
-    fi
-  done
+  copy_tftp_extras "${FW_STAGE}"
 
   if [ -d /mnt/vendor/persist/rfs/msm/mpss ]; then
     cp -rf /mnt/vendor/persist/rfs/msm/mpss/* "${FW_STAGE}/rfs/" 2>/dev/null || true
@@ -224,6 +245,19 @@ if [ "${NEED_FW_TAR}" -eq 1 ]; then
   FW_TAR_SZ="$(stat -c %s "${FW_TAR}")"
   SHA_FW_TAR="$(sha256_of "${FW_TAR}")"
   echo "  [OK] 本地基带固件包完成: ${FW_TAR_SZ} B (sha256=${SHA_FW_TAR})"
+elif [ "${NEED_EXTRA_TAR}" -eq 1 ]; then
+  EXTRA_STAGE="${STAGE}/fw_extra"
+  mkdir -p "${EXTRA_STAGE}/rfs"
+  mount_mfw_dirs
+  copy_tftp_extras "${EXTRA_STAGE}"
+  if [ -d /mnt/vendor/persist/rfs/msm/mpss ]; then
+    cp -rf /mnt/vendor/persist/rfs/msm/mpss/* "${EXTRA_STAGE}/rfs/" 2>/dev/null || true
+  fi
+  EXTRA_TAR="${STAGE}/bixi_modem_extra.tar"
+  tar -cf "${EXTRA_TAR}" -C "${EXTRA_STAGE}" .
+  EXTRA_TAR_SZ="$(stat -c %s "${EXTRA_TAR}")"
+  SHA_EXTRA_TAR="$(sha256_of "${EXTRA_TAR}")"
+  echo "  [OK] 增量 DMM/TFTP 模块包完成: ${EXTRA_TAR_SZ} B (sha256=${SHA_EXTRA_TAR})"
 fi
 
 echo "[3/5] 备份 SYSTEM 注册表并挂载 Stage 4A 一次性安装钩子 (绝不修改 SOFTWARE/ESP)..."
@@ -252,6 +286,9 @@ fi
 if [ "${NEED_FW_TAR}" -eq 1 ]; then
   "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${FW_TAR}"                            /Windows/Temp/bixi_modem_fw.tar
 fi
+if [ "${NEED_EXTRA_TAR}" -eq 1 ]; then
+  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${EXTRA_TAR}"                         /Windows/Temp/bixi_modem_extra.tar
+fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SYSTEM"                        /Windows/System32/config/SYSTEM
 
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiModem.sys > "${STAGE}/sys_drv.rb"
@@ -259,6 +296,10 @@ verify_sha "${STAGE}/sys_drv.rb" "${SHA_MODEM_SYS}"
 if [ "${NEED_FW_TAR}" -eq 1 ]; then
   "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/bixi_modem_fw.tar > "${STAGE}/fw.rb"
   verify_sha "${STAGE}/fw.rb" "${SHA_FW_TAR}"
+fi
+if [ "${NEED_EXTRA_TAR}" -eq 1 ]; then
+  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/bixi_modem_extra.tar > "${STAGE}/extra.rb"
+  verify_sha "${STAGE}/extra.rb" "${SHA_EXTRA_TAR}"
 fi
 WANT_SYS_SHA="$(sha256_of "${STAGE}/SYSTEM")"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/hive.rb"
