@@ -31,8 +31,9 @@ for cand in /data/local/tmp/bixi_woa_cache/*/ntfscat-arm64-static; do
   fi
 done
 
+ESP_OWN_MOUNT=0
 cleanup() {
-  if awk -v m="${ESP_MNT}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+  if [ "${ESP_OWN_MOUNT:-0}" = "1" ] && awk -v m="${ESP_MNT}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
     umount "${ESP_MNT}" 2>/dev/null || true
   fi
   rmdir "${ESP_MNT}" 2>/dev/null || true
@@ -49,36 +50,45 @@ if [ -e "${WIN_OS_LINK}" ]; then
   WIN_OS_DEV="$(readlink -f "${WIN_OS_LINK}")"
 fi
 mkdir -p "${ESP_MNT}" "$(dirname "${OUT_TXT}")"
-mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
+EXISTING_ESP_MP="$(awk -v d="${WIN_ESP_DEV}" '$1==d {print $2; exit}' /proc/mounts 2>/dev/null || true)"
+if [ -n "${EXISTING_ESP_MP}" ] && [ -d "${EXISTING_ESP_MP}" ]; then
+  ESP_ACTIVE_MP="${EXISTING_ESP_MP}"
+else
+  mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
+  ESP_ACTIVE_MP="${ESP_MNT}"
+  ESP_OWN_MOUNT=1
+fi
 
 {
   echo "===================================================================="
-  echo " bixi-woa Stage 3A Combined Diagnostic Report (Single .txt Export)"
+  echo " bixi-woa Combined Diagnostic Report (Single .txt Export)"
   echo " Generated: $(date '+%Y-%m-%d %H:%M:%S %z')"
   echo " Device   : $(getprop ro.product.device 2>/dev/null || echo bixi) / $(getprop ro.product.model 2>/dev/null || echo 2505APX7BC)"
   echo "===================================================================="
   echo ""
   echo "=== [1] win_esp & /dev/logfs Boot Chain Integrity ==="
-  ls -la "${ESP_MNT}/EFI" "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/bixi-woa" /dev/logfs/EFI /dev/logfs/EFI/BOOT 2>&1 || true
+  ls -la "${ESP_ACTIVE_MP}/EFI" "${ESP_ACTIVE_MP}/EFI/BOOT" "${ESP_ACTIVE_MP}/EFI/bixi-woa" /dev/logfs/EFI /dev/logfs/EFI/BOOT 2>&1 || true
   if [ -f "/dev/logfs/EFI/BOOT/BOOTAA64.EFI" ]; then
     echo "logfs BOOTAA64.EFI sha256=$(sha256sum "/dev/logfs/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
   fi
-  if [ -f "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" ]; then
-    echo "win_esp BOOTAA64.EFI sha256=$(sha256sum "${ESP_MNT}/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+  if [ -f "${ESP_ACTIVE_MP}/EFI/BOOT/BOOTAA64.EFI" ]; then
+    echo "win_esp BOOTAA64.EFI sha256=$(sha256sum "${ESP_ACTIVE_MP}/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
   fi
-  if [ -f "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" ]; then
-    echo "BixiWoaLoader.efi sha256=$(sha256sum "${ESP_MNT}/EFI/bixi-woa/BixiWoaLoader.efi" | awk '{print $1}')"
+  if [ -f "${ESP_ACTIVE_MP}/EFI/bixi-woa/BixiWoaLoader.efi" ]; then
+    echo "BixiWoaLoader.efi sha256=$(sha256sum "${ESP_ACTIVE_MP}/EFI/bixi-woa/BixiWoaLoader.efi" | awk '{print $1}')"
   fi
-  if [ -f "${ESP_MNT}/EFI/Microsoft/Boot/bootmgfw.efi" ]; then
-    echo "Microsoft bootmgfw.efi present: $(stat -c %s "${ESP_MNT}/EFI/Microsoft/Boot/bootmgfw.efi") bytes"
+  if [ -f "${ESP_ACTIVE_MP}/EFI/Microsoft/Boot/bootmgfw.efi" ]; then
+    echo "Microsoft bootmgfw.efi present: $(stat -c %s "${ESP_ACTIVE_MP}/EFI/Microsoft/Boot/bootmgfw.efi") bytes"
   fi
 
   for f in \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_woa_loader.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_ufs_winpe_report.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_win11_boot_report.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_stage3b_report.txt" \
-    "${ESP_MNT}/EFI/bixi-woa/bixi_stage3c_report.txt"
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_woa_loader.txt" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_stage4b_cellular_report.txt" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_modem.log" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_stage3c_report.txt" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_stage3b_report.txt" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_win11_boot_report.txt" \
+    "${ESP_ACTIVE_MP}/EFI/bixi-woa/bixi_ufs_winpe_report.txt"
   do
     echo ""
     echo "===================================================================="
@@ -93,6 +103,9 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
 
   if [ -n "${WIN_OS_DEV}" ] && [ -n "${NTFSCAT_BIN}" ]; then
     for nf in \
+      "/Windows/Temp/bixi_stage4b_cellular_report.txt" \
+      "/Windows/Temp/bixi_pnp_cell.log" \
+      "/BixiLogs/bixi_modem.log" \
       "/Windows/Temp/bixi_stage3c_report.txt" \
       "/Windows/Temp/nxdisp.log" \
       "/Windows/Temp/bixi_pnp_bt.log" \
@@ -126,5 +139,8 @@ mount -t vfat -o ro "${WIN_ESP_DEV}" "${ESP_MNT}"
   fi
 } > "${OUT_TXT}"
 
-umount "${ESP_MNT}"
+if [ "${ESP_OWN_MOUNT}" -eq 1 ]; then
+  umount "${ESP_MNT}"
+  ESP_OWN_MOUNT=0
+fi
 echo "[OK] 已合并导出单文件纯文本报告: ${OUT_TXT} ($(stat -c %s "${OUT_TXT}") 字节)"

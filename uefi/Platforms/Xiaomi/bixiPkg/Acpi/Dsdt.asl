@@ -278,6 +278,16 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
         }
 
         /* =====================================================================
+         * Virtual NetAdapterCx 5G Cellular Adapter (pairs with BixiModem over callback)
+         * ===================================================================== */
+        Device (CEL0)
+        {
+            Name (_HID, "BIXI5000")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        /* =====================================================================
          * Adreno 830 GPU / Inner Display WDDM Adapter (SM8750 Gen8)
          * _CRS names the 43 MiB boot SimpleFB (0xFC800000..0xFF300000) so
          * dxgkrnl matches BixiDisp.sys directly to the inner OLED display;

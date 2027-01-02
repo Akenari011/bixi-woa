@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
-DriverVer   = 01/02/2027,0.7.1.0
+DriverVer   = 01/02/2027,0.7.2.0
 CatalogFile = BixiCell.cat
 PnpLockdown = 1
 
@@ -15,8 +15,8 @@ PnpLockdown = 1
 %Mfg% = Bixi, NTarm64
 
 [Bixi.NTarm64]
-%Desc% = BixiCell.ndi, root\bixicell
 %Desc% = BixiCell.ndi, ACPI\BIXI5000
+%Desc% = BixiCell.ndi, root\bixicell
 
 [BixiCell.ndi.NTarm64]
 Characteristics     = 0x1 ; NCF_VIRTUAL

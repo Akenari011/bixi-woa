@@ -128,8 +128,7 @@ jobs:
           python3 tools/build_wdk_driver.py --driver bixi-wifi  --name BixiWifi  --mode wificx --no-reloc-anchor --hwid 'ACPI\BIXI7861' --hwid 'root\bixiwifi'
           python3 tools/build_wdk_driver.py --driver bixi-gpu   --name BixiGpu   --mode wdm    --no-inf
           python3 tools/build_wdk_driver.py --driver bixi-modem --name BixiModem --mode wdm    --no-inf --lib ntstrsafe.lib --lib bufferoverflowfastfailk.lib
-          python3 tools/build_wdk_driver.py --driver bixi-cell  --name BixiCell  --mode netcx  --no-reloc-anchor --hwid 'root\bixicell' --hwid 'ACPI\BIXI5000'
-          python3 tools/build_win_devgen.py
+          python3 tools/build_wdk_driver.py --driver bixi-cell  --name BixiCell  --mode netcx  --no-reloc-anchor --hwid 'ACPI\BIXI5000' --hwid 'root\bixicell'
           python3 tools/build_wdk_driver.py --driver bixi-disp  --name BixiDisp  --mode wddm   --hwid 'ACPI\BIXI0830' \
             --extra-file .work/gpu_umd_out/nxd3d.dll \
             --extra-file .work/gpu_umd_out/nxd3d32.dll \
@@ -353,7 +352,6 @@ jobs:
 
           # Pack Stage 4A + Stage 4B 5G Cellular IPA v5.5 & NetAdapterCx bundle
           cp -f .work/driver_build/BixiModem/BixiModem.sys dist/
-          cp -f .work/driver_build/bixi_devgen/bixi_devgen.exe dist/
           cp -f tools/win11/BixiStage4AModemSetup.cmd dist/
           cp -f tools/win11/BixiStage4BCellularSetup.cmd dist/
           cp -f tools/update_stage4a_modem_phone.sh dist/
@@ -362,7 +360,6 @@ jobs:
           rm -rf .work/stage4b_pkg
           mkdir -p .work/stage4b_pkg/BixiCell
           cp -f .work/driver_build/BixiCell/BixiCell.{sys,inf,cat}          .work/stage4b_pkg/BixiCell/
-          cp -f .work/driver_build/bixi_devgen/bixi_devgen.exe              .work/stage4b_pkg/
           cp -f dist/bixi_root_ca.cer dist/bixi_testsign.cer                .work/stage4b_pkg/
           tar -czf dist/bixi-stage4b-cellular.tar.gz -C .work/stage4b_pkg .
 
@@ -403,13 +400,13 @@ jobs:
 
           全部开源驱动与加载器均由 GitHub Actions (\`ubuntu-24.04\`) 从公开源码自动编译、PE32+ 审计并签名，**不含任何高通/小米闭源固件**：
 
-          - **Snapdragon X80 5G 基带 + IPA v5.5 / GSI v5.5 数据面 (\`BixiModem.sys\` v0.7.0)**:
-            - 在真机验证通过的 Stage 4A 双卡驻网（SIM 0 5G-A SA + SIM 1 4G LTE，全部 54 个 TFTP 射频 \`.so\` 模块加载与只读内存 EFS 影盘）基础上，新增完整 SM8750 **IPA v5.5 + GSI v5.5** 硬件包加速器：
+          - **Snapdragon X80 5G 基带 + IPA v5.5 / GSI v5.5 数据面 (\`BixiModem.sys\`)**:
+            - 在真机验证通过的 Stage 4A 双卡驻网（SIM 0 5G-A SA + SIM 1 4G LTE，全部 54 个 TFTP 射频 \`.so\` 模块加载与只读内存 EFS 影盘）基础上，集成完整 SM8750 **IPA v5.5 + GSI v5.5** 硬件包加速器：
               - Gunyah 安全的 Apps SMMU (\`0x15000000\`) S1 Bypass (\`0x4A0\`/\`0x4A2\`)、RPMh \`MC0/SH0/SH1/SN0/CN0 + IP0\` 供电时钟投票、PAS 15 \`ipa_fws.mdt\` 签名拉起、6 张 IPA SRAM 路由/过滤表硬件 DMA 初始化与 SMEM 497 统计头。
-              - 完整 \`QMI_IPA (0x31)\` 双向握手 + \`QMI_DPM (0x2F)\` \`OPEN_PORT(4:1, rx=2, tx=24)\` + \`QMI_WDA (0x1A)\` QMAP v5/v1 协商 + \`QMI_WDS (0x01)\` IPv4/IPv6 双栈拨号，且在 \`BmIpaIsReady()\` 就绪后再切 \`DMS ONLINE\`，彻底消除 5G-A SA 默认承载超时 (\`nr5g_rrc_llc.c:8138\`)。
-          - **Windows 11 \`NetAdapterCx 2.1\` 5G 蜂窝网卡 (\`BixiCell.sys\` + \`BixiCell.inf\` + \`bixi_devgen.exe\`)**:
-            - 通过 \`\\Callback\\BixiModemLink\` 对接 \`BixiModem.sys\`，内置运营商动态 DHCPv4、DAD 安全虚拟网关 ARP 与 IPv6 SLAAC/RDNSS (\`RFC 4861/8106\`)，即插即用双栈上网。
-          - **直通桌面一键升级 (\`update_stage4b_cellular_phone.sh\`)**: 秒级复用已提取固件，安装完成后**不再自动重启**，直接进入 Windows 11 桌面即可 5G 上网。
+              - 完整 \`QMI_IPA (0x31)\` 双向握手 + \`QMI_DPM (0x2F)\` \`OPEN_PORT(4:1, rx=2, tx=24)\` + \`QMI_WDA (0x1A)\` QMAP v5 协商 + \`QMI_WDS (0x01)\` IPv4/IPv6 双栈拨号（真机已验证 PDN UP \`mtu=1400\`）。
+          - **UEFI DSDT \`Device (CEL0)\` (\`ACPI\\BIXI5000\`) + Windows 11 \`NetAdapterCx 2.1\` 5G 蜂窝网卡 (\`BixiCell.sys\` + \`BixiCell.inf\`)**:
+            - 由 \`BixiWoaLoader.efi\` 原生注入 ACPI \`CEL0\` (\`ACPI\\BIXI5000\`)，零用户态辅助程序直接完成 PnP 枚举绑定；内置 \`1400B\` 蜂窝 MTU + 动态 TCP SYN MSS 钳制、运营商动态 DHCPv4、DAD 安全虚拟网关 ARP 与 IPv6 SLAAC/RDNSS (\`RFC 4861/8106\`)，即插即用双栈上网。
+          - **直通桌面一键升级 (\`update_stage4b_cellular_phone.sh\`)**: 秒级复用已提取固件，严格守护 \`BixiBootMenu.efi\` SHA-256，安装完成后**不再自动重启**，直接进入 Windows 11 桌面即可 5G 上网。
           EOF
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
