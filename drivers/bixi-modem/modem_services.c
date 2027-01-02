@@ -657,7 +657,7 @@ send:
 #define TFTP_MAX_FILES  64u
 #define TFTP_MAX_SESS   8u
 #define TFTP_NAME_MAX   160u
-#define TFTP_FILE_CAP   (32u * 1024u * 1024u)
+#define TFTP_FILE_CAP   (64u * 1024u * 1024u)
 
 typedef struct _TFTP_FILE {
     BOOLEAN Used;
@@ -1048,12 +1048,6 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
                 BmLog("TFTP: RRQ DONE %hs (%u B, %u blks)",
                       s->File->Name, s->Limit - s->Start, blk);
             }
-        } else if (blk == 0u && s->WindowEnd > 0u) {
-            /* Ignore duplicate ACK(0) once window 1 is already in flight */
-            return;
-        } else if (blk > 0u && blk + s->Wsize <= s->WindowEnd) {
-            /* Ignore stale duplicate ACK from an already-acknowledged window */
-            return;
         } else {
             s->Next      = blk + 1u;
             s->SentLast  = FALSE;
@@ -1222,7 +1216,7 @@ BmServicesPoll(VOID)
         if (!anyActive) break;
         KeStallExecutionProcessor(50u);
         BmGlinkPollRx();
-        BmQrtrFlushResumes();
+        (VOID)BmQrtrFlushResumes();
     }
 
     sInFastPoll = FALSE;

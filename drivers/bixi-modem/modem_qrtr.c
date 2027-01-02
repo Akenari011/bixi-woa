@@ -148,9 +148,11 @@ QrtrDeferResume(ULONG FromPort, ULONG ToNode, ULONG ToPort, ULONG ClientNode, UL
     BmLockRelease(&gQrtrLock);
 }
 
-VOID
+LONG
 BmQrtrFlushResumes(VOID)
 {
+    LONG blockedErr = 0;
+
     for (ULONG i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
         ULONG fp = 0, tn = 0, tp = 0, cn = 0, cp = 0;
         BOOLEAN active = FALSE;
@@ -167,18 +169,28 @@ BmQrtrFlushResumes(VOID)
         if (!active) continue;
 
         QRTR_CTRL ctrl;
+        LONG err;
         RtlZeroMemory(&ctrl, sizeof(ctrl));
         ctrl.Command  = QRTR_TYPE_RESUME_TX;
         ctrl.Words[0] = cn;
         ctrl.Words[1] = cp;
-        if (QrtrOutPacket(QRTR_TYPE_RESUME_TX, fp, tn, tp, &ctrl, sizeof(ctrl)) == 0) {
+        err = QrtrOutPacket(QRTR_TYPE_RESUME_TX, fp, tn, tp, &ctrl, sizeof(ctrl));
+        if (err == 0 || err == -107) {
             BmLockAcquire(&gQrtrLock);
-            gPendingResumes[i].Active = FALSE;
+            if (gPendingResumes[i].Active &&
+                gPendingResumes[i].ToNode == tn &&
+                gPendingResumes[i].ToPort == tp &&
+                gPendingResumes[i].ClientNode == cn &&
+                gPendingResumes[i].ClientPort == cp) {
+                gPendingResumes[i].Active = FALSE;
+            }
             BmLockRelease(&gQrtrLock);
         } else {
+            blockedErr = err;
             break;
         }
     }
+    return blockedErr;
 }
 
 static VOID
@@ -323,6 +335,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
         break;
 
     case QRTR_TYPE_NEW_LOOKUP: {
+        static ULONG sLookupLogs = 0;
         struct { ULONG Service, Instance, Port; } m[QRTR_MAX_LOCAL_SERVERS];
         ULONG n = 0;
         QRTR_CTRL resp;
@@ -337,6 +350,11 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
             }
         }
         BmLockRelease(&gQrtrLock);
+        if (sLookupLogs < 24u) {
+            sLookupLogs++;
+            BmLog("QRTR: NEW_LOOKUP svc=0x%x inst=0x%x from %u:%u -> %u local",
+                  Ctrl->Words[0], Ctrl->Words[1], Hdr->FromNode, Hdr->FromPort, n);
+        }
         for (ULONG i = 0; i < n; i++) {
             RtlZeroMemory(&resp, sizeof(resp));
             resp.Command  = QRTR_TYPE_NEW_SERVER;
@@ -344,12 +362,12 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
             resp.Words[1] = m[i].Instance;
             resp.Words[2] = QRTR_NODE_APPS;
             resp.Words[3] = m[i].Port;
-            (VOID)QrtrOutPacket(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, Hdr->FromNode, QRTR_PORT_CTRL, &resp, sizeof(resp));
+            (VOID)QrtrOutPacket(QRTR_TYPE_DATA, QRTR_PORT_CTRL, Hdr->FromNode, Hdr->FromPort, &resp, sizeof(resp));
         }
         /* Terminating all-zero NEW_SERVER */
         RtlZeroMemory(&resp, sizeof(resp));
         resp.Command = QRTR_TYPE_NEW_SERVER;
-        (VOID)QrtrOutPacket(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, Hdr->FromNode, QRTR_PORT_CTRL, &resp, sizeof(resp));
+        (VOID)QrtrOutPacket(QRTR_TYPE_DATA, QRTR_PORT_CTRL, Hdr->FromNode, Hdr->FromPort, &resp, sizeof(resp));
         break;
     }
 
@@ -361,40 +379,73 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
 VOID
 BmQrtrInput(const UCHAR *Buf, ULONG Len)
 {
+    static ULONG sResumeLogs = 0;
+    static ULONG sDropLogs = 0;
     QRTR_HDR hdr;
     const UCHAR *payload;
-    ULONG payLen;
+    ULONG payLen, at;
 
-    if (!Buf || Len < sizeof(QRTR_HDR)) return;
-    RtlCopyMemory(&hdr, Buf, sizeof(hdr));
-    if (hdr.Version != 1u && hdr.Version != 2u) return;
-    if (sizeof(QRTR_HDR) + hdr.Size > Len) return;
-    payload = Buf + sizeof(QRTR_HDR);
+    if (!Buf || Len < 16u) return;
+    if (Len >= sizeof(QRTR_HDR) && Buf[0] == 1u) {
+        RtlCopyMemory(&hdr, Buf, sizeof(hdr));
+        at = (ULONG)sizeof(QRTR_HDR);
+    } else if (Buf[0] == 3u) {
+        /* QRTR v2 (wire version 3): 16-byte compact header + options */
+        RtlZeroMemory(&hdr, sizeof(hdr));
+        hdr.Version  = 3u;
+        hdr.Type     = Buf[1];
+        hdr.Confirm  = Buf[2] & 1u;
+        RtlCopyMemory(&hdr.Size, Buf + 4, 4);
+        hdr.FromNode = (ULONG)Buf[8]  | ((ULONG)Buf[9]  << 8);
+        hdr.FromPort = (ULONG)Buf[10] | ((ULONG)Buf[11] << 8);
+        hdr.ToNode   = (ULONG)Buf[12] | ((ULONG)Buf[13] << 8);
+        hdr.ToPort   = (ULONG)Buf[14] | ((ULONG)Buf[15] << 8);
+        if (hdr.FromPort == 0xFFFEu) hdr.FromPort = QRTR_PORT_CTRL;
+        if (hdr.ToPort   == 0xFFFEu) hdr.ToPort   = QRTR_PORT_CTRL;
+        at = 16u + Buf[3];
+    } else {
+        return;
+    }
+    if (hdr.Size == 0 || at + hdr.Size > Len) return;
+    payload = Buf + at;
     payLen  = hdr.Size;
 
-    if (hdr.Type != QRTR_TYPE_DATA) {
-        if (payLen >= sizeof(QRTR_CTRL)) {
-            QRTR_CTRL ctrl;
-            RtlCopyMemory(&ctrl, payload, sizeof(ctrl));
-            QrtrHandleControl(&hdr, &ctrl);
-        } else if (hdr.Type == QRTR_TYPE_HELLO) {
-            QRTR_CTRL ctrl;
-            RtlZeroMemory(&ctrl, sizeof(ctrl));
-            ctrl.Command = QRTR_TYPE_HELLO;
-            QrtrHandleControl(&hdr, &ctrl);
-        }
+    if (hdr.Type == QRTR_TYPE_RESUME_TX) {
         return;
     }
 
+    /*
+     * Qualcomm IPC Router flow control (Linux net/qrtr/af_qrtr.c & bixi-ios annibale_qrtr.c):
+     * Must answer Confirm=1 for BOTH control and data packets, naming the destination (ToNode, ToPort)
+     * in RESUME_TX words[0..1] and replying from ToPort -> (FromNode, FromPort).
+     */
     if (hdr.Confirm != 0) {
         QRTR_CTRL res;
+        LONG rerr;
         RtlZeroMemory(&res, sizeof(res));
         res.Command  = QRTR_TYPE_RESUME_TX;
-        res.Words[0] = hdr.FromNode;
-        res.Words[1] = hdr.FromPort;
-        if (QrtrOutPacket(QRTR_TYPE_RESUME_TX, QRTR_PORT_CTRL, hdr.FromNode, QRTR_PORT_CTRL, &res, sizeof(res)) != 0) {
-            QrtrDeferResume(QRTR_PORT_CTRL, hdr.FromNode, QRTR_PORT_CTRL, hdr.FromNode, hdr.FromPort);
+        res.Words[0] = hdr.ToNode;
+        res.Words[1] = hdr.ToPort;
+        rerr = QrtrOutPacket(QRTR_TYPE_RESUME_TX, hdr.ToPort, hdr.FromNode, hdr.FromPort, &res, sizeof(res));
+        if (rerr != 0 && rerr != -107) {
+            QrtrDeferResume(hdr.ToPort, hdr.FromNode, hdr.FromPort, hdr.ToNode, hdr.ToPort);
         }
+        if (sResumeLogs < 6u) {
+            sResumeLogs++;
+            BmLog("QRTR: RESUME_TX #%u for %u:0x%x -> %u:%u rc=%d",
+                  sResumeLogs, hdr.ToNode, hdr.ToPort, hdr.FromNode, hdr.FromPort, rerr);
+        }
+    }
+
+    if (hdr.ToPort == QRTR_PORT_CTRL || hdr.Type != QRTR_TYPE_DATA) {
+        QRTR_CTRL ctrl;
+        RtlZeroMemory(&ctrl, sizeof(ctrl));
+        RtlCopyMemory(&ctrl, payload, (payLen < sizeof(ctrl)) ? payLen : (ULONG)sizeof(ctrl));
+        if (payLen < 4u && hdr.Type == QRTR_TYPE_HELLO) {
+            ctrl.Command = QRTR_TYPE_HELLO;
+        }
+        QrtrHandleControl(&hdr, &ctrl);
+        return;
     }
 
     {
@@ -409,7 +460,13 @@ BmQrtrInput(const UCHAR *Buf, ULONG Len)
             }
         }
         BmLockRelease(&gQrtrLock);
-        if (cb) cb(ctx, hdr.FromNode, hdr.FromPort, payload, payLen);
+        if (cb) {
+            cb(ctx, hdr.FromNode, hdr.FromPort, payload, payLen);
+        } else if (sDropLogs < 8u) {
+            sDropLogs++;
+            BmLog("QRTR: dropped type=%u %u B from %u:%u -> unknown port 0x%x",
+                  hdr.Type, payLen, hdr.FromNode, hdr.FromPort, hdr.ToPort);
+        }
     }
 }
 
@@ -490,6 +547,8 @@ BmQrtrLookup(ULONG Port, ULONG Service, ULONG Instance)
 LONG
 BmQrtrSend(ULONG FromPort, ULONG ToNode, ULONG ToPort, const VOID *Data, ULONG Len)
 {
+    LONG rerr = BmQrtrFlushResumes();
+    if (rerr != 0) return rerr;
     return QrtrOutPacket(QRTR_TYPE_DATA, FromPort, ToNode, ToPort, Data, Len);
 }
 

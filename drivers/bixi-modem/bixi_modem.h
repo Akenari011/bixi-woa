@@ -219,7 +219,7 @@ BOOLEAN  BmQrtrPublish(ULONG Port, ULONG Service, ULONG Version, ULONG Instance)
 BOOLEAN  BmQrtrLookup(ULONG Port, ULONG Service, ULONG Instance);
 LONG     BmQrtrSend(ULONG FromPort, ULONG ToNode, ULONG ToPort, const VOID *Data, ULONG Len);
 BOOLEAN  BmQrtrFindServer(ULONG Service, ULONG *NodeOut, ULONG *PortOut);
-VOID     BmQrtrFlushResumes(VOID);
+LONG     BmQrtrFlushResumes(VOID);
 VOID     BmQrtrSendHelloIfNeeded(VOID);
 
 ULONG    BmQmiEncode(UCHAR *Buf, ULONG Cap, UCHAR Flags, USHORT TxnId, USHORT MsgId, const VOID *Tlvs, USHORT TlvLen);

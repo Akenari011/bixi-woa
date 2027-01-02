@@ -13,7 +13,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4A v0.6.4: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
+echo  bixi-woa Stage 4A v0.6.5: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
 echo  Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -39,7 +39,7 @@ if exist "%FWDIR%\modem_dtb.mdt" echo [OK] modem_dtb.mdt present >> %LOG%
 if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
-echo [2/4] Ensuring BixiModem.sys v0.6.4 kernel service (start= auto)... >> %LOG%
+echo [2/4] Ensuring BixiModem.sys v0.6.5 kernel service (start= auto)... >> %LOG%
 set NEED_START=0
 sc query BixiModem | findstr /I "RUNNING" >nul 2>&1
 if errorlevel 1 set NEED_START=1
@@ -68,14 +68,14 @@ if "%NEED_START%"=="1" (
     del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
 
     echo. >> %LOG%
-    echo [3/4] Starting BixiModem live and waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
+    echo [3/4] Starting BixiModem live and waiting 36s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
     sc start BixiModem >> %LOG% 2>&1
 ) else (
-    echo [OK] BixiModem v0.6.4 already RUNNING from pre-updated System32\drivers\BixiModem.sys >> %LOG%
+    echo [OK] BixiModem v0.6.5 already RUNNING from pre-updated System32\drivers\BixiModem.sys >> %LOG%
     echo. >> %LOG%
-    echo [3/4] Waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
+    echo [3/4] Waiting 36s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
 )
-ping -n 33 127.0.0.1 >nul 2>&1
+ping -n 37 127.0.0.1 >nul 2>&1
 
 echo. >> %LOG%
 echo [4/4] Capturing live BixiModem telemetry & log... >> %LOG%

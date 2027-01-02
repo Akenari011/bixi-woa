@@ -356,7 +356,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A v0.6.4 starting (SM8750-AB Snapdragon X80 5G)");
+    BmLog("BixiModem Stage 4A v0.6.5 starting (SM8750-AB Snapdragon X80 5G)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;
@@ -501,7 +501,7 @@ ModemWorker(PVOID Ctx)
         }
         BmGlinkPollRx();
         BmQrtrSendHelloIfNeeded();
-        BmQrtrFlushResumes();
+        (VOID)BmQrtrFlushResumes();
         BmServicesPoll();
         if (gModem.Ready && gModem.GlinkOpen) break;
         BmSleepMs(20);
@@ -522,7 +522,7 @@ ModemWorker(PVOID Ctx)
     while (!gModem.Stopping) {
         BmGlinkPollRx();
         BmQrtrSendHelloIfNeeded();
-        BmQrtrFlushResumes();
+        (VOID)BmQrtrFlushResumes();
         BmServicesPoll();
         BmQmiClientsPoll(tick);
 
@@ -534,6 +534,7 @@ ModemWorker(PVOID Ctx)
                     InterlockedExchange(&gModem.Fatal, 1);
                     BmReadCrashReason(gModem.CrashReason, sizeof(gModem.CrashReason));
                     BmLog("FATAL runtime: SMEM 421: %hs", gModem.CrashReason);
+                    BmGlinkLogDiag(tick);
                     BmPublishStatus();
                 }
                 if ((val & SMP2P_MPSS_HANDOVER) && !gModem.Handover) {
