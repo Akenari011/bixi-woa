@@ -19,12 +19,94 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4B v0.8.3: Windows 11 Native 5G Mobile Broadband    >> %LOG%
+echo  bixi-woa Stage 4B v0.8.4: Windows 11 Native 5G Mobile Broadband    >> %LOG%
 echo  MBBCx 1.0 + NetAdapterCx 2.0 + MBIMEx 2.0 + Live 5G Signal Bars    >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
 time /t >> %LOG%
 ver >> %LOG%
+
+echo. >> %LOG%
+echo [0/4] Verifying C:\Users\bixi user profile hives (kernel RegLoadKey) and ProfileList... >> %LOG%
+if exist "C:\Users\bixi" (
+    attrib -h -s -r "C:\Users\bixi\NTUSER.DAT*" >nul 2>&1
+    del /f /q "C:\Users\bixi\NTUSER.DAT*.TxR.*" >nul 2>&1
+    del /f /q "C:\Users\bixi\NTUSER.DAT*.TM.blf" >nul 2>&1
+    del /f /q "C:\Users\bixi\NTUSER.DAT*.TMContainer*.regtrans-ms" >nul 2>&1
+    set NTUSER_OK=0
+    if exist "C:\Users\bixi\NTUSER.DAT" (
+        reg load HKU\BixiTestHive "C:\Users\bixi\NTUSER.DAT" >> %LOG% 2>&1
+        if not errorlevel 1 (
+            reg unload HKU\BixiTestHive >> %LOG% 2>&1
+            set NTUSER_OK=1
+            echo [OK] C:\Users\bixi\NTUSER.DAT passed live kernel RegLoadKey >> %LOG%
+        ) else (
+            echo [WARN] C:\Users\bixi\NTUSER.DAT failed RegLoadKey, retrying without dirty LOG1/LOG2... >> %LOG%
+            if not exist "C:\Users\bixi\NTUSER_corrupt_bak" mkdir "C:\Users\bixi\NTUSER_corrupt_bak" >nul 2>&1
+            xcopy /H /R /Y "C:\Users\bixi\NTUSER.DAT*" "C:\Users\bixi\NTUSER_corrupt_bak\" >nul 2>&1
+            del /f /q "C:\Users\bixi\NTUSER.DAT.LOG1" "C:\Users\bixi\NTUSER.DAT.LOG2" >nul 2>&1
+            reg load HKU\BixiTestHive "C:\Users\bixi\NTUSER.DAT" >> %LOG% 2>&1
+            if not errorlevel 1 (
+                reg unload HKU\BixiTestHive >> %LOG% 2>&1
+                set NTUSER_OK=1
+                echo [OK] C:\Users\bixi\NTUSER.DAT recovered cleanly after clearing dirty LOG1/LOG2 >> %LOG%
+            )
+        )
+    )
+    if "!NTUSER_OK!"=="0" (
+        echo [REPAIR] Replacing corrupt C:\Users\bixi\NTUSER.DAT from C:\Users\Default\NTUSER.DAT, user files preserved... >> %LOG%
+        if not exist "C:\Users\bixi\NTUSER_corrupt_bak" mkdir "C:\Users\bixi\NTUSER_corrupt_bak" >nul 2>&1
+        xcopy /H /R /Y "C:\Users\bixi\NTUSER.DAT*" "C:\Users\bixi\NTUSER_corrupt_bak\" >nul 2>&1
+        del /f /q "C:\Users\bixi\NTUSER.DAT" "C:\Users\bixi\NTUSER.DAT.LOG1" "C:\Users\bixi\NTUSER.DAT.LOG2" >nul 2>&1
+        xcopy /H /R /Y "C:\Users\Default\NTUSER.DAT" "C:\Users\bixi\" >> %LOG% 2>&1
+        attrib -h -s -r "C:\Users\bixi\NTUSER.DAT" >nul 2>&1
+        icacls "C:\Users\bixi\NTUSER.DAT" /setowner "bixi" >> %LOG% 2>&1
+        icacls "C:\Users\bixi\NTUSER.DAT" /grant "bixi:(F)" /grant "SYSTEM:(F)" /grant "Administrators:(F)" >> %LOG% 2>&1
+        reg load HKU\BixiTestHive "C:\Users\bixi\NTUSER.DAT" >> %LOG% 2>&1
+        if not errorlevel 1 (
+            reg unload HKU\BixiTestHive >> %LOG% 2>&1
+            echo [OK] Replaced C:\Users\bixi\NTUSER.DAT passed live kernel RegLoadKey >> %LOG%
+        ) else (
+            echo [ERROR] Replaced C:\Users\bixi\NTUSER.DAT still failed RegLoadKey >> %LOG%
+        )
+    )
+    attrib +h +s "C:\Users\bixi\NTUSER.DAT" >nul 2>&1
+
+    if exist "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat" (
+        attrib -h -s -r "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat*" >nul 2>&1
+        del /f /q "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat*.TxR.*" >nul 2>&1
+        reg load HKU\BixiTestUsr "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat" >> %LOG% 2>&1
+        if not errorlevel 1 (
+            reg unload HKU\BixiTestUsr >> %LOG% 2>&1
+            echo [OK] UsrClass.dat passed live kernel RegLoadKey >> %LOG%
+        ) else (
+            echo [REPAIR] Backing up and removing corrupt UsrClass.dat so Windows recreates it cleanly... >> %LOG%
+            if not exist "C:\Users\bixi\NTUSER_corrupt_bak" mkdir "C:\Users\bixi\NTUSER_corrupt_bak" >nul 2>&1
+            xcopy /H /R /Y "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat*" "C:\Users\bixi\NTUSER_corrupt_bak\" >nul 2>&1
+            del /f /q "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat" "C:\Users\bixi\AppData\Local\Microsoft\Windows\UsrClass.dat.LOG*" >nul 2>&1
+        )
+    )
+)
+
+set "PL=HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+for /f "delims=" %%K in ('reg query "%PL%" 2^>nul ^| findstr /I /L /E ".bak"') do (
+    set "BAKKEY=%%K"
+    set "ORIGKEY=!BAKKEY:.bak=!"
+    echo [REPAIR] Restoring ProfileList backup !BAKKEY! -^> !ORIGKEY! >> %LOG%
+    reg delete "!ORIGKEY!" /f >> %LOG% 2>&1
+    reg copy "!BAKKEY!" "!ORIGKEY!" /s /f >> %LOG% 2>&1
+    reg delete "!BAKKEY!" /f >> %LOG% 2>&1
+)
+for /f "delims=" %%K in ('reg query "%PL%" 2^>nul ^| findstr /I /L "S-1-5-21-"') do (
+    reg query "%%K" /v ProfileImagePath 2>nul | findstr /I /L /C:"\Users\bixi" /C:"\Users\TEMP" >nul 2>&1
+    if not errorlevel 1 (
+        reg add "%%K" /v ProfileImagePath /t REG_EXPAND_SZ /d "C:\Users\bixi" /f >> %LOG% 2>&1
+        reg add "%%K" /v State /t REG_DWORD /d 0 /f >> %LOG% 2>&1
+        reg add "%%K" /v RefCount /t REG_DWORD /d 0 /f >> %LOG% 2>&1
+        echo [OK] ProfileList %%K pinned to C:\Users\bixi State=0 RefCount=0 >> %LOG%
+    )
+)
+reg query "%PL%" /s >> %LOG% 2>&1
 
 echo. >> %LOG%
 echo [1/4] Verifying read-only MPSS + IPA v5.5 firmware in %FWDIR%... >> %LOG%
@@ -85,7 +167,7 @@ if "%NEED_MODEM_START%"=="1" (
 )
 
 echo. >> %LOG%
-echo [3/4] Installing BixiCell v0.8.3 Native Windows 11 MBBCx 5G Cellular driver... >> %LOG%
+echo [3/4] Installing BixiCell v0.8.4 Native Windows 11 MBBCx 5G Cellular driver... >> %LOG%
 if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1
 mkdir "%STAGE%" >> %LOG% 2>&1
 if exist C:\Windows\Temp\bixi-stage4b-cellular.tar.gz (
@@ -107,11 +189,9 @@ REM Refresh ACPI\BIXI5000\0 cleanly (old BixiCell was disarmed with Arm=0 offlin
 call :RunWatchdog "pnputil /remove-device ""ACPI\BIXI5000\0""" bixi_pnp_rm_acpi 12
 call :RunWatchdog "pnputil /remove-device ""ROOT\BIXICELL\0000""" bixi_pnp_rm_root 6
 
-REM Re-arm BixiCell for v0.8.3 and ensure WwanSvc is RUNNING before PnP arrival
+REM Re-arm BixiCell for v0.8.4, install driver first, then start NdisUio + WwanSvc
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
 sc config WwanSvc start= auto >> %LOG% 2>&1
-call :RunWatchdog "net start WwanSvc" bixi_wwan_start1 10
-ping -n 3 127.0.0.1 >nul 2>&1
 
 if exist "%STAGE%\BixiCell\BixiCell.inf" (
     call :RunWatchdog "pnputil /add-driver ""%STAGE%\BixiCell\BixiCell.inf"" /install" bixi_pnp_cell 25
@@ -121,11 +201,14 @@ if exist "%STAGE%\BixiCell\BixiCell.inf" (
 )
 
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
+ping -n 4 127.0.0.1 >nul 2>&1
+call :RunWatchdog "net start NdisUio" bixi_ndisuio_start 8
+call :RunWatchdog "net start WwanSvc" bixi_wwan_start1 10
 
 echo. >> %LOG%
 echo [4/4] Enabling native 5G Cellular auto-connect, capturing snapshot, and entering Windows 11 Desktop... >> %LOG%
 ping -n 10 127.0.0.1 >nul 2>&1
-netsh mbn show profiles >nul 2>&1
+netsh mbn show interface 2>&1 | findstr /I "GUID" >nul 2>&1
 if errorlevel 1 (
     echo [INFO] WwanSvc did not enumerate MB interface yet, bouncing WwanSvc once... >> %LOG%
     call :RunWatchdog "net stop WwanSvc /y" bixi_wwan_stop 10
@@ -145,11 +228,14 @@ sc qc WwanSvc >> %LOG% 2>&1
 sc query NdisUio >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters >> %LOG% 2>&1
+netsh mbn show interface >> %LOG% 2>&1
 netsh mbn show radio interface=* >> %LOG% 2>&1
 netsh mbn show signal interface=* >> %LOG% 2>&1
 netsh mbn show profiles >> %LOG% 2>&1
 netsh mbn show connection interface=* >> %LOG% 2>&1
 ipconfig /all >> %LOG% 2>&1
+echo --- WWAN-SVC Operational (last 25 events) --- >> %LOG%
+wevtutil qe Microsoft-Windows-WWAN-SVC-Events/Operational /c:25 /rd:true /f:text >> %LOG% 2>&1
 if exist "%LOGDIR%\bixi_modem.log" (
     echo --- C:\BixiLogs\bixi_modem.log --- >> %LOG%
     type "%LOGDIR%\bixi_modem.log" >> %LOG% 2>&1
@@ -163,7 +249,7 @@ if exist S:\EFI\bixi-woa\ (
 )
 mountvol S: /d >nul 2>&1
 
-echo [OK] Stage 4B v0.8.3 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
+echo [OK] Stage 4B v0.8.4 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
 exit /b 0
 
 :RunWatchdog

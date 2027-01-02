@@ -117,6 +117,10 @@ static const UCHAR gUuidMsHostShutdown[16] = {
     0x88, 0x3B, 0x7C, 0x26, 0x98, 0x5F, 0x43, 0xFA,
     0x98, 0x04, 0x27, 0xD7, 0xFB, 0x80, 0x95, 0x9C
 };
+static const UCHAR gUuidSms[16] = {
+    0x53, 0x3F, 0xBE, 0xEB, 0x14, 0xFE, 0x44, 0x67,
+    0x9F, 0x90, 0x33, 0xA2, 0x23, 0xE5, 0x6C, 0x3F
+};
 static const UCHAR gBixiFirmwareGuid[16] = {
     0x42, 0x49, 0x58, 0x49, 0x58, 0x38, 0x30, 0x35,
     0x47, 0x53, 0x4D, 0x38, 0x37, 0x35, 0x30, 0x01
@@ -643,10 +647,10 @@ CellSlotState(const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx)
 }
 
 static ULONG
-CellReadyState(const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx)
+CellReadyState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx)
 {
     const BIXI_MODEM_SIM_INFO *sim;
-    if (!Cfg->ModemReady || SlotIdx >= 2u) return 0u; /* NotInitialized */
+    if (!Dev || !Dev->SwRadioOn || !Cfg->ModemReady || SlotIdx >= 2u) return 0u; /* NotInitialized */
     sim = &Cfg->Sim[SlotIdx];
     if (sim->CardState == 0u) return 2u; /* SimNotInserted */
     if (sim->CardState == 2u) return 3u; /* BadSim */
@@ -734,7 +738,7 @@ BuildSubscriberReady(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, 
 {
     MBIM_ARENA ar;
     UCHAR slot = CellActiveSlot(Dev, Cfg);
-    ULONG ready = CellReadyState(Cfg, slot);
+    ULONG ready = CellReadyState(Dev, Cfg, slot);
     const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[slot];
 
     MbimArenaInit(&ar, Out, Cap, 28u);
@@ -1468,7 +1472,7 @@ CellSyncIndicationCache(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg)
     Dev->IndSlotState[0] = CellSlotState(Cfg, 0u);
     Dev->IndSlotState[1] = CellSlotState(Cfg, 1u);
     Dev->IndActiveSlot   = slot;
-    Dev->IndReadyState   = CellReadyState(Cfg, slot);
+    Dev->IndReadyState   = CellReadyState(Dev, Cfg, slot);
     RtlCopyMemory(Dev->IndIccid, sim->Iccid, sizeof(Dev->IndIccid));
     RtlCopyMemory(Dev->IndImsi,  sim->Imsi,  sizeof(Dev->IndImsi));
     Dev->IndRegState     = CellRegState(Dev, Cfg, slot, &availDc);
@@ -1511,8 +1515,16 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
             BOOLEAN newSw = (Rd32(In) != 0u);
             if (Dev->SwRadioOn != newSw) {
                 Dev->SwRadioOn = newSw;
-                if (!newSw) Dev->SessionActive[0] = FALSE;
+                if (!newSw) {
+                    Dev->SessionActive[0] = FALSE;
+                    WdfSpinLockAcquire(Dev->MbimLock);
+                    Dev->IndTail = Dev->IndHead;
+                    WdfSpinLockRelease(Dev->MbimLock);
+                } else {
+                    CellResetIndicationCache(Dev);
+                }
                 InterlockedExchange(&Dev->CfgDirty, 1);
+                KeSetEvent(&Dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
             }
         }
         outLen = BuildRadioState(Dev, out);
@@ -1800,6 +1812,7 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
         ULONG maxCtrl = (Len >= 16u) ? Rd32(Msg + 12) : 4096u;
         Dev->MaxFragmentSize  = (maxCtrl >= 512u && maxCtrl <= 4096u) ? maxCtrl : 4096u;
         Dev->MbimOpen         = TRUE;
+        Dev->SwRadioOn        = FALSE;
         Dev->Ex2              = FALSE;
         Dev->ExVerBcd         = 0x0100u;
         Dev->NotifyReady      = FALSE;
@@ -1867,6 +1880,14 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
             (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"E%u%c", cid, (cmdType == 1u) ? L's' : L'q');
             CellTraceCid(Dev, tag);
             CellHandleMsBasicConnectExt(Dev, txnId, cid, cmdType, info, infoLen);
+        } else if (RtlEqualMemory(uuid, gUuidSms, 16u) && cid == 1u) {
+            UCHAR smsCfg[24];
+            RtlZeroMemory(smsCfg, sizeof(smsCfg));
+            Wr32(smsCfg + 0, 1u); /* MBIMSmsStorageInitialized */
+            Wr32(smsCfg + 4, 0u); /* MBIMSmsFormatPdu */
+            (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"S%u%c", cid, (cmdType == 1u) ? L's' : L'q');
+            CellTraceCid(Dev, tag);
+            CellSendCommandDone(Dev, txnId, uuid, cid, MBIM_STATUS_SUCCESS, smsCfg, sizeof(smsCfg));
         } else if (RtlEqualMemory(uuid, gUuidMsFirmwareId, 16u) && cid == 1u) {
             (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"F%u%c", cid, (cmdType == 1u) ? L's' : L'q');
             CellTraceCid(Dev, tag);
@@ -1893,7 +1914,7 @@ CellPushLiveIndications(BCELL_DEVICE *Dev)
     UCHAR slot;
     const BIXI_MODEM_SIM_INFO *sim;
 
-    if (!Dev->MbimOpen || !Dev->NotifyReady || !Dev->InD0) return;
+    if (!Dev->MbimOpen || !Dev->NotifyReady || !Dev->InD0 || !Dev->SwRadioOn) return;
 
     CellSnapshotConfig(Dev, &cfg);
     if (Dev->SelectedSlot > 1u && cfg.ActiveSim <= 1u && cfg.Sim[cfg.ActiveSim].CardState == 1u) {
@@ -1914,7 +1935,7 @@ CellPushLiveIndications(BCELL_DEVICE *Dev)
 
     /* 2. Subscriber Ready Status */
     {
-        ULONG ready = CellReadyState(&cfg, slot);
+        ULONG ready = CellReadyState(Dev, &cfg, slot);
         if (slot != Dev->IndActiveSlot || ready != Dev->IndReadyState ||
             !RtlEqualMemory(sim->Iccid, Dev->IndIccid, sizeof(Dev->IndIccid)) ||
             !RtlEqualMemory(sim->Imsi,  Dev->IndImsi,  sizeof(Dev->IndImsi))) {
@@ -2029,7 +2050,7 @@ CellPublishDiagTelemetry(BCELL_DEVICE *Dev)
     }
 
     (VOID)RtlStringCchPrintfW(summary, RTL_NUMBER_OF(summary),
-                              L"mbbcx=v0.8.3 open=%u ex2=%u sw=%u sess=%u link=%u(%u,%u) rat=%u bars=%u rsrp=%d cmd=%ld ind=%ld tx=%ld rx=%ld",
+                              L"mbbcx=v0.8.4 open=%u ex2=%u sw=%u sess=%u link=%u(%u,%u) rat=%u bars=%u rsrp=%d cmd=%ld ind=%ld tx=%ld rx=%ld",
                               Dev->MbimOpen ? 1u : 0u, Dev->Ex2 ? 1u : 0u, Dev->SwRadioOn ? 1u : 0u,
                               Dev->SessionActive[0] ? 1u : 0u,
                               cfg.LinkUp ? 1u : 0u, cfg.V4Up ? 1u : 0u, cfg.V6Up ? 1u : 0u,
@@ -2728,15 +2749,11 @@ CellCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
 
     /*
-     * CRITICAL MBBCx 1.0 contract (verified in Windows 11 ARM64 MbbCx.sys):
-     * MbbCx.sys owns NetAdapterStart(adapter) — it invokes NetAdapterStart on the
-     * primary adapter ONLY AFTER MBIM_OPEN, DEVICE_CAPS, DEVICE_SERVICES, VERSION,
-     * SUBSCRIBE_LIST, and initial RADIO_STATE complete (and invokes NetAdapterStart
-     * on secondary adapters right after EvtMbbDeviceCreateAdapter returns).
-     * Calling NetAdapterStart here causes a premature start before MBIM init and a
-     * double-start failure inside MbbCx that breaks WwanSvc enumeration and PnP removal.
+     * MBBCx 1.0 + NetAdapterCx 2.0 contract: client driver MUST call NetAdapterStart(adapter)
+     * inside EvtMbbDeviceCreateAdapter so NetAdapterCx binds NDIS and publishes GUID_NDIS_LAN_CLASS
+     * ({ad498944-762f-11d0-8dcb-00c04fc3358c}) for NdisUio / WwanSvc enumeration.
      */
-    return STATUS_SUCCESS;
+    return NetAdapterStart(adapter);
 }
 
 static NTSTATUS
@@ -2945,7 +2962,7 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(dev, sizeof(*dev));
     dev->Device          = device;
     dev->InD0            = 1;
-    dev->SwRadioOn       = TRUE;
+    dev->SwRadioOn       = FALSE;
     dev->MaxFragmentSize = BCELL_MBIM_CMD_MAX;
     dev->SelectedSlot    = 0xFFu;
     dev->SignalInterval  = 5u;
@@ -3006,7 +3023,7 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return st;
     }
 
-    RegStr(L"Summary", L"BixiCell v0.8.3 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
+    RegStr(L"Summary", L"BixiCell v0.8.4 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
     return STATUS_SUCCESS;
 }
 

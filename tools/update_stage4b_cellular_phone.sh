@@ -2,16 +2,16 @@
 # update_stage4b_cellular_phone.sh — Zero-reinstall Stage 4B 5G Cellular Internet upgrade for Xiaomi MIX Flip 2 (bixi)
 #
 # Deploys:
-#   - BixiWoaLoader.efi v0.8.3 (injects ACPI DSDT Device (CEL0) -> ACPI\BIXI5000 for native PnP enumeration)
-#   - BixiModem.sys v0.8.3 (SM8750 MPSS PAS + IPA v5.5 / GSI v5.5 + QMI Dual-Stack + \Callback\BixiModemLink v0x00010002)
-#   - BixiCell.sys + BixiCell.inf + BixiCell.cat v0.8.3 (Native Windows 11 MBBCx 1.0 + MBIMEx 2.0 5G Mobile Broadband + Signal Bars)
-#   - Direct-to-desktop BixiStage4BCellularSetup.cmd (NO automatic reboot; enters Windows 11 desktop directly!)
+#   - BixiWoaLoader.efi v0.8.4 (injects ACPI DSDT Device (CEL0) -> ACPI\BIXI5000 for native PnP enumeration)
+#   - BixiModem.sys v0.8.4 (SM8750 MPSS PAS + IPA v5.5 / GSI v5.5 + QMI Dual-Stack + \Callback\BixiModemLink v0x00010002)
+#   - BixiCell.sys + BixiCell.inf + BixiCell.cat v0.8.4 (Native Windows 11 MBBCx 1.0 + MBIMEx 2.0 5G Mobile Broadband + Signal Bars)
+#   - Direct-to-desktop BixiStage4BCellularSetup.cmd (online kernel-verified NTUSER.DAT/ProfileList self-repair, NO automatic reboot!)
 #
 # Safety guarantees:
 #   - Physical UFS EFS partitions (modemst1/modemst2/fsg/fsc) are ONLY read (dd if=...);
 #     Windows NEVER writes to physical EFS partitions (100% RAM CoW shadow).
 #   - Strictly guards win_esp:\EFI\BOOT\BOOTAA64.EFI (BixiBootMenu.efi) SHA-256 before & after updating BixiWoaLoader.efi.
-#   - NEVER touches EFI\bixi-ios\* or SOFTWARE hive; backs up SYSTEM (and NTUSER.DAT if repaired) and verifies SHA-256 readback.
+#   - NEVER touches EFI\bixi-ios\* or SOFTWARE hive; backs up SYSTEM and verifies SHA-256 readback.
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 
@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.8.3-stage4b-native-cellular}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.8.4-stage4b-native-cellular}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -345,23 +345,6 @@ cp -f "${STAGE}/SYSTEM" "${BACKUP_DIR}/SYSTEM"
   "${STAGE}/SYSTEM.LOG1" \
   "${STAGE}/SYSTEM.LOG2"
 
-NTUSER_REPAIRED=0
-if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Users/bixi/NTUSER.DAT > "${STAGE}/NTUSER.DAT" 2>/dev/null && [ -s "${STAGE}/NTUSER.DAT" ]; then
-  cp -f "${STAGE}/NTUSER.DAT" "${BACKUP_DIR}/NTUSER.DAT"
-  NTUSER_SHA_BEFORE="$(sha256_of "${STAGE}/NTUSER.DAT")"
-  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Users/bixi/NTUSER.DAT.LOG1 > "${STAGE}/NTUSER.DAT.LOG1" 2>/dev/null || rm -f "${STAGE}/NTUSER.DAT.LOG1"
-  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Users/bixi/NTUSER.DAT.LOG2 > "${STAGE}/NTUSER.DAT.LOG2" 2>/dev/null || rm -f "${STAGE}/NTUSER.DAT.LOG2"
-  if "${HIVE_BIN}" recover-repair-hive "${STAGE}/NTUSER.DAT" "${STAGE}/NTUSER.DAT.LOG1" "${STAGE}/NTUSER.DAT.LOG2"; then
-    NTUSER_SHA_AFTER="$(sha256_of "${STAGE}/NTUSER.DAT")"
-    if [ "${NTUSER_SHA_AFTER}" != "${NTUSER_SHA_BEFORE}" ]; then
-      NTUSER_REPAIRED=1
-      echo "  [修复] 检测到 /Users/bixi/NTUSER.DAT 存在脏日志/损坏，已离线回放修复并准备写回"
-    fi
-  else
-    echo "  [WARN] /Users/bixi/NTUSER.DAT 离线校验返回非零，保持原文件不动 (已备份到 ${BACKUP_DIR}/NTUSER.DAT)"
-  fi
-fi
-
 echo "[5/6] 写入 BixiModem.sys、BixiCell 5G 网卡包与 SYSTEM 到 win_os (NTFS) 并做 SHA-256 读回校验..."
 "${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiModem.sys"                /Windows/Temp/BixiModem.sys
@@ -379,9 +362,6 @@ if [ "${NEED_EXTRA_TAR}" -eq 1 ]; then
   "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${EXTRA_TAR}"                            /Windows/Temp/bixi_modem_extra.tar
 fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SYSTEM"                           /Windows/System32/config/SYSTEM
-if [ "${NTUSER_REPAIRED}" -eq 1 ]; then
-  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/NTUSER.DAT"                     /Users/bixi/NTUSER.DAT
-fi
 
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiModem.sys > "${STAGE}/sys_drv.rb"
 verify_sha "${STAGE}/sys_drv.rb" "${SHA_MODEM_SYS}"
@@ -400,12 +380,6 @@ fi
 WANT_SYS_SHA="$(sha256_of "${STAGE}/SYSTEM")"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/hive.rb"
 verify_sha "${STAGE}/hive.rb" "${WANT_SYS_SHA}"
-if [ "${NTUSER_REPAIRED}" -eq 1 ]; then
-  WANT_NTUSER_SHA="$(sha256_of "${STAGE}/NTUSER.DAT")"
-  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Users/bixi/NTUSER.DAT > "${STAGE}/ntuser.rb"
-  verify_sha "${STAGE}/ntuser.rb" "${WANT_NTUSER_SHA}"
-  echo "  [OK] /Users/bixi/NTUSER.DAT 修复写回并通过 SHA-256 读回校验！"
-fi
 
 echo "[6/6] 刷新块设备缓存..."
 blockdev --flushbufs "${WIN_ESP_DEV}" 2>/dev/null || true
@@ -415,13 +389,13 @@ sync
 echo "=================================================================="
 echo " [Stage 4B ${RELEASE_TAG} 原生「手机网络」5G 移动宽带部署完成]"
 echo "   • UEFI DSDT : BixiWoaLoader.efi (原生枚举 ACPI\\BIXI5000 5G 蜂窝设备)"
-echo "   • 基带数据面: BixiModem.sys v0.8.3 (MPSS + IPA v5.5 + 实时 RSRP/SNR 信号推送)"
-echo "   • 原生手机网络: BixiCell.sys v0.8.3 (修复 MBBCx 重复 NetAdapterStart 根因 + 干净 PnP 卸载 + 0-5 格实时 5G 信号 + 双卡)"
-echo "   • 安全: EFS 100% 内存只读影盘；BixiBootMenu 零改动校验通过；自动修复异常 NTUSER.DAT；不再自动重启！"
-echo "   • 备份: ${BACKUP_DIR}"
+echo "   • 基带数据面: BixiModem.sys v0.8.4 (MPSS + IPA v5.5 + 实时 RSRP/SNR 信号推送)"
+echo "   • 原生手机网络: BixiCell.sys v0.8.4 (恢复 NetAdapterStart + 修复 SwRadioOn/B2/UUID_SMS 初始化时序 + 干净卸载)"
+echo "   • 账户修复  : 进桌面前由 Windows 内核在线 RegLoadKey 校验并修复受损 NTUSER.DAT 与 ProfileList (保留全部用户文件)"
+echo "   • 安全      : EFS 100% 内存只读影盘；BixiBootMenu 零改动校验通过；不自动重启，直进桌面"
+echo "   • 备份      : ${BACKUP_DIR}"
 echo ""
 echo " 下一步："
 echo "   1. 重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
-echo "   2. 进桌面前命令窗口会在 15 秒内安装 v0.8.3 原生「手机网络」，随后【直接进入 Windows 11 桌面】！"
-echo "   3. 进桌面后任务栏、快捷设置面板与「设置 -> 网络和 Internet -> 手机网络」即显示实时信号格数、运营商与 5G 移动数据。"
+echo "   2. 进桌面前命令窗口会先核验修复账户配置并安装 v0.8.4 原生「手机网络」，随后直接进入 Windows 11 桌面。"
 echo "=================================================================="
