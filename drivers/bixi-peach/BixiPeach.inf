@@ -1,0 +1,85 @@
+; BixiPeach.inf: Xiaomi MIX Flip 2 (bixi / SM8750-AB) Qualcomm WCN7860 (17CB:110E) PCIe/MHI/QMI/WMI Driver
+; Adapted from devnotcc/nx789j-woa ui/wifir/nxpeach (MIT).
+; SPDX-License-Identifier: MIT
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+CatalogFile = BixiPeach.cat
+DriverVer   = 01/02/2027,0.5.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...22000
+
+[Models.NTarm64.10.0...22000]
+%Description% = BixiPeach,PCI\VEN_17CB&DEV_110E
+
+[DestinationDirs]
+BixiPeach.Copy = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+BixiPeach.sys = 1
+
+[BixiPeach.NT]
+CopyFiles = BixiPeach.Copy
+
+[BixiPeach.Copy]
+BixiPeach.sys
+
+[BixiPeach.NT.HW]
+AddReg = BixiPeach.OneMSI
+
+; Single MSI delivered via MADT GICv2m frame (DesignWare iMSI-RX, INTID 178 = SPI 146)
+[BixiPeach.OneMSI]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,1
+
+[BixiPeach.NT.Services]
+AddService = BixiPeach,0x00000002,BixiPeach.Service
+
+[BixiPeach.Service]
+DisplayName   = %Description%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\BixiPeach.sys
+AddReg        = BixiPeach.Parameters
+
+[BixiPeach.Parameters]
+HKR,Parameters,ReportSchema,0x00010001,4
+HKR,Parameters,ImsiMode,0x00010001,11
+HKR,Parameters,WlanArm,0x00010001,2
+HKR,Parameters,BhiArm,0x00010001,1
+HKR,Parameters,SmmuShare,0x00010001,1
+HKR,Parameters,AopVotes,0x00010001,2
+HKR,Parameters,W5BdfElf,0x00010001,1
+HKR,Parameters,MhiRddm,0x00010001,1
+HKR,Parameters,MhiStockEvents,0x00010001,0
+HKR,Parameters,MhiSkipIpcr,0x00010001,0
+HKR,Parameters,MhiReadMisc,0x00010001,0
+HKR,Parameters,QmiMemMax,0x00010001,0xAFFFFFFF
+HKR,Parameters,QmiMemAlign,0x00010001,0x10000
+HKR,Parameters,QmiForceDelayed,0x00010001,0
+HKR,Parameters,QmiTmeContinue53,0x00010001,1
+HKR,Parameters,QmiQdssConfig,0x00010001,1
+HKR,Parameters,QmiCalIndications,0x00010001,1
+HKR,Parameters,QmiReadyWaitMs,0x00010001,60000
+HKR,Parameters,LineGsiv,0x00010001,0
+HKR,Parameters,HttMgmtMirror,0x00010001,0
+HKR,Parameters,BhiFirmwarePath,0x00000000,"C:\BixiFw\peach\amss20.bin"
+
+[BixiPeach.NT.Wdf]
+KmdfService = BixiPeach,BixiPeach.Kmdf
+
+[BixiPeach.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider    = "bixi-woa Open Source Project"
+Description = "Xiaomi MIX Flip 2 Qualcomm WCN7860 PCIe Transport"
+Disk        = "bixi-woa Wi-Fi Transport Driver"

@@ -188,8 +188,100 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
         }
 
         /* =====================================================================
-         * Adreno 830 GPU (SM8750 Gen8, gen80000_zap.mbn)
-         * _DOD / MON0 prepared for WDDM 2.7 display + 3D bring-up in Stage 3.
+         * Dynamic PCIe0 / WCN7860 enable flag patched by BixiWoaLoader.efi:
+         *   0x10000000 = disabled (PCIe0 link down or skipped)
+         *   0x10000001 = enabled  (PCIe0 17CB:110E up + MCFG + MADT GICv2m ready)
+         * Using a non-small DWord forces iasl to emit DWordPrefix (0x0C) cleanly.
+         * ===================================================================== */
+        Name (PCIE, 0x10000000)
+
+        /* =====================================================================
+         * PCIe0 Root Bridge (WCN7860 17CB:110E on Bus 1, ECAM 0x40000000)
+         * Root port (Bus 0) is kept hidden because Windows pci.sys rejects the
+         * DesignWare root port BAR overlap (Code 12); Bus 1 exposes 17CB:110E
+         * directly with MSI delivered via MADT GICv2m (DesignWare iMSI-RX).
+         * ===================================================================== */
+        Device (PCI0)
+        {
+            Name (_HID, EisaId ("PNP0A08"))
+            Name (_CID, EisaId ("PNP0A03"))
+            Name (_SEG, 0)
+            Name (_BBN, 1)
+            Name (_UID, 0)
+            Name (_CCA, 1)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((PCIE == 0x10000001))
+                {
+                    Return (0x0F)
+                }
+                Return (0x00)
+            }
+
+            Method (_OSC, 4, NotSerialized)
+            {
+                CreateDWordField (Arg3, 0, CDW1)
+                CreateDWordField (Arg3, 8, CDW3)
+                If ((Arg0 == ToUUID ("33db4d5b-1ff7-401c-9657-7441c03dd766")))
+                {
+                    If ((Arg1 != 1))
+                    {
+                        CDW1 |= 0x08
+                    }
+                    /* Clear native PCIe HotPlug/PME/AER/LTR so pci.sys uses compat Express */
+                    CDW3 &= 0x00000000
+                    Return (Arg3)
+                }
+                Else
+                {
+                    CDW1 |= 0x04
+                    Return (Arg3)
+                }
+            }
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    0x0000,             // Granularity
+                    0x0001,             // Range Minimum (Bus 1)
+                    0x0001,             // Range Maximum (Bus 1)
+                    0x0000,             // Translation Offset
+                    0x0001,             // Length
+                    ,, )
+                DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x00000000,         // Granularity
+                    0x40300000,         // Range Minimum (pcie@1c00000 MEM window)
+                    0x43FFFFFF,         // Range Maximum
+                    0x00000000,         // Translation Offset
+                    0x03D00000,         // Length (61 MiB)
+                    ,, , AddressRangeMemory, TypeStatic)
+            })
+        }
+
+        /* =====================================================================
+         * Virtual WiFiCx Front-End Adapter (pairs with BixiPeach over callback)
+         * Active whenever PCIe0 / WCN7860 is brought up by BixiWoaLoader.efi.
+         * ===================================================================== */
+        Device (WIF0)
+        {
+            Name (_HID, "BIXI7861")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((PCIE == 0x10000001))
+                {
+                    Return (0x0F)
+                }
+                Return (0x00)
+            }
+        }
+
+        /* =====================================================================
+         * Adreno 830 GPU / Inner Display WDDM Adapter (SM8750 Gen8)
+         * _CRS names the 43 MiB boot SimpleFB (0xFC800000..0xFF300000) so
+         * dxgkrnl matches BixiDisp.sys directly to the inner OLED display;
+         * BixiGpu.sys owns GPUCC/GMU/SMMU/3D core directly as a kernel service.
          * ===================================================================== */
         Device (GPU0)
         {
@@ -206,14 +298,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "XIAOMI", "BIXI8750", 0x20261231)
 
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x03D00000, 0x000A0000)
-                Memory32Fixed (ReadWrite, 0x03DA0000, 0x00040000)
-                Memory32Fixed (ReadWrite, 0x00171000, 0x00001000)
-                Memory32Fixed (ReadWrite, 0x221C8000, 0x00001000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
-                {
-                    332, 336, 337, 706
-                }
+                Memory32Fixed (ReadWrite, 0xFC800000, 0x02B00000)
             })
         }
 

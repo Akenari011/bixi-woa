@@ -24,6 +24,7 @@
 [Sources]
   BixiWoaLoader.c
   BixiAcpiBlobs.h
+  BixiPcieSeq.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -33,6 +34,7 @@
   BaseLib
   BaseMemoryLib
   DevicePathLib
+  IoLib
   MemoryAllocationLib
   PrintLib
   UefiApplicationEntryPoint
@@ -42,6 +44,7 @@
 
 [Protocols]
   gEfiBlockIoProtocolGuid
+  gEfiCpuArchProtocolGuid
   gEfiDevicePathProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiLoadedImageProtocolGuid

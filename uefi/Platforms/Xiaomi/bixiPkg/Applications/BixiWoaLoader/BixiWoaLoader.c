@@ -20,6 +20,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DevicePathLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiApplicationEntryPoint.h>
@@ -27,6 +28,7 @@
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/Cpu.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/LoadedImage.h>
@@ -40,11 +42,12 @@
 
 #include "../../Include/Protocol/BixiRtVarControl.h"
 #include "BixiAcpiBlobs.h"
+#include "BixiPcieSeq.h"
 #include "BixiRtVarDxeBlob.h"
 
-#define BIXI_LOADER_VER        "v0.4.5-stage3b-touch-battery"
+#define BIXI_LOADER_VER        "v0.5.0-stage3c-bt-wifi-gpu"
 #define LOG_BUF_CAP            (64 * 1024)
-#define ACPI_POOL_PAGES        8
+#define ACPI_POOL_PAGES        12
 #define BIXI_XSDT_MAX_ENTRIES  8
 #define VIRT_DISK_SECTOR_SZ    512U
 #define VIRT_DISK_OFFSET_BYTES (1024ULL * 1024ULL)  // Preserve stock 1 MiB Raw_Dmp! header
@@ -815,52 +818,277 @@ RestoreOriginalTables (
   }
 }
 
+STATIC BOOLEAN  mPcieUp = FALSE;
+
+#define BIXI_CMD_DB_PA   0x81C60000ULL
+#define BIXI_CMD_DB_SZ   0x20000U
+#define BIXI_RSC_TCS0    0x16520D00ULL
+#define BIXI_PCIE0_DBI   0x40000000ULL
+#define BIXI_V2M_INTID   178U
+
 STATIC
-CONST EFI_ACPI_DESCRIPTION_HEADER *
-FindStockAcpiTable (
-  IN VOID    *Acpi20Rsdp,
-  IN UINT32  WantSig
+EFI_STATUS
+BixiMapMmio (
+  IN UINT64  Base,
+  IN UINT64  Len
   )
 {
-  EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
-  EFI_ACPI_DESCRIPTION_HEADER                   *Xsdt;
-  UINT64                                        *Entries;
-  UINTN                                         Count;
-  UINTN                                         Idx;
+  EFI_CPU_ARCH_PROTOCOL  *Cpu = NULL;
+  EFI_STATUS             Status;
 
-  if (Acpi20Rsdp == NULL) {
-    return NULL;
+  Status = gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu);
+  if (EFI_ERROR (Status) || (Cpu == NULL)) {
+    return Status;
   }
+  return Cpu->SetMemoryAttributes (Cpu, Base, Len, EFI_MEMORY_UC | EFI_MEMORY_XP);
+}
 
-  Rsdp = (EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER *)Acpi20Rsdp;
-  if (Rsdp->XsdtAddress == 0) {
-    return NULL;
+STATIC
+UINT32
+BixiCmdDbLookup (
+  IN CONST CHAR8  *Name
+  )
+{
+  CONST UINT8  *Db = (CONST UINT8 *)(UINTN)BIXI_CMD_DB_PA;
+  UINT8        Key[8];
+  UINTN        Len = AsciiStrLen (Name);
+  UINTN        Off;
+
+  ZeroMem (Key, sizeof (Key));
+  if (Len > 8) {
+    Len = 8;
   }
+  CopyMem (Key, Name, Len);
 
-  Xsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Rsdp->XsdtAddress;
-  if (Xsdt->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) {
-    return NULL;
-  }
-
-  Count   = (Xsdt->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) / sizeof (UINT64);
-  Entries = (UINT64 *)((UINT8 *)Xsdt + sizeof (EFI_ACPI_DESCRIPTION_HEADER));
-  for (Idx = 0; Idx < Count && Idx < 32; Idx++) {
-    UINT64                       Addr = 0;
-    EFI_ACPI_DESCRIPTION_HEADER  *Tbl;
-
-    CopyMem (&Addr, &Entries[Idx], sizeof (UINT64));
-    if (Addr == 0) {
-      continue;
+  for (Off = 0; Off + 24 <= BIXI_CMD_DB_SZ; Off += 8) {
+    if (CompareMem (Db + Off, Key, 8) == 0) {
+      UINT32  Addr = ReadUnaligned32 ((CONST UINT32 *)(Db + Off + 16));
+      if ((Addr >= 0x40000U) && (Addr < 0x50000U)) {
+        return Addr;
+      }
     }
-    Tbl = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Addr;
-    if ((Tbl->Signature == WantSig) &&
-        (Tbl->Length >= sizeof (EFI_ACPI_DESCRIPTION_HEADER)) &&
-        (Tbl->Length <= 4096))
+  }
+  return 0;
+}
+
+STATIC
+BOOLEAN
+BixiRpmhWrite (
+  IN UINT32  Addr,
+  IN UINT32  Data
+  )
+{
+  UINTN    T    = (UINTN)BIXI_RSC_TCS0;
+  UINTN    i;
+  BOOLEAN  Done = FALSE;
+
+  MmioWrite32 (T + 0x2C, 0);
+  MmioWrite32 (T + 0x08, 1);
+  MmioWrite32 (T + 0x34, 8U | (1U << 8) | (1U << 16));
+  MmioWrite32 (T + 0x38, Addr);
+  MmioWrite32 (T + 0x3C, Data);
+  MmioWrite32 (T + 0x2C, 1);
+  MmioWrite32 (T + 0x24, 0);
+  MmioWrite32 (T + 0x24, BIT16);
+  MmioWrite32 (T + 0x24, BIT16 | BIT24);
+  for (i = 0; i < 200 && !Done; i++) {
+    gBS->Stall (100);
+    Done = (MmioRead32 (T + 0x40) & BIT16) != 0;
+  }
+  MmioWrite32 (T + 0x24, BIT16);
+  MmioWrite32 (T + 0x24, 0);
+  MmioWrite32 (T + 0x2C, 0);
+  MmioWrite32 (T + 0x08, 1);
+  return Done;
+}
+
+STATIC
+VOID
+BixiGpioOut (
+  IN UINT32   Pin,
+  IN BOOLEAN  High
+  )
+{
+  UINTN  Cfg = (UINTN)BIXI_TLMM_GPIO_CFG_ADDR (Pin);
+  UINTN  Io  = (UINTN)BIXI_TLMM_GPIO_IO_ADDR (Pin);
+  UINT32 Val = High ? 2U : 0U;
+
+  MmioWrite32 (Io, Val);
+  MmioWrite32 (Cfg, (1U << 9) | (1U << 6));
+  MmioWrite32 (Io, Val);
+}
+
+STATIC
+VOID
+BixiPcie0BringUp (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_FILE_PROTOCOL  *Root   = NULL;
+  EFI_FILE_PROTOCOL  *WoaDir = NULL;
+  EFI_FILE_PROTOCOL  *Flag   = NULL;
+  UINTN              i;
+  UINT32             Link    = 0;
+  UINT32             EpId    = 0;
+  UINT32             ClkAddr;
+  STATIC CONST struct {
+    CONST CHAR8  *Name;
+    UINT32       Mv;
+    UINT32       Mode;
+  } kBixiRails[] = {
+    { "ldof1", 880,  7 },
+    { "ldog3", 1200, 7 },
+    { "ldof2", 1200, 7 },
+    { "ldof3", 1800, 7 },
+    { "ldok6", 1800, 7 },
+    { "smpd4", 876,  0 },
+    { "smpf5", 876,  0 },
+    { "smpg3", 1866, 7 },
+    { "smpi7", 1316, 0 },
+  };
+
+  mPcieUp = FALSE;
+  LogPrint ("\r\n=== [1B] PCIe0 / WCN7860 (17CB:110E) Bring-Up ===\r\n");
+
+  if (!EFI_ERROR (OpenOwnRoot (ImageHandle, &Root)) && (Root != NULL)) {
+    if (!EFI_ERROR (Root->Open (Root, &WoaDir, L"EFI\\bixi-woa", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+        (WoaDir != NULL))
     {
-      return Tbl;
+      if (!EFI_ERROR (WoaDir->Open (WoaDir, &Flag, L"no_pcie", EFI_FILE_MODE_READ, 0)) && (Flag != NULL)) {
+        Flag->Close (Flag);
+        LogPrint ("  [SKIP] \\EFI\\bixi-woa\\no_pcie flag present; skipping PCIe0 bring-up.\r\n");
+        WoaDir->Close (WoaDir);
+        Root->Close (Root);
+        return;
+      }
+      if (!EFI_ERROR (WoaDir->Open (WoaDir, &Flag, L"pcie_in_progress", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+          (Flag != NULL))
+      {
+        Flag->Delete (Flag);
+        LogPrint ("  [GUARD] Previous boot aborted inside PCIe0 bring-up! Skipping PCIe0 this boot for safety.\r\n");
+        WoaDir->Close (WoaDir);
+        Root->Close (Root);
+        return;
+      }
+      {
+        UINT8  Mark = '1';
+        WriteFileBuffer (WoaDir, L"pcie_in_progress", &Mark, 1);
+      }
     }
   }
-  return NULL;
+
+  if (EFI_ERROR (BixiMapMmio (0x00100000ULL, 0x00200000ULL)) ||
+      EFI_ERROR (BixiMapMmio (0x01C00000ULL, 0x00010000ULL)) ||
+      EFI_ERROR (BixiMapMmio (0x0F100000ULL, 0x00200000ULL)) ||
+      EFI_ERROR (BixiMapMmio (0x16520000ULL, 0x00010000ULL)) ||
+      EFI_ERROR (BixiMapMmio (0x40000000ULL, 0x00200000ULL)))
+  {
+    LogPrint ("  [WARN] BixiMapMmio failed; skipping PCIe0 bring-up.\r\n");
+    goto Cleanup;
+  }
+
+  // Dynamic AOP cmd-db lookup for bixi's verified 9 WCN7860/PCIe0 rails (ZERO smpd1!)
+  for (i = 0; i < ARRAY_SIZE (kBixiRails); i++) {
+    UINT32  Addr = BixiCmdDbLookup (kBixiRails[i].Name);
+    if (Addr == 0) {
+      LogPrint ("  [WARN] cmd-db rail '%a' not found; aborting PCIe0.\r\n", kBixiRails[i].Name);
+      goto Cleanup;
+    }
+    if (!BixiRpmhWrite (Addr, kBixiRails[i].Mv) || !BixiRpmhWrite (Addr + 4U, 1U)) {
+      LogPrint ("  [WARN] RPMh vote failed on %a @0x%05x.\r\n", kBixiRails[i].Name, Addr);
+      goto Cleanup;
+    }
+    if (kBixiRails[i].Mode != 0) {
+      (VOID)BixiRpmhWrite (Addr + 8U, kBixiRails[i].Mode);
+    }
+    gBS->Stall (2000);
+  }
+
+  // Enable RF_CLK1 (clka1) write-only (+4 = 1)
+  ClkAddr = BixiCmdDbLookup ("clka1");
+  if (ClkAddr != 0) {
+    (VOID)BixiRpmhWrite (ClkAddr + 4U, 1U);
+    gBS->Stall (2000);
+  }
+  LogPrint ("  [OK] 9 bixi WCN7860 rails + clka1 voted via live cmd-db @0x%lx (clka1=0x%05x)\r\n",
+            BIXI_CMD_DB_PA, ClkAddr);
+
+  // bixi verified WCN7860 GPIOs (bixi_live.dts + bixi-ios v0.5.7)
+  BixiGpioOut (102, FALSE);                                      // PERST# LOW
+  MmioWrite32 ((UINTN)BIXI_TLMM_GPIO_CFG_ADDR (104), 0x003U);    // WAKE input pull-up
+  MmioWrite32 ((UINTN)BIXI_TLMM_GPIO_CFG_ADDR (18), 0x004U);     // WCN_SW_CTRL func1
+  MmioWrite32 ((UINTN)BIXI_TLMM_GPIO_CFG_ADDR (19), 0x004U);     // WCN_SW func1
+  MmioWrite32 ((UINTN)BIXI_TLMM_GPIO_CFG_ADDR (202), 0x041U);    // WLAN_HOST_SOL pd 4mA
+  BixiGpioOut (16, FALSE);                                       // WLAN_EN LOW
+  gBS->Stall (400000);
+  BixiGpioOut (16, TRUE);                                        // WLAN_EN HIGH
+  gBS->Stall (100000);
+
+  // Run bixi-tuned PCIe0 GCC + PHY (128 bixi_live.dts entries) + LTSSM + iATU + PARF SID 0x1401
+  for (i = 0; i < ARRAY_SIZE (mBixiPcieSeq); i++) {
+    UINT32  Op = mBixiPcieSeq[i].Op;
+    UINT32  A  = mBixiPcieSeq[i].Addr;
+    UINT32  V  = mBixiPcieSeq[i].Val;
+    if (Op == 0) {
+      MmioWrite32 (A, V);
+    } else if (Op == 1) {
+      gBS->Stall (V);
+    } else if (Op == 2) {
+      MmioOr32 (A, V);
+    } else if (Op == 3) {
+      MmioAnd32 (A, ~V);
+    }
+  }
+
+  for (i = 0; i < 100; i++) {
+    Link = MmioRead32 (BIXI_PCIE0_DBI + 0x72C);
+    if ((Link & BIT4) != 0) {
+      break;
+    }
+    gBS->Stall (10000);
+  }
+  if ((Link & BIT4) != 0) {
+    EpId = MmioRead32 (0x40100000U);
+    mPcieUp = (EpId == 0x110E17CBU);
+    LogPrint ("  [%a] PCIe0 link=0x%08x Bus1:0.0 ID=0x%08x Class=0x%08x\r\n",
+              mPcieUp ? "OK" : "WARN", Link, EpId, MmioRead32 (0x40100008U));
+  } else {
+    LogPrint ("  [WARN] PCIe0 link did not train (link=0x%08x phy=0x%08x ltssm=0x%08x)\r\n",
+              Link, MmioRead32 (0x01C06414U), MmioRead32 (0x01C001B0U));
+  }
+
+Cleanup:
+  if (WoaDir != NULL) {
+    if (!EFI_ERROR (WoaDir->Open (WoaDir, &Flag, L"pcie_in_progress", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+        (Flag != NULL))
+    {
+      Flag->Delete (Flag);
+    }
+    WoaDir->Close (WoaDir);
+  }
+  if (Root != NULL) {
+    Root->Close (Root);
+  }
+}
+
+STATIC
+BOOLEAN
+PatchDsdtPcieFlag (
+  IN OUT UINT8  *Aml,
+  IN     UINTN  Len,
+  IN     UINT32 NewVal
+  )
+{
+  UINTN  i;
+  for (i = 36; i + 10 <= Len; i++) {
+    if ((Aml[i] == 0x08) && (Aml[i + 1] == 'P') && (Aml[i + 2] == 'C') &&
+        (Aml[i + 3] == 'I') && (Aml[i + 4] == 'E') && (Aml[i + 5] == 0x0C))
+    {
+      WriteUnaligned32 ((UINT32 *)(Aml + i + 6), NewVal);
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 STATIC
@@ -871,17 +1099,18 @@ InstallBixiAcpiTables (
 {
   EFI_STATUS                                    Status;
   EFI_PHYSICAL_ADDRESS                          PoolPhys = 0xFFFFFFFFULL;
+  EFI_PHYSICAL_ADDRESS                          V2mFrame = 0xFFFFF000ULL;
   UINT8                                         *Cursor;
   EFI_ACPI_DESCRIPTION_HEADER                   *Dsdt;
   EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE     *Fadt;
   EFI_ACPI_DESCRIPTION_HEADER                   *Madt;
   EFI_ACPI_DESCRIPTION_HEADER                   *Gtdt;
   EFI_ACPI_DESCRIPTION_HEADER                   *Pptt;
-  EFI_ACPI_DESCRIPTION_HEADER                   *Mcfg      = NULL;
-  CONST EFI_ACPI_DESCRIPTION_HEADER             *StockMcfg = NULL;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Mcfg = NULL;
   BIXI_XSDT                                     *Xsdt;
   EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
   UINTN                                         EntryCount = 0;
+  BOOLEAN                                       V2mAdded   = FALSE;
 
   LogPrint ("\r\n=== [2] Installing Clean SM8750 / bixi Windows ACPI ===\r\n");
 
@@ -899,9 +1128,14 @@ InstallBixiAcpiTables (
   ZeroMem ((VOID *)(UINTN)PoolPhys, ACPI_POOL_PAGES * 4096);
   Cursor = (UINT8 *)(UINTN)PoolPhys;
 
-  // 1. DSDT (with platform _OSC + ACPI000C + UFS0 QCOM24A5 + TP00 BIXI3910)
+  // 1. DSDT (UFS0 + TP00 + BAT0 + BTH0 + GPU0 + gated PCI0/WIF0)
   Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
   CopyMem (Dsdt, gBixiDsdtAml, sizeof (gBixiDsdtAml));
+  if (mPcieUp) {
+    if (PatchDsdtPcieFlag ((UINT8 *)Dsdt, Dsdt->Length, 0x10000001U)) {
+      LogPrint ("  [OK] Patched DSDT PCIE=0x10000001 (PCI0 Bus1 + WIF0 BIXI7861 enabled)\r\n");
+    }
+  }
   FixAcpiHeaderChecksum (Dsdt);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiDsdtAml), 64);
 
@@ -915,11 +1149,47 @@ InstallBixiAcpiTables (
   FixAcpiHeaderChecksum (&Fadt->Header);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiFadtAcpi), 64);
 
-  // 3. MADT (708 bytes, 8-core Oryon V2 GICv3, NO Gunyah-trapped GIC ITS)
+  // 3. MADT (708 bytes base, 8-core Oryon V2 GICv3, NO Gunyah-trapped GIC ITS;
+  //    when PCIe0 is up, append 24-byte GIC MSI Frame Type 13 for DesignWare iMSI-RX INTID 178)
   Madt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
   CopyMem (Madt, gBixiMadtAcpi, sizeof (gBixiMadtAcpi));
+  if (mPcieUp) {
+    Status = gBS->AllocatePages (AllocateMaxAddress, EfiACPIMemoryNVS, 1, &V2mFrame);
+    if (!EFI_ERROR (Status) && (V2mFrame != 0) && (V2mFrame <= 0xFFFFF000ULL)) {
+      UINT8   *E   = ((UINT8 *)Madt) + Madt->Length;
+      UINT32  Bank = BIXI_V2M_INTID / 32U;
+      UINT32  Bit  = BIXI_V2M_INTID % 32U;
+      UINT32  Ctl  = (UINT32)BIXI_PCIE0_DBI + 0x828U + Bank * 12U;
+
+      ZeroMem ((VOID *)(UINTN)V2mFrame, EFI_PAGE_SIZE);
+      *(volatile UINT32 *)(UINTN)(V2mFrame + 0x008ULL) = (BIXI_V2M_INTID << 16) | 1U;
+
+      ZeroMem (E, 24);
+      E[0] = 13;                                                 // GIC MSI Frame
+      E[1] = 24;
+      WriteUnaligned32 ((UINT32 *)(E + 4), 0U);                  // Frame ID
+      WriteUnaligned32 ((UINT32 *)(E + 8), (UINT32)V2mFrame);    // Physical base low
+      WriteUnaligned32 ((UINT32 *)(E + 12), 0U);                 // Physical base high
+      WriteUnaligned32 ((UINT32 *)(E + 16), 1U);                 // Flags: SPI count/base override
+      E[20] = 1;                                                 // SPI count
+      E[21] = 0;
+      E[22] = (UINT8)(BIXI_V2M_INTID & 0xFFU);                   // SPI base (INTID 178)
+      E[23] = (UINT8)(BIXI_V2M_INTID >> 8);
+      Madt->Length += 24U;
+
+      // Program PCIe0 DesignWare iMSI-RX to catch MSI writes to V2mFrame + 0x40
+      MmioWrite32 (BIXI_PCIE0_DBI + 0x820U, (UINT32)V2mFrame + 0x40U);
+      MmioWrite32 (BIXI_PCIE0_DBI + 0x824U, 0U);
+      MmioWrite32 (Ctl + 4U, ~(1U << Bit));
+      MmioWrite32 (Ctl + 8U, 0xFFFFFFFFU);
+      MmioWrite32 (Ctl + 0U, 1U << Bit);
+      V2mAdded = TRUE;
+      LogPrint ("  [OK] MADT GICv2m MSI frame @0x%08lx (INTID %u) + iMSI-RX armed\r\n",
+                (UINT64)V2mFrame, BIXI_V2M_INTID);
+    }
+  }
   FixAcpiHeaderChecksum (Madt);
-  Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiMadtAcpi), 64);
+  Cursor = (UINT8 *)ALIGN_POINTER (Cursor + Madt->Length, 64);
 
   // 4. GTDT (104 bytes, aligned with stock bixi 05_GTDT.bin flags=0x4)
   Gtdt = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
@@ -933,15 +1203,28 @@ InstallBixiAcpiTables (
   FixAcpiHeaderChecksum (Pptt);
   Cursor = (UINT8 *)ALIGN_POINTER (Cursor + sizeof (gBixiPpttAcpi), 64);
 
-  // 5b. Safe stock MCFG passthrough (156 B, 7 PCIe ECAM segments incl. Seg0 0x700000000).
+  // 5b. Clean 60-byte MCFG (ECAM 0x40000000, Seg 0, Bus 1..1) when PCIe0 is up.
   //     NOTE: Stock APIC (GIC_ITS) and CSRT/IORT are intentionally EXCLUDED so ntoskrnl
   //     does not trap on ITS or disturb apps_smmu CB0 (UFS SID 0x60) & CB2 (SimpleFB).
-  StockMcfg = FindStockAcpiTable (mOrigAcpi20, SIGNATURE_32 ('M', 'C', 'F', 'G'));
-  if ((StockMcfg != NULL) && (StockMcfg->Length >= 44) && (StockMcfg->Length <= 1024)) {
-    Mcfg = (EFI_ACPI_DESCRIPTION_HEADER *)Cursor;
-    CopyMem (Mcfg, StockMcfg, StockMcfg->Length);
+  if (mPcieUp && V2mAdded) {
+    UINT8  *M = Cursor;
+    ZeroMem (M, 60);
+    Mcfg = (EFI_ACPI_DESCRIPTION_HEADER *)M;
+    Mcfg->Signature       = SIGNATURE_32 ('M', 'C', 'F', 'G');
+    Mcfg->Length          = 60U;
+    Mcfg->Revision        = 1;
+    CopyMem (Mcfg->OemId, "XIAOMI", 6);
+    Mcfg->OemTableId      = SIGNATURE_64 ('B', 'I', 'X', 'I', '8', '7', '5', '0');
+    Mcfg->OemRevision     = 0x20270102;
+    Mcfg->CreatorId       = SIGNATURE_32 ('B', 'I', 'X', 'I');
+    Mcfg->CreatorRevision = 2;
+    // Entry 0 at offset 44: BaseAddress=0x40000000, Segment=0, StartBus=1, EndBus=1
+    WriteUnaligned64 ((UINT64 *)(M + 44), 0x0000000040000000ULL);
+    WriteUnaligned16 ((UINT16 *)(M + 52), 0U);
+    M[54] = 1;
+    M[55] = 1;
     FixAcpiHeaderChecksum (Mcfg);
-    Cursor = (UINT8 *)ALIGN_POINTER (Cursor + StockMcfg->Length, 64);
+    Cursor = (UINT8 *)ALIGN_POINTER (Cursor + 60U, 64);
   }
 
   // 6. XSDT
@@ -950,7 +1233,7 @@ InstallBixiAcpiTables (
   Xsdt->Header.Revision        = EFI_ACPI_6_4_EXTENDED_SYSTEM_DESCRIPTION_TABLE_REVISION;
   CopyMem (Xsdt->Header.OemId, "XIAOMI", 6);
   Xsdt->Header.OemTableId      = SIGNATURE_64 ('B', 'I', 'X', 'I', '8', '7', '5', '0');
-  Xsdt->Header.OemRevision     = 0x20270101;
+  Xsdt->Header.OemRevision     = 0x20270102;
   Xsdt->Header.CreatorId       = SIGNATURE_32 ('B', 'I', 'X', 'I');
   Xsdt->Header.CreatorRevision = 2;
   Xsdt->Entry[EntryCount++]    = (UINT64)(UINTN)Fadt;
@@ -1005,9 +1288,9 @@ InstallBixiAcpiTables (
 
   LogPrint ("  [OK] Installed clean RSDP @0x%08lx -> XSDT @0x%08lx (%u entries)\r\n",
             (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt, (UINT32)EntryCount);
-  LogPrint ("       DSDT=%u B (UFS0=QCOM24A5) | FACP=%u B | APIC=%u B (no ITS) | GTDT=%u B (0x4) | PPTT=%u B | MCFG=%u B\r\n",
-            Dsdt->Length, Fadt->Header.Length, Madt->Length, Gtdt->Length, Pptt->Length,
-            (Mcfg != NULL) ? Mcfg->Length : 0U);
+  LogPrint ("       DSDT=%u B | FACP=%u B | APIC=%u B (%a) | GTDT=%u B (0x4) | PPTT=%u B | MCFG=%u B\r\n",
+            Dsdt->Length, Fadt->Header.Length, Madt->Length, V2mAdded ? "+GICv2m" : "no ITS",
+            Gtdt->Length, Pptt->Length, (Mcfg != NULL) ? Mcfg->Length : 0U);
   LogPrint ("       SMMU Guard: CSRT/IORT omitted -> apps_smmu SID 0x60 (UFS) & MDSS 1:1 DMA preserved\r\n");
   return EFI_SUCCESS;
 }
@@ -1627,6 +1910,9 @@ UefiMain (
 
   // 1. Backup stock QCOM ACPI tables once
   BackupStockAcpiOnce (ImageHandle);
+
+  // 1B. Bring up PCIe0 + WCN7860 (17CB:110E) with crash-guard & dynamic cmd-db rails
+  BixiPcie0BringUp (ImageHandle);
 
   // 2. Replace UEFI ACPI 2.0 tables with clean SM8750/bixi tables
   Status = InstallBixiAcpiTables ();

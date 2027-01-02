@@ -1,0 +1,61 @@
+; BixiBt.inf: Xiaomi MIX Flip 2 (bixi / SM8750-AB) WCN7860 Bluetooth 5.4 UART Transport Bus
+; Child PDO BIXIBT\BTHMINI -> MS_BTHX_BTHMINI -> Windows inbox bthmini.sys / bthport.sys
+; SPDX-License-Identifier: MIT
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+DriverVer   = 01/02/2027,0.5.0.0
+CatalogFile = BixiBt.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = Bixi, NTarm64
+
+[Bixi.NTarm64]
+%Desc% = BixiBt.Inst, ACPI\BIXI7860
+%Desc% = BixiBt.Inst, root\bixibt
+
+[BixiBt.Inst.NTarm64]
+CopyFiles = BixiBt.Files
+
+[BixiBt.Inst.NTarm64.Services]
+AddService = BixiBt, 0x00000002, BixiBt.Service
+
+[BixiBt.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\BixiBt.sys
+AddReg        = BixiBt.Params
+
+[BixiBt.Params]
+HKR,Parameters,Mode,0x00010001,3
+HKR,Parameters,BtEnCycle,0x00010001,1
+HKR,Parameters,StartDelayMs,0x00010001,2000
+HKR,Parameters,FwDir,0x00000000,"\??\C:\BixiFw\bt\"
+
+[BixiBt.Inst.NTarm64.Wdf]
+KmdfService = BixiBt, BixiBt.Kmdf
+
+[BixiBt.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+BixiBt.sys = 1
+
+[DestinationDirs]
+BixiBt.Files = 13
+
+[BixiBt.Files]
+BixiBt.sys
+
+[Strings]
+Mfg  = "bixi-woa Open Source Project"
+Desc = "Xiaomi MIX Flip 2 WCN7860 Bluetooth 5.4 UART Bus"
+Disk = "bixi-woa Bluetooth Driver"

@@ -88,15 +88,49 @@ jobs:
           restore-keys: |
             bixi-woa-arm64-static-u2404-
 
+      - name: Restore cached Microsoft NuGet ARM64 WDK/SDK
+        uses: actions/cache@v4
+        with:
+          path: .work/wdk_nuget
+          key: bixi-woa-wdk-26100-u2404-${{ hashFiles('tools/fetch_wdk_nuget.py') }}
+          restore-keys: |
+            bixi-woa-wdk-26100-u2404-
+
+      - name: Restore cached llvm-mingw & upstream GPU UMD sources/binaries
+        uses: actions/cache@v4
+        with:
+          path: .work/gpu_umd_cache
+          key: bixi-woa-gpu-umd-20270102-u2404-${{ hashFiles('tools/build_bixi_gpu_umd.py') }}
+          restore-keys: |
+            bixi-woa-gpu-umd-20270102-u2404-
+
       - name: Build BixiWoaLoader.efi (EDK2 AArch64 RELEASE)
         run: python3 tools/build_loader_edk2.py
 
-      - name: Build & Authenticode-sign ARM64 Windows kernel drivers
+      - name: Fetch Microsoft NuGet ARM64 WDK/SDK & build bixi 1224x2912 GPU UMD DLLs
+        run: |
+          python3 tools/fetch_wdk_nuget.py
+          python3 tools/build_bixi_gpu_umd.py
+
+      - name: Build & Authenticode-sign ARM64 Windows kernel drivers (Stage 3A/3B + Stage 3C)
         run: |
           python3 tools/build_win_driver.py --driver bixi-touch-s3910 --name BixiTouchS3910 --hwid 'ACPI\BIXI3910'
           python3 tools/build_win_driver.py --driver bixi-battery     --name BixiBattery    --hwid 'ACPI\BIXI2756'
           python3 tools/build_win_driver.py --driver bixi-ufs-adapt   --name BixiUfsAdapt   --hwid 'ROOT\BIXIUFSADAPT'
           python3 tools/build_win_driver.py --driver bixi-esp-fix     --name BixiEspFix     --hwid 'ROOT\BIXIESPFIX'
+
+          python3 tools/build_wdk_driver.py --driver bixi-bt    --name BixiBt    --mode kmdf   --hwid 'ACPI\BIXI7860' --hwid 'root\bixibt'
+          python3 tools/build_wdk_driver.py --driver bixi-peach --name BixiPeach --mode kmdf   --lib cng.lib --hwid 'PCI\VEN_17CB&DEV_110E'
+          python3 tools/build_wdk_driver.py --driver bixi-wifi  --name BixiWifi  --mode wificx --no-reloc-anchor --hwid 'ACPI\BIXI7861' --hwid 'root\bixiwifi'
+          python3 tools/build_wdk_driver.py --driver bixi-gpu   --name BixiGpu   --mode wdm    --no-inf
+          python3 tools/build_wdk_driver.py --driver bixi-disp  --name BixiDisp  --mode wddm   --hwid 'ACPI\BIXI0830' \
+            --extra-file .work/gpu_umd_out/nxd3d.dll \
+            --extra-file .work/gpu_umd_out/nxd3d32.dll \
+            --extra-file .work/gpu_umd_out/nxvk.dll \
+            --extra-file .work/gpu_umd_out/nxvk64.dll \
+            --extra-file .work/gpu_umd_out/nxvk32.dll \
+            --extra-file .work/gpu_umd_out/nxgl.dll \
+            --extra-file .work/gpu_umd_out/nxgl32.dll
 
       - name: Build static ARM64 on-phone deployment utilities
         run: bash tools/build_phone_tools.sh out/phone_tools
@@ -288,25 +322,44 @@ jobs:
           cp -f tools/win11/SetupComplete.cmd dist/
           cp -f tools/win11/BixiFinishOobe.cmd dist/
           cp -f tools/win11/BixiStage3BSetup.cmd dist/
+          cp -f tools/win11/BixiStage3CSetup.cmd dist/
           cp -f tools/win11/unattend_template.xml dist/
           cp -f tools/collect_woa_logs_phone.sh dist/
           cp -f tools/resume_win11_phone.sh dist/
+          cp -f NOTICES.md dist/
+          cp -f .work/gpu_umd_out/bixi-nxd3d-source.tar.xz dist/
+
+          # Pack Stage 3C driver + UMD + Vulkan ICD bundle
+          rm -rf .work/stage3c_pkg
+          mkdir -p .work/stage3c_pkg/BixiBt .work/stage3c_pkg/BixiPeach .work/stage3c_pkg/BixiWifi \
+                   .work/stage3c_pkg/BixiGpu .work/stage3c_pkg/BixiDisp .work/stage3c_pkg/vk_icd/licences
+          cp -f .work/driver_build/BixiBt/BixiBt.{sys,inf,cat}             .work/stage3c_pkg/BixiBt/
+          cp -f .work/driver_build/BixiPeach/BixiPeach.{sys,inf,cat}       .work/stage3c_pkg/BixiPeach/
+          cp -f .work/driver_build/BixiWifi/BixiWifi.{sys,inf,cat}         .work/stage3c_pkg/BixiWifi/
+          cp -f .work/driver_build/BixiGpu/BixiGpu.sys                     .work/stage3c_pkg/BixiGpu/
+          cp -f .work/driver_build/BixiDisp/BixiDisp.{sys,inf,cat}         .work/stage3c_pkg/BixiDisp/
+          cp -f .work/driver_build/BixiDisp/{nxd3d,nxd3d32,nxvk,nxvk64,nxvk32,nxgl,nxgl32}.dll .work/stage3c_pkg/BixiDisp/
+          cp -f .work/gpu_umd_out/{nxicd,nxicd32,nxvk,nxvk64,nxvk32}.dll   .work/stage3c_pkg/vk_icd/
+          cp -f .work/gpu_umd_out/licences/*.txt                           .work/stage3c_pkg/vk_icd/licences/
+          cp -f NOTICES.md                                                 .work/stage3c_pkg/vk_icd/licences/NOTICES.bixi-woa.md
+          tar -czf dist/bixi-stage3c-drivers.tar.gz -C .work/stage3c_pkg .
 
           ROOT_THUMB="$(tr -d ' \r\n' < dist/bixi_root_ca.sha1)"
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"
           sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/probe_ufs_winpe_phone.sh > dist/probe_ufs_winpe_phone.sh
           sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/install_win11_phone.sh   > dist/install_win11_phone.sh
           sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/update_stage3b_phone.sh  > dist/update_stage3b_phone.sh
+          sed -e "s/__CI_ROOT_THUMB__/${ROOT_THUMB}/g" -e "s/__CI_CERT_THUMB__/${CERT_THUMB}/g" tools/update_stage3c_phone.sh  > dist/update_stage3c_phone.sh
           chmod 0755 dist/*.sh
 
           (cd dist && rm -f SHA256SUMS.txt && sha256sum * | sort -k2 > ../.work/SHA256SUMS.txt)
           mv -f .work/SHA256SUMS.txt dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
-      - name: Upload Stage 3B build artifacts
+      - name: Upload Stage 3C build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-woa-stage3b-bundle
+          name: bixi-woa-stage3c-bundle
           path: dist/*
           retention-days: 30
 
@@ -324,18 +377,19 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3B: 原生 Win11 10 指多点手势 + 双电芯 TI BQ27Z561 电量计 + 外屏自动息屏
+          ## bixi-woa ${REL_TAG} — Stage 3C: Adreno 830 GPU (WDDM/D3D/Vulkan/GL) + WCN7860 蓝牙 5.4 + WCN7860 Wi-Fi
 
-          全部二进制资产均由 GitHub Actions (\`ubuntu-24.04\`) 从开源代码自动构建、PE32+ 审计并签名，不含任何高通/小米闭源固件或微软私有二进制：
+          全部开源驱动与加载器均由 GitHub Actions (\`ubuntu-24.04\`) 从公开源码自动编译、PE32+ 审计并签名，**不含任何高通/小米闭源固件**（本机原厂固件由手机端脚本 \`update_stage3c_phone.sh\` 直接从本机 Android 分区只读提取至 \`C:\\BixiFw\\\`）：
 
-          - **\`BixiTouchS3910.sys\` v0.4.0 (原生 Windows 11 10 指多点触摸屏升级)**:
-            - 从绝对坐标鼠标模式升级为标准 HID Touch Digitizer (\`UsagePage 0x0D / Usage 0x04\`)，内置真机内屏物理尺寸（\`67.5 mm × 160.6 mm\`）、\`Scan Time\`（\`100 µs\` 硬件计时）、\`Contact Count Maximum = 10\` 与官方 \`THQA\` 认证 Feature Report。
-            - 全面解锁 Windows 11 原生单指滚动、边缘滑出任务栏/开始菜单/通知中心、双指捏合缩放、三指手势、长按右键以及触摸键盘自动弹出，支持最高 10 指同时触控（2 ms 低延迟轮询）。
-          - **\`BixiBattery.sys\` v0.4.0 + \`ACPI\\BIXI2756\` (洁净室双电芯 TI BQ27Z561 电量计)**:
-            - 纯开漏 TLMM GPIO Bit-Bang I2C（主电芯 \`3900 mAh\` GPIO 52/53 + 副电芯 \`1265 mAh\` GPIO 56/57，\`@0x55\`，含时钟延展等待与 9 脉冲总线恢复），零 ADSP/GLink 依赖。
-            - 标准 Windows \`BATTC.SYS\` 电池微类驱动，在任务栏与“设置 > 电源和电池”实时显示合并后总电量百分比、充放电状态、\`mWh\` 容量、电压、功率与温度，具备严格防误关机保护。
-          - **\`BixiWoaLoader.efi\`**: 保留真机已验证的外屏 OLED 硬件复位息屏防烧屏（\`TLMM GPIO 110\`）与内存态 \`BixiRtVarDxe\`，并在 DSDT 新增非冲突 \`ACPI\\BIXI2756\` 节点。
-          - **3 秒免重装一键升级脚本 (\`update_stage3b_phone.sh\`)**: 手机端直接热更新驱动、离线回放注册表日志并静默挂入一次性 \`LocalSystem\` 服务自动绑定 \`BixiBattery\`，零重装、零 UAC 弹窗、全程守护 \`BixiBootMenu.efi\`。
+          - **Adreno 830 GPU + WDDM 1.3 加速 (\`BixiGpu.sys\` + \`BixiDisp.sys\` + \`nxd3d\` / Turnip / Zink)**:
+            - **\`BixiGpu.sys\`**（GPL-2.0，\`Stage=12\` 按需启动）：动态加载 \`C:\\BixiFw\\gpu\\gen80000_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}\`（含动态 ELF32 MDT 解析器加载 \`ZAP\` 至 \`0x9B09A000\`），按 \`bixi_live.dts\` 精确校验 System RAM 边界（排除 \`adspslpi\`/\`tz_merged\`/\`oem_vm\`/\`SimpleFB\`）。
+            - **\`BixiDisp.sys\`**（MIT）+ **bixi \`1224×2912\` 专用 \`nxd3d.dll\` (ARM64X) / \`nxd3d32.dll\` (x86)**（AGPL-3.0，附完整修改后源码包 \`bixi-nxd3d-source.tar.xz\`）+ Mesa Turnip Vulkan 1.4 (\`nxicd\`/\`nxvk\`) + Zink OpenGL 4.6 (\`nxgl\`)。内置 \`Tries >= 2\` 熔断器与 DPU 参数校验，异常时自动回退 Microsoft Basic Display Driver。
+          - **WCN7860 蓝牙 5.4 (\`BixiBt.sys\`, \`ACPI\\BIXI7860\`)**:
+            - 适配 \`bixi\` \`gngbtfw20.mbn\` (\`ELF_TYPE_PATCH\`) + \`gngbtnv20.*\`、3.2 Mbps (\`Tag 17 no-ibs\`) + \`Tag 27 no-deep-sleep\`、冷启动 \`PM8550VE_F SID5 GPIO3 (PPID 0x58A)\` 上电，对接 Windows 原生 \`bthmini.sys\`。
+          - **WCN7860 Wi-Fi 2.4/5 GHz (\`BixiWoaLoader.efi\` PCIe0 + \`BixiPeach.sys\` + \`BixiWifi.sys\`)**:
+            - \`BixiWoaLoader.efi\` 通过 \`cmd-db\` 动态解析 \`bixi\` 9 路供电、执行 \`bixi_live.dts\` 128 项 PCIe0 PHY 序列、写入 \`MCFG\` 与 \`MADT GIC MSI Frame (INTID 178)\`、带 \`pcie_in_progress\` 防重启保护并保持外屏 \`GPIO 110\` 息屏。
+            - \`BixiPeach.sys\` (KMDF 1.33, \`17CB:110E\`) + \`BixiWifi.sys\` (WiFiCx 1.0 + NetAdapterCx 2.1, \`ACPI\\BIXI7861\`) 原生接入 Windows 11 Wi-Fi 设置面板；安装脚本同时锁定 SM8750 Gunyah IRQ 路由 (\`Mode=4\`) 防止丢中断。
+          - **5 秒免重装一键升级 (\`update_stage3c_phone.sh\`)**: 零重装、离线备份与 \`HvCheckHive\` 校验、零修改 \`SOFTWARE\`、全程守护 \`BixiBootMenu.efi\` SHA-256。
           EOF
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
@@ -344,6 +398,6 @@ jobs:
           else
             gh release create "${REL_TAG}" dist/* \
               --prerelease \
-              --title "${REL_TAG}: 10-Point Native Multi-Touch & Dual-Cell BQ27Z561 Battery" \
+              --title "${REL_TAG}: Adreno 830 GPU (WDDM/D3D/Vulkan/GL) + WCN7860 BT 5.4 & Wi-Fi" \
               --notes-file "${NOTES_FILE}"
           fi

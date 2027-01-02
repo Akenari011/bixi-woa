@@ -1,0 +1,69 @@
+; BixiDisp.inf: Xiaomi MIX Flip 2 (bixi / SM8750-AB) Adreno 830 WDDM Display Driver
+; Adapted from devnotcc/nx789j-woa drivers/nxdisp/nxdisp.inf (MIT).
+; SPDX-License-Identifier: MIT
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%P%
+CatalogFile=BixiDisp.cat
+DriverVer=01/02/2027,2.5.0.0
+PnpLockdown=1
+[DestinationDirs]
+DefaultDestDir=13
+[SourceDisksNames]
+1=%D%
+[SourceDisksFiles]
+BixiDisp.sys=1
+nxd3d.dll=1
+nxvk.dll=1
+nxvk64.dll=1
+nxgl.dll=1
+nxd3d32.dll=1
+nxvk32.dll=1
+nxgl32.dll=1
+[Manufacturer]
+%P%=M,NTarm64.10.0...22000
+[M.NTarm64.10.0...22000]
+%D%=I,ACPI\BIXI0830
+[I]
+FeatureScore=F9
+CopyFiles=F
+AddReg=R
+[F]
+BixiDisp.sys
+nxd3d.dll
+nxvk.dll
+nxvk64.dll
+nxgl.dll
+nxd3d32.dll
+nxvk32.dll
+nxgl32.dll
+[R]
+HKR,,UserModeDriverName,0x00010000,"%13%\nxd3d.dll","%13%\nxd3d.dll","%13%\nxd3d.dll"
+HKR,,UserModeDriverNameWow,0x00010000,"%13%\nxd3d32.dll","%13%\nxd3d32.dll","%13%\nxd3d32.dll"
+HKR,,InstalledDisplayDrivers,0x00010000,nxd3d
+HKR,,OpenGLDriverName,0x00010000,"%13%\nxgl.dll"
+HKR,,OpenGLVersion,0x00010001,1
+HKR,,OpenGLFlags,0x00010001,1
+HKR,,OpenGLDriverNameWow,0x00010000,"%13%\nxgl32.dll"
+HKR,,OpenGLVersionWow,0x00010001,1
+HKR,,OpenGLFlagsWow,0x00010001,1
+HKR,,VgaCompatible,0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager",SystemPartitionCommitLimitPercentage,0x00010001,30
+[I.Services]
+AddService=BixiDisp,2,S
+[S]
+DisplayName=%D%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%13%\BixiDisp.sys
+AddReg=S.Params
+[S.Params]
+HKR,Parameters,Mode,0x00010001,2
+HKR,Parameters,Boot,0x00010001,1
+HKR,Parameters,Hz,0x00010001,60
+[Strings]
+P="bixi-woa Open Source Project"
+D="Qualcomm Adreno 830 (Xiaomi MIX Flip 2)"
