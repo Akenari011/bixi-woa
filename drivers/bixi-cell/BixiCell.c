@@ -169,13 +169,17 @@ typedef struct _BCELL_DEVICE {
     KEVENT                    WorkerEvent;
     volatile LONG             Stopping;
 
-    /* MBIM command / response rings & multi-fragment command reassembly */
+    /* MBIM command / priority response / indication rings & fragment reassembly */
     BCELL_MBIM_CMD           *CmdRing;
     ULONG                     CmdHead;
     ULONG                     CmdTail;
-    BCELL_MBIM_RESP          *RespRing;
+    BCELL_MBIM_RESP          *RespRing; /* OPEN_DONE / CLOSE_DONE / COMMAND_DONE (priority) */
     ULONG                     RespHead;
     ULONG                     RespTail;
+    BCELL_MBIM_RESP          *IndRing;  /* INDICATE_STATUS_MSG (unsolicited) */
+    ULONG                     IndHead;
+    ULONG                     IndTail;
+    BOOLEAN                   RespInFlight;
     ULONG                     ReasmLen;
     ULONG                     ReasmExpectedFrags;
     ULONG                     ReasmNextFrag;
@@ -188,6 +192,7 @@ typedef struct _BCELL_DEVICE {
     BOOLEAN                   NotifyReady;
     BOOLEAN                   ForceInitialPush;
     BOOLEAN                   SwRadioOn;
+    BOOLEAN                   PsDetached;
     ULONG                     MaxFragmentSize;
     UCHAR                     SelectedSlot;
     ULONG                     IdleHint;
@@ -238,7 +243,16 @@ typedef struct _BCELL_DEVICE {
     ULONG                     RxTail;
     BCELL_RX_SLOT            *RxRing;
 
-    /* Datapath statistics */
+    /* Non-PII MBIM & datapath statistics */
+    volatile LONG             CmdCount;
+    volatile LONG             CmdDoneCount;
+    volatile LONG             IndCount;
+    volatile LONG             RecvCallbacks;
+    volatile LONG             RespDrops;
+    volatile LONG             ConnectCmds;
+    volatile LONG             IpCfgCmds;
+    WCHAR                     LastCids[120];
+
     volatile LONG             TxPkts;
     volatile LONG             RxPkts;
     volatile LONG             TxDrops;
@@ -656,7 +670,7 @@ CellPacketServiceState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg
 {
     const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[SlotIdx];
     if (CurDataClassOut) *CurDataClassOut = MBIM_DATA_CLASS_NONE;
-    if (!Dev->SwRadioOn || !Cfg->ModemReady || sim->CardState != 1u || sim->RegState != 1u) {
+    if (!Dev->SwRadioOn || Dev->PsDetached || !Cfg->ModemReady || sim->CardState != 1u || sim->RegState != 1u) {
         return 4u; /* MBIMPacketServiceStateDetached */
     }
     if (!Cfg->LinkUp) {
@@ -1194,25 +1208,82 @@ BuildMsSlotInfo(const BIXI_MODEM_NET_CONFIG *Cfg, ULONG SlotIndex, UCHAR *Out)
     return 8u;
 }
 
-/* ---- MBIM Response & Indication Enqueue ---- */
+/* ---- MBIM Non-PII CID Trace & Priority Response / Indication Enqueue ---- */
+static VOID
+CellTraceCid(BCELL_DEVICE *Dev, PCWSTR Tag)
+{
+    SIZE_T curLen = 0, tagLen = 0;
+    if (!Dev || !Tag || !Tag[0]) return;
+    if (!NT_SUCCESS(RtlStringCchLengthW(Dev->LastCids, RTL_NUMBER_OF(Dev->LastCids), &curLen))) curLen = 0;
+    if (!NT_SUCCESS(RtlStringCchLengthW(Tag, 24, &tagLen))) return;
+    if (curLen + tagLen + 2u >= RTL_NUMBER_OF(Dev->LastCids)) {
+        /* Keep trailing half of trace ring so latest CIDs are always visible */
+        SIZE_T cut = curLen / 2u;
+        while (cut < curLen && Dev->LastCids[cut] != L',') cut++;
+        if (cut < curLen && Dev->LastCids[cut] == L',') cut++;
+        if (cut < curLen) {
+            SIZE_T rem = curLen - cut;
+            RtlMoveMemory(Dev->LastCids, Dev->LastCids + cut, (rem + 1u) * sizeof(WCHAR));
+            curLen = rem;
+        } else {
+            Dev->LastCids[0] = L'\0';
+            curLen = 0;
+        }
+    }
+    if (curLen > 0u) {
+        Dev->LastCids[curLen++] = L',';
+    }
+    RtlCopyMemory(Dev->LastCids + curLen, Tag, (tagLen + 1u) * sizeof(WCHAR));
+}
+
 static VOID
 CellQueueMbimResponse(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
 {
+    BOOLEAN isInd;
     BOOLEAN queued = FALSE;
+    BOOLEAN needSignal = FALSE;
 
     if (!Msg || Len < 12u || Len > BCELL_MBIM_RESP_MAX || Dev->Stopping) return;
+    isInd = (Rd32(Msg) == MBIM_INDICATE_STATUS_MSG);
 
     WdfSpinLockAcquire(Dev->MbimLock);
-    if (Dev->RespRing && ((Dev->RespHead + 1u) % BCELL_RESP_SLOTS != Dev->RespTail)) {
-        BCELL_MBIM_RESP *slot = &Dev->RespRing[Dev->RespHead];
-        RtlCopyMemory(slot->Data, Msg, Len);
-        slot->Len = Len;
-        Dev->RespHead = (Dev->RespHead + 1u) % BCELL_RESP_SLOTS;
-        queued = TRUE;
+    if (isInd) {
+        if (Dev->IndRing) {
+            ULONG nextHead = (Dev->IndHead + 1u) % BCELL_RESP_SLOTS;
+            if (nextHead == Dev->IndTail) {
+                /* Overwrite oldest stale indication rather than dropping fresh state */
+                Dev->IndTail = (Dev->IndTail + 1u) % BCELL_RESP_SLOTS;
+                InterlockedIncrement(&Dev->RespDrops);
+            }
+            RtlCopyMemory(Dev->IndRing[Dev->IndHead].Data, Msg, Len);
+            Dev->IndRing[Dev->IndHead].Len = Len;
+            Dev->IndHead = nextHead;
+            queued = TRUE;
+        }
+    } else {
+        if (Dev->RespRing) {
+            ULONG nextHead = (Dev->RespHead + 1u) % BCELL_RESP_SLOTS;
+            if (nextHead != Dev->RespTail) {
+                RtlCopyMemory(Dev->RespRing[Dev->RespHead].Data, Msg, Len);
+                Dev->RespRing[Dev->RespHead].Len = Len;
+                Dev->RespHead = nextHead;
+                queued = TRUE;
+            } else {
+                InterlockedIncrement(&Dev->RespDrops);
+            }
+        }
+    }
+    if (queued && !Dev->RespInFlight) {
+        Dev->RespInFlight = TRUE;
+        needSignal = TRUE;
     }
     WdfSpinLockRelease(Dev->MbimLock);
 
     if (queued) {
+        if (isInd) InterlockedIncrement(&Dev->IndCount);
+        else InterlockedIncrement(&Dev->CmdDoneCount);
+    }
+    if (needSignal) {
         MbbDeviceResponseAvailable(Dev->Device);
     }
 }
@@ -1359,6 +1430,18 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
         break;
 
     case MBIM_CID_PACKET_SERVICE:
+        if (CmdType == 1u && InLen >= 4u) {
+            ULONG act = Rd32(In + 0);
+            if (act == 1u) {
+                Dev->PsDetached       = TRUE;
+                Dev->SessionActive[0] = FALSE;
+            } else {
+                Dev->PsDetached       = FALSE;
+            }
+        }
+        if (!Dev->NotifyReady) {
+            Dev->NotifyReady = TRUE;
+        }
         outLen = BuildPacketService(Dev, &cfg, out);
         break;
 
@@ -1370,6 +1453,9 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
             Dev->SignalInterval = (iv > 0u && iv <= 300u) ? iv : 5u;
             Dev->RssiThreshold  = (rt == 0u) ? 2u : rt;
             Dev->ErrorThreshold = et;
+        }
+        if (!Dev->NotifyReady) {
+            Dev->NotifyReady = TRUE;
         }
         outLen = BuildSignalState(Dev, &cfg, out);
         break;
@@ -1383,6 +1469,7 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
         if (CmdType == 1u && InLen >= 60u) {
             ULONG actCmd = Rd32(In + 4);
             ULONG reqIp  = Rd32(In + 40);
+            InterlockedIncrement(&Dev->ConnectCmds);
             RtlCopyMemory(Dev->SessionCtxType[sid], In + 44, 16u);
             if (actCmd == 0u) {
                 Dev->SessionActive[sid] = FALSE;
@@ -1394,7 +1481,7 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
                 st = MBIM_STATUS_RADIO_POWER_OFF;
             } else if (cfg.Sim[slot].RegState != 1u) {
                 st = MBIM_STATUS_NOT_REGISTERED;
-            } else if (!cfg.LinkUp) {
+            } else if (!cfg.LinkUp || Dev->PsDetached) {
                 st = MBIM_STATUS_PACKET_SERVICE_DETACHED;
             } else {
                 Dev->SessionIpType[0] = (reqIp <= 4u) ? reqIp : 0u;
@@ -1431,6 +1518,7 @@ CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType,
 
     case MBIM_CID_IP_CONFIGURATION: {
         ULONG sid = (InLen >= 4u) ? Rd32(In + 0) : 0u;
+        InterlockedIncrement(&Dev->IpCfgCmds);
         if (sid >= BCELL_MAX_SESSIONS) {
             st = MBIM_STATUS_INVALID_PARAMETERS;
         } else if (!Dev->SessionActive[sid]) {
@@ -1583,6 +1671,7 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
     ULONG msgType, txnId;
 
     if (Len < 12u) return;
+    InterlockedIncrement(&Dev->CmdCount);
     msgType = Rd32(Msg + 0);
     txnId   = Rd32(Msg + 8);
 
@@ -1595,12 +1684,17 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
         Dev->ExVerBcd         = 0x0100u;
         Dev->NotifyReady      = FALSE;
         Dev->ForceInitialPush = FALSE;
+        Dev->PsDetached       = FALSE;
         for (ULONG s = 0; s < BCELL_MAX_SESSIONS; s++) {
             Dev->SessionActive[s] = FALSE;
             Dev->SessionIpType[s] = 0u;
             RtlCopyMemory(Dev->SessionCtxType[s], gUuidContextInternet, 16u);
         }
         CellResetIndicationCache(Dev);
+        WdfSpinLockAcquire(Dev->MbimLock);
+        Dev->IndTail = Dev->IndHead;
+        WdfSpinLockRelease(Dev->MbimLock);
+        CellTraceCid(Dev, L"OPEN");
 
         Wr32(done + 0,  MBIM_OPEN_DONE);
         Wr32(done + 4,  16u);
@@ -1615,6 +1709,10 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
         Dev->MbimOpen    = FALSE;
         Dev->NotifyReady = FALSE;
         for (ULONG s = 0; s < BCELL_MAX_SESSIONS; s++) Dev->SessionActive[s] = FALSE;
+        WdfSpinLockAcquire(Dev->MbimLock);
+        Dev->IndTail = Dev->IndHead;
+        WdfSpinLockRelease(Dev->MbimLock);
+        CellTraceCid(Dev, L"CLOSE");
 
         Wr32(done + 0,  MBIM_CLOSE_DONE);
         Wr32(done + 4,  16u);
@@ -1630,13 +1728,20 @@ CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
         ULONG cmdType = Rd32(Msg + 40);
         ULONG infoLen = Rd32(Msg + 44);
         const UCHAR *info = (infoLen > 0u && 48u + infoLen <= Len) ? (Msg + 48) : NULL;
+        WCHAR tag[16];
         if (!info) infoLen = 0u;
 
         if (RtlEqualMemory(uuid, gUuidBasicConnect, 16u)) {
+            (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"B%u%c", cid, (cmdType == 1u) ? L's' : L'q');
+            CellTraceCid(Dev, tag);
             CellHandleBasicConnect(Dev, txnId, cid, cmdType, info, infoLen);
         } else if (RtlEqualMemory(uuid, gUuidMsBasicConnectExt, 16u)) {
+            (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"E%u%c", cid, (cmdType == 1u) ? L's' : L'q');
+            CellTraceCid(Dev, tag);
             CellHandleMsBasicConnectExt(Dev, txnId, cid, cmdType, info, infoLen);
         } else {
+            (VOID)RtlStringCchPrintfW(tag, RTL_NUMBER_OF(tag), L"U%u%c", cid, (cmdType == 1u) ? L's' : L'q');
+            CellTraceCid(Dev, tag);
             CellSendCommandDone(Dev, txnId, uuid, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0u);
         }
     }
@@ -1770,19 +1875,29 @@ CellPublishDiagTelemetry(BCELL_DEVICE *Dev)
     RegDword(L"Mtu",           cfg.Mtu);
     RegDword(L"SignalBars",    (ULONG)cfg.Sim[slot].Bars);
     RegDword(L"Rat",           (ULONG)cfg.Sim[slot].Rat);
+    RegDword(L"CmdCount",      (ULONG)Dev->CmdCount);
+    RegDword(L"CmdDoneCount",  (ULONG)Dev->CmdDoneCount);
+    RegDword(L"IndCount",      (ULONG)Dev->IndCount);
+    RegDword(L"RecvCallbacks", (ULONG)Dev->RecvCallbacks);
+    RegDword(L"RespDrops",     (ULONG)Dev->RespDrops);
+    RegDword(L"ConnectCmds",   (ULONG)Dev->ConnectCmds);
+    RegDword(L"IpCfgCmds",     (ULONG)Dev->IpCfgCmds);
     RegDword(L"TxPkts",        (ULONG)Dev->TxPkts);
     RegDword(L"RxPkts",        (ULONG)Dev->RxPkts);
     RegDword(L"TxDrops",       (ULONG)Dev->TxDrops);
     RegDword(L"RxDrops",       (ULONG)Dev->RxDrops);
     RegDword(L"TxWaits",       (ULONG)Dev->TxWaits);
+    if (Dev->LastCids[0] != L'\0') {
+        RegStr(L"LastCids", Dev->LastCids);
+    }
 
     (VOID)RtlStringCchPrintfW(summary, RTL_NUMBER_OF(summary),
-                              L"mbbcx=v0.8.0 open=%u ex2=%u sess=%u slot=%u link=%u(v4=%u,v6=%u) rat=%u bars=%u rsrp=%d tx=%ld rx=%ld",
+                              L"mbbcx=v0.8.1 open=%u ex2=%u sess=%u slot=%u link=%u(v4=%u,v6=%u) rat=%u bars=%u rsrp=%d cmd=%ld ind=%ld tx=%ld rx=%ld",
                               Dev->MbimOpen ? 1u : 0u, Dev->Ex2 ? 1u : 0u,
                               Dev->SessionActive[0] ? 1u : 0u, (ULONG)slot,
                               cfg.LinkUp ? 1u : 0u, cfg.V4Up ? 1u : 0u, cfg.V6Up ? 1u : 0u,
                               (ULONG)cfg.Sim[slot].Rat, (ULONG)cfg.Sim[slot].Bars, (INT)cfg.Sim[slot].RsrpDbm,
-                              Dev->TxPkts, Dev->RxPkts);
+                              Dev->CmdCount, Dev->IndCount, Dev->TxPkts, Dev->RxPkts);
     RegStr(L"Summary", summary);
 }
 
@@ -1920,8 +2035,10 @@ CellReceiveMbimFragment(WDFDEVICE Device, MBBREQUEST ReceiveRequest)
     UCHAR *dst = (UCHAR *)MbbRequestGetBuffer(ReceiveRequest, &cap);
     NTSTATUS st = STATUS_NO_MORE_FILES;
     ULONG copied = 0;
+    BOOLEAN hasMore = FALSE;
 
     WdfSpinLockAcquire(dev->MbimLock);
+    /* Always drain priority command responses (OPEN/CLOSE/COMMAND_DONE) before unsolicited indications */
     if (dev->RespRing && dev->RespTail != dev->RespHead) {
         BCELL_MBIM_RESP *slot = &dev->RespRing[dev->RespTail];
         if (!dst || cap < slot->Len) {
@@ -1932,10 +2049,34 @@ CellReceiveMbimFragment(WDFDEVICE Device, MBBREQUEST ReceiveRequest)
             dev->RespTail = (dev->RespTail + 1u) % BCELL_RESP_SLOTS;
             st = STATUS_SUCCESS;
         }
+    } else if (dev->IndRing && dev->IndTail != dev->IndHead) {
+        BCELL_MBIM_RESP *slot = &dev->IndRing[dev->IndTail];
+        if (!dst || cap < slot->Len) {
+            st = STATUS_BUFFER_OVERFLOW;
+        } else {
+            RtlCopyMemory(dst, slot->Data, slot->Len);
+            copied = slot->Len;
+            dev->IndTail = (dev->IndTail + 1u) % BCELL_RESP_SLOTS;
+            st = STATUS_SUCCESS;
+        }
     }
+    /* Keep RespInFlight TRUE across MbbRequestCompleteWithInformation so concurrent enqueues don't coalesce */
+    dev->RespInFlight = TRUE;
     WdfSpinLockRelease(dev->MbimLock);
 
+    InterlockedIncrement(&dev->RecvCallbacks);
     MbbRequestCompleteWithInformation(ReceiveRequest, st, copied);
+
+    WdfSpinLockAcquire(dev->MbimLock);
+    hasMore = !dev->Stopping &&
+              ((dev->RespRing && dev->RespTail != dev->RespHead) ||
+               (dev->IndRing && dev->IndTail != dev->IndHead));
+    dev->RespInFlight = hasMore;
+    WdfSpinLockRelease(dev->MbimLock);
+
+    if (hasMore) {
+        MbbDeviceResponseAvailable(Device);
+    }
 }
 
 VOID
@@ -2518,17 +2659,21 @@ CellTeardownResources(BCELL_DEVICE *Dev)
     if (Dev->MbimLock) {
         BCELL_MBIM_CMD  *cmdRing  = NULL;
         BCELL_MBIM_RESP *respRing = NULL;
+        BCELL_MBIM_RESP *indRing  = NULL;
         UCHAR           *reasm    = NULL;
         WdfSpinLockAcquire(Dev->MbimLock);
         cmdRing       = Dev->CmdRing;
         respRing      = Dev->RespRing;
+        indRing       = Dev->IndRing;
         reasm         = Dev->ReasmBuf;
         Dev->CmdRing  = NULL;
         Dev->RespRing = NULL;
+        Dev->IndRing  = NULL;
         Dev->ReasmBuf = NULL;
         WdfSpinLockRelease(Dev->MbimLock);
         if (cmdRing)  ExFreePoolWithTag(cmdRing,  BCELL_POOL_TAG);
         if (respRing) ExFreePoolWithTag(respRing, BCELL_POOL_TAG);
+        if (indRing)  ExFreePoolWithTag(indRing,  BCELL_POOL_TAG);
         if (reasm)    ExFreePoolWithTag(reasm,    BCELL_POOL_TAG);
     }
 }
@@ -2640,8 +2785,10 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
                                                       sizeof(BCELL_MBIM_CMD) * BCELL_CMD_SLOTS, BCELL_POOL_TAG);
     dev->RespRing = (BCELL_MBIM_RESP *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                        sizeof(BCELL_MBIM_RESP) * BCELL_RESP_SLOTS, BCELL_POOL_TAG);
+    dev->IndRing  = (BCELL_MBIM_RESP *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                       sizeof(BCELL_MBIM_RESP) * BCELL_RESP_SLOTS, BCELL_POOL_TAG);
     dev->ReasmBuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, BCELL_MBIM_CMD_MAX, BCELL_POOL_TAG);
-    if (!dev->RxRing || !dev->CmdRing || !dev->RespRing || !dev->ReasmBuf) {
+    if (!dev->RxRing || !dev->CmdRing || !dev->RespRing || !dev->IndRing || !dev->ReasmBuf) {
         CellTeardownResources(dev);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -2668,7 +2815,7 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
                                     (PVOID *)&dev->WorkerThread, NULL);
     ZwClose(hThread);
 
-    RegStr(L"Summary", L"BixiCell v0.8.0 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
+    RegStr(L"Summary", L"BixiCell v0.8.1 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
     return STATUS_SUCCESS;
 }
 
