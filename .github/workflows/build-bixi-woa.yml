@@ -116,7 +116,7 @@ jobs:
           python3 tools/fetch_wdk_nuget.py
           python3 tools/build_bixi_gpu_umd.py
 
-      - name: Build & Authenticode-sign ARM64 Windows kernel drivers (Stage 3A/3B + Stage 3C)
+      - name: Build & Authenticode-sign ARM64 Windows kernel drivers (Stage 3A/3B/3C + Stage 4A/4B)
         run: |
           python3 tools/build_win_driver.py --driver bixi-touch-s3910 --name BixiTouchS3910 --hwid 'ACPI\BIXI3910'
           python3 tools/build_win_driver.py --driver bixi-battery     --name BixiBattery    --hwid 'ACPI\BIXI2756'
@@ -128,6 +128,8 @@ jobs:
           python3 tools/build_wdk_driver.py --driver bixi-wifi  --name BixiWifi  --mode wificx --no-reloc-anchor --hwid 'ACPI\BIXI7861' --hwid 'root\bixiwifi'
           python3 tools/build_wdk_driver.py --driver bixi-gpu   --name BixiGpu   --mode wdm    --no-inf
           python3 tools/build_wdk_driver.py --driver bixi-modem --name BixiModem --mode wdm    --no-inf --lib ntstrsafe.lib --lib bufferoverflowfastfailk.lib
+          python3 tools/build_wdk_driver.py --driver bixi-cell  --name BixiCell  --mode netcx  --no-reloc-anchor --hwid 'root\bixicell' --hwid 'ACPI\BIXI5000'
+          python3 tools/build_win_devgen.py
           python3 tools/build_wdk_driver.py --driver bixi-disp  --name BixiDisp  --mode wddm   --hwid 'ACPI\BIXI0830' \
             --extra-file .work/gpu_umd_out/nxd3d.dll \
             --extra-file .work/gpu_umd_out/nxd3d32.dll \
@@ -349,9 +351,20 @@ jobs:
           cp -f NOTICES.md                                                 .work/stage3c_pkg/vk_icd/licences/NOTICES.bixi-woa.md
           tar -czf dist/bixi-stage3c-drivers.tar.gz -C .work/stage3c_pkg .
 
+          # Pack Stage 4A + Stage 4B 5G Cellular IPA v5.5 & NetAdapterCx bundle
           cp -f .work/driver_build/BixiModem/BixiModem.sys dist/
+          cp -f .work/driver_build/bixi_devgen/bixi_devgen.exe dist/
           cp -f tools/win11/BixiStage4AModemSetup.cmd dist/
+          cp -f tools/win11/BixiStage4BCellularSetup.cmd dist/
           cp -f tools/update_stage4a_modem_phone.sh dist/
+          cp -f tools/update_stage4b_cellular_phone.sh dist/
+
+          rm -rf .work/stage4b_pkg
+          mkdir -p .work/stage4b_pkg/BixiCell
+          cp -f .work/driver_build/BixiCell/BixiCell.{sys,inf,cat}          .work/stage4b_pkg/BixiCell/
+          cp -f .work/driver_build/bixi_devgen/bixi_devgen.exe              .work/stage4b_pkg/
+          cp -f dist/bixi_root_ca.cer dist/bixi_testsign.cer                .work/stage4b_pkg/
+          tar -czf dist/bixi-stage4b-cellular.tar.gz -C .work/stage4b_pkg .
 
           ROOT_THUMB="$(tr -d ' \r\n' < dist/bixi_root_ca.sha1)"
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"
@@ -365,10 +378,10 @@ jobs:
           mv -f .work/SHA256SUMS.txt dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
-      - name: Upload Stage 3C build artifacts
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-woa-stage3c-bundle
+          name: bixi-woa-stage4b-bundle
           path: dist/*
           retention-days: 30
 
@@ -386,19 +399,17 @@ jobs:
           echo "Publishing pre-release ${REL_TAG} from GitHub Actions..."
           NOTES_FILE=".work/release_notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## bixi-woa ${REL_TAG} — Stage 3C: Adreno 830 GPU (WDDM/D3D/Vulkan/GL) + WCN7860 蓝牙 5.4 + WCN7860 Wi-Fi
+          ## bixi-woa ${REL_TAG} — Stage 4B: Snapdragon X80 5G IPA v5.5 硬件加速数据面 + Windows 11 5G 蜂窝双栈上网
 
-          全部开源驱动与加载器均由 GitHub Actions (\`ubuntu-24.04\`) 从公开源码自动编译、PE32+ 审计并签名，**不含任何高通/小米闭源固件**（本机原厂固件由手机端脚本 \`update_stage3c_phone.sh\` 直接从本机 Android 分区只读提取至 \`C:\\BixiFw\\\`）：
+          全部开源驱动与加载器均由 GitHub Actions (\`ubuntu-24.04\`) 从公开源码自动编译、PE32+ 审计并签名，**不含任何高通/小米闭源固件**：
 
-          - **Adreno 830 GPU + WDDM 1.3 加速 (\`BixiGpu.sys\` + \`BixiDisp.sys\` + \`nxd3d\` / Turnip / Zink)**:
-            - **\`BixiGpu.sys\`**（GPL-2.0，\`Stage=12\` 按需启动）：动态加载 \`C:\\BixiFw\\gpu\\gen80000_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}\`（含动态 ELF32 MDT 解析器加载 \`ZAP\` 至 \`0x9B09A000\`），按 \`bixi_live.dts\` 精确校验 System RAM 边界（排除 \`adspslpi\`/\`tz_merged\`/\`oem_vm\`/\`SimpleFB\`）。
-            - **\`BixiDisp.sys\`**（MIT）+ **bixi \`1224×2912\` 专用 \`nxd3d.dll\` (ARM64X) / \`nxd3d32.dll\` (x86)**（AGPL-3.0，附完整修改后源码包 \`bixi-nxd3d-source.tar.xz\`）+ Mesa Turnip Vulkan 1.4 (\`nxicd\`/\`nxvk\`) + Zink OpenGL 4.6 (\`nxgl\`)。内置 \`Tries >= 2\` 熔断器与 DPU 参数校验，异常时自动回退 Microsoft Basic Display Driver。
-          - **WCN7860 蓝牙 5.4 (\`BixiBt.sys\`, \`ACPI\\BIXI7860\`)**:
-            - 适配 \`bixi\` \`gngbtfw20.mbn\` (\`ELF_TYPE_PATCH\`) + \`gngbtnv20.*\`、3.2 Mbps (\`Tag 17 no-ibs\`) + \`Tag 27 no-deep-sleep\`、冷启动 \`PM8550VE_F SID5 GPIO3 (PPID 0x58A)\` 上电，对接 Windows 原生 \`bthmini.sys\`。
-          - **WCN7860 Wi-Fi 2.4/5 GHz (\`BixiWoaLoader.efi\` PCIe0 + \`BixiPeach.sys\` + \`BixiWifi.sys\`)**:
-            - \`BixiWoaLoader.efi\` 通过 \`cmd-db\` 动态解析 \`bixi\` 9 路供电、执行 \`bixi_live.dts\` 128 项 PCIe0 PHY 序列、写入 \`MCFG\` 与 \`MADT GIC MSI Frame (INTID 178)\`、带 \`pcie_in_progress\` 防重启保护并保持外屏 \`GPIO 110\` 息屏。
-            - \`BixiPeach.sys\` (KMDF 1.33, \`17CB:110E\`) + \`BixiWifi.sys\` (WiFiCx 1.0 + NetAdapterCx 2.1, \`ACPI\\BIXI7861\`) 原生接入 Windows 11 Wi-Fi 设置面板；安装脚本同时锁定 SM8750 Gunyah IRQ 路由 (\`Mode=4\`) 防止丢中断。
-          - **5 秒免重装一键升级 (\`update_stage3c_phone.sh\`)**: 零重装、离线备份与 \`HvCheckHive\` 校验、零修改 \`SOFTWARE\`、全程守护 \`BixiBootMenu.efi\` SHA-256。
+          - **Snapdragon X80 5G 基带 + IPA v5.5 / GSI v5.5 数据面 (\`BixiModem.sys\` v0.7.0)**:
+            - 在真机验证通过的 Stage 4A 双卡驻网（SIM 0 5G-A SA + SIM 1 4G LTE，全部 54 个 TFTP 射频 \`.so\` 模块加载与只读内存 EFS 影盘）基础上，新增完整 SM8750 **IPA v5.5 + GSI v5.5** 硬件包加速器：
+              - Gunyah 安全的 Apps SMMU (\`0x15000000\`) S1 Bypass (\`0x4A0\`/\`0x4A2\`)、RPMh \`MC0/SH0/SH1/SN0/CN0 + IP0\` 供电时钟投票、PAS 15 \`ipa_fws.mdt\` 签名拉起、6 张 IPA SRAM 路由/过滤表硬件 DMA 初始化与 SMEM 497 统计头。
+              - 完整 \`QMI_IPA (0x31)\` 双向握手 + \`QMI_DPM (0x2F)\` \`OPEN_PORT(4:1, rx=2, tx=24)\` + \`QMI_WDA (0x1A)\` QMAP v5/v1 协商 + \`QMI_WDS (0x01)\` IPv4/IPv6 双栈拨号，且在 \`BmIpaIsReady()\` 就绪后再切 \`DMS ONLINE\`，彻底消除 5G-A SA 默认承载超时 (\`nr5g_rrc_llc.c:8138\`)。
+          - **Windows 11 \`NetAdapterCx 2.1\` 5G 蜂窝网卡 (\`BixiCell.sys\` + \`BixiCell.inf\` + \`bixi_devgen.exe\`)**:
+            - 通过 \`\\Callback\\BixiModemLink\` 对接 \`BixiModem.sys\`，内置运营商动态 DHCPv4、DAD 安全虚拟网关 ARP 与 IPv6 SLAAC/RDNSS (\`RFC 4861/8106\`)，即插即用双栈上网。
+          - **直通桌面一键升级 (\`update_stage4b_cellular_phone.sh\`)**: 秒级复用已提取固件，安装完成后**不再自动重启**，直接进入 Windows 11 桌面即可 5G 上网。
           EOF
 
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
@@ -407,6 +418,6 @@ jobs:
           else
             gh release create "${REL_TAG}" dist/* \
               --prerelease \
-              --title "${REL_TAG}: Adreno 830 GPU (WDDM/D3D/Vulkan/GL) + WCN7860 BT 5.4 & Wi-Fi" \
+              --title "${REL_TAG}: Snapdragon X80 5G IPA v5.5 + Windows 11 5G Cellular Internet" \
               --notes-file "${NOTES_FILE}"
           fi

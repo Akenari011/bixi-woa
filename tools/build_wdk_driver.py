@@ -108,16 +108,19 @@ def build_wdk_driver(
         "-Wno-pragma-pack",
         "-Wno-ignored-pragma-intrinsic",
     ]
-    if mode in ("kmdf", "wificx"):
+    if mode in ("kmdf", "netcx", "wificx"):
         cflags += [
             "-DKMDF_VERSION_MAJOR=1",
             "-DKMDF_VERSION_MINOR=33",
             "-isystem", str(wdk / "Include" / "wdf" / "kmdf" / KMDF),
         ]
-    if mode == "wificx":
+    if mode in ("netcx", "wificx"):
         cflags += [
             "-isystem", str(sdk / "shared" / "netcx" / "shared" / "1.0"),
             "-isystem", str(wdk / "Include" / KIT / "km" / "netcx" / "kmdf" / "adapter" / NETCX),
+        ]
+    if mode == "wificx":
+        cflags += [
             "-isystem", str(wdk / "Include" / KIT / "km" / "wificx" / WIFICX),
         ]
     if mode in ("wdm", "wddm"):
@@ -141,7 +144,7 @@ def build_wdk_driver(
     unsigned_sys = out_dir / f"{name}.unsigned.sys"
     signed_sys = out_dir / f"{name}.sys"
 
-    entry = "FxDriverEntry" if mode in ("kmdf", "wificx") else "DriverEntry"
+    entry = "FxDriverEntry" if mode in ("kmdf", "netcx", "wificx") else "DriverEntry"
     link_cmd = [
         "lld-link",
         "/driver",
@@ -160,15 +163,18 @@ def build_wdk_driver(
     ]
     if reloc_anchor:
         link_cmd.append("/include:NxRelocAnchor")
-    if mode in ("kmdf", "wificx"):
+    if mode in ("kmdf", "netcx", "wificx"):
         link_cmd += [
             "/include:_load_config_used",
             "/guard:cf",
             f"/libpath:{wdk / 'Lib' / 'wdf' / 'kmdf' / 'ARM64' / KMDF}",
         ]
-    if mode == "wificx":
+    if mode in ("netcx", "wificx"):
         link_cmd += [
             f"/libpath:{wdk / 'Lib' / KIT / 'km' / 'ARM64' / 'netcx' / 'kmdf' / 'adapter' / NETCX}",
+        ]
+    if mode == "wificx":
+        link_cmd += [
             f"/libpath:{wdk / 'Lib' / KIT / 'km' / 'ARM64' / 'wificx' / WIFICX}",
         ]
 
@@ -176,6 +182,11 @@ def build_wdk_driver(
 
     if mode == "kmdf":
         link_cmd += ["wdfdriverentry.lib", "wdfldr.lib", "bufferoverflowfastfailk.lib", "ntoskrnl.lib", "hal.lib"]
+    elif mode == "netcx":
+        link_cmd += [
+            "wdfdriverentry.lib", "wdfldr.lib", "netadaptercxstub.lib",
+            "bufferoverflowfastfailk.lib", "ntstrsafe.lib", "ntoskrnl.lib", "hal.lib", "ndis.lib",
+        ]
     elif mode == "wificx":
         link_cmd += [
             "wdfdriverentry.lib", "wdfldr.lib", "netadaptercxstub.lib", "wificxstub.lib",
@@ -243,10 +254,10 @@ def build_wdk_driver(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build & sign ARM64 WDK/KMDF/WiFiCx/WDDM driver")
+    ap = argparse.ArgumentParser(description="Build & sign ARM64 WDK/KMDF/NetAdapterCx/WiFiCx/WDDM driver")
     ap.add_argument("--driver", required=True, help="Subdirectory under drivers/")
     ap.add_argument("--name", required=True, help="Output driver basename")
-    ap.add_argument("--mode", required=True, choices=("kmdf", "wificx", "wdm", "wddm"))
+    ap.add_argument("--mode", required=True, choices=("kmdf", "netcx", "wificx", "wdm", "wddm"))
     ap.add_argument("--hwid", action="append", default=[], help="Target hardware ID(s) for .cat")
     ap.add_argument("--lib", action="append", default=[], help="Extra link libraries (e.g. cng.lib)")
     ap.add_argument("--extra-file", action="append", default=[], help="Extra files to bundle & catalog")

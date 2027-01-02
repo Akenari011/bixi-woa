@@ -1,14 +1,15 @@
 /*
  * BixiModem.c — Xiaomi MIX Flip 2 (bixi / SM8750-AB) Snapdragon X80 5G Modem Driver Entry
  *
- * Stage 4A: Standalone WDM kernel service bringing up SM8750 MPSS via RPMh/AOSS + TrustZone
- * SCM PAS + SMEM/SMP2P + IPCC/GLINK-SMEM + QRTR v1 + Read-Only RAM RMTFS + MEMSHARE +
- * SERVREG + TFTP/RFS + QTEELS Hold + QMI DMS/UIM/NAS Dual-SIM 5G-A/LTE.
+ * Stage 4B: Standalone WDM kernel service bringing up SM8750 MPSS + IPA v5.5 via RPMh/AOSS +
+ * TrustZone SCM PAS + SMEM/SMP2P + IPCC/GLINK-SMEM + QRTR v1 + Read-Only RAM RMTFS + MEMSHARE +
+ * SERVREG + TFTP/RFS + QTEELS Hold + IPA v5.5/GSI v5.5 + QMI_IPA/DPM/WDA/WDS Dual-Stack +
+ * \Callback\BixiModemLink datapath bridge to BixiCell.sys (NetAdapterCx 2.1).
  *
  * Safety:
  *   - StartTries boot-loop guard (auto-bypass if >= 2; cleared once steady).
  *   - Physical UFS EFS partitions are NEVER touched.
- *   - Clean PAS_SHUTDOWN + HYP_UNASSIGN on DriverUnload / IRP_MJ_SHUTDOWN.
+ *   - Clean IPA teardown + PAS_SHUTDOWN + HYP_UNASSIGN on DriverUnload / IRP_MJ_SHUTDOWN.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -20,6 +21,8 @@ BIXI_MODEM_STATE gModem;
 static HANDLE      gParamsKey = NULL;
 static PDEVICE_OBJECT gDevObj = NULL;
 static PKTHREAD    gWorkerThread = NULL;
+static KEVENT      gModemWakeEvent;
+static BOOLEAN     gWakeEventInit = FALSE;
 static BM_LOCK     gLogLock;
 static BOOLEAN     gLogLockInit = FALSE;
 static ULONG       gLogLines = 0;
@@ -29,8 +32,186 @@ static BOOLEAN     gDtbAuthed = FALSE;
 static BOOLEAN     gFwAuthed = FALSE;
 static BOOLEAN     gAossOn = FALSE;
 
+/* \Callback\BixiModemLink provider <-> BixiCell.sys */
+static KSPIN_LOCK               gLinkSpinLock;
+static BOOLEAN                  gLinkSpinInit = FALSE;
+static PCALLBACK_OBJECT         gLinkCbObj = NULL;
+static PVOID                    gLinkCbReg = NULL;
+static BIXI_MODEM_LINK_CLIENT  *gLinkClient = NULL;
+static BIXI_MODEM_LINK_PROVIDER gLinkProvider;
+static BIXI_MODEM_NET_CONFIG    gLinkCfgCache;
+static volatile LONG            gLinkNeedAnnounce = 0;
+
 /* Relocation anchor so .reloc is never empty */
 PVOID NxRelocAnchor = (PVOID)&gModem;
+
+/* ---- \Callback\BixiModemLink Provider ---- */
+static VOID
+ProviderBindClient(PVOID Context, BIXI_MODEM_LINK_CLIENT *Client)
+{
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(Context);
+    if (!gLinkSpinInit) return;
+    if (Client && (Client->Size < sizeof(*Client) || Client->Version != BIXI_MODEM_LINK_VERSION)) {
+        return;
+    }
+    KeAcquireSpinLock(&gLinkSpinLock, &irql);
+    gLinkClient = Client;
+    KeReleaseSpinLock(&gLinkSpinLock, irql);
+}
+
+static NTSTATUS
+ProviderTxIpPacket(PVOID Context, const UCHAR *IpPkt, ULONG IpLen)
+{
+    NTSTATUS st;
+    UNREFERENCED_PARAMETER(Context);
+    if (gModem.Stopping || !gModem.IpaReady) return STATUS_DEVICE_NOT_READY;
+    st = BmIpaTxIp(1u, IpPkt, IpLen);
+    if (gWakeEventInit && (NT_SUCCESS(st) || st == STATUS_DEVICE_BUSY)) {
+        KeSetEvent(&gModemWakeEvent, IO_NETWORK_INCREMENT, FALSE);
+    }
+    return st;
+}
+
+static VOID
+ProviderQueryConfig(PVOID Context, BIXI_MODEM_NET_CONFIG *CfgOut)
+{
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(Context);
+    if (!CfgOut) return;
+    if (!gLinkSpinInit) {
+        RtlZeroMemory(CfgOut, sizeof(*CfgOut));
+        return;
+    }
+    KeAcquireSpinLock(&gLinkSpinLock, &irql);
+    *CfgOut = gLinkCfgCache;
+    KeReleaseSpinLock(&gLinkSpinLock, irql);
+}
+
+static VOID
+ModemLinkCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+{
+    ULONG_PTR code = (ULONG_PTR)Argument1;
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(CallbackContext);
+    if (!gLinkSpinInit) return;
+
+    if (code == BixiModemLinkClientHello) {
+        BIXI_MODEM_LINK_CLIENT *cl = (BIXI_MODEM_LINK_CLIENT *)Argument2;
+        if (!cl || cl->Size < sizeof(*cl) || cl->Version != BIXI_MODEM_LINK_VERSION) return;
+        KeAcquireSpinLock(&gLinkSpinLock, &irql);
+        gLinkClient = cl;
+        KeReleaseSpinLock(&gLinkSpinLock, irql);
+        /* Never call ExNotifyCallback recursively inside a callback: announce from ModemWorker */
+        InterlockedExchange(&gLinkNeedAnnounce, 1);
+        if (gWakeEventInit) KeSetEvent(&gModemWakeEvent, IO_NO_INCREMENT, FALSE);
+    } else if (code == BixiModemLinkClientGoodbye) {
+        BIXI_MODEM_LINK_CLIENT *cl = (BIXI_MODEM_LINK_CLIENT *)Argument2;
+        KeAcquireSpinLock(&gLinkSpinLock, &irql);
+        if (!cl || gLinkClient == cl) gLinkClient = NULL;
+        KeReleaseSpinLock(&gLinkSpinLock, irql);
+    }
+}
+
+VOID
+BmLinkInit(VOID)
+{
+    UNICODE_STRING cbName;
+    OBJECT_ATTRIBUTES oa;
+
+    RtlZeroMemory(&gLinkProvider, sizeof(gLinkProvider));
+    gLinkProvider.Size        = sizeof(gLinkProvider);
+    gLinkProvider.Version     = BIXI_MODEM_LINK_VERSION;
+    gLinkProvider.Context     = &gModem;
+    gLinkProvider.BindClient  = ProviderBindClient;
+    gLinkProvider.TxIpPacket  = ProviderTxIpPacket;
+    gLinkProvider.QueryConfig = ProviderQueryConfig;
+
+    RtlInitUnicodeString(&cbName, BIXI_MODEM_LINK_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&gLinkCbObj, &oa, TRUE, TRUE))) {
+        gLinkCbReg = ExRegisterCallback(gLinkCbObj, ModemLinkCallback, NULL);
+        InterlockedExchange(&gLinkNeedAnnounce, 1);
+        BmLinkPoll();
+    } else {
+        BmLog("WARN: ExCreateCallback(\\Callback\\BixiModemLink) failed");
+    }
+}
+
+VOID
+BmLinkPoll(VOID)
+{
+    if (InterlockedExchange(&gLinkNeedAnnounce, 0) != 0 && gLinkCbObj) {
+        KIRQL irql;
+        BIXI_MODEM_NET_CONFIG snap;
+        ExNotifyCallback(gLinkCbObj, (PVOID)(ULONG_PTR)BixiModemLinkProviderUp, &gLinkProvider);
+        KeAcquireSpinLock(&gLinkSpinLock, &irql);
+        snap = gLinkCfgCache;
+        if (gLinkClient && gLinkClient->OnConfigUpdate) {
+            gLinkClient->OnConfigUpdate(gLinkClient->Context, &snap);
+        }
+        KeReleaseSpinLock(&gLinkSpinLock, irql);
+    }
+}
+
+VOID
+BmLinkCleanup(VOID)
+{
+    KIRQL irql;
+    if (gLinkCbObj) {
+        ExNotifyCallback(gLinkCbObj, (PVOID)(ULONG_PTR)BixiModemLinkProviderDown, NULL);
+    }
+    if (gLinkSpinInit) {
+        KeAcquireSpinLock(&gLinkSpinLock, &irql);
+        gLinkClient = NULL;
+        KeReleaseSpinLock(&gLinkSpinLock, irql);
+    }
+    if (gLinkCbReg) {
+        ExUnregisterCallback(gLinkCbReg);
+        gLinkCbReg = NULL;
+    }
+    if (gLinkCbObj) {
+        ObDereferenceObject(gLinkCbObj);
+        gLinkCbObj = NULL;
+    }
+}
+
+VOID
+BmLinkPublishConfig(const BIXI_MODEM_NET_CONFIG *Cfg)
+{
+    KIRQL irql;
+    if (!Cfg || !gLinkSpinInit) return;
+    KeAcquireSpinLock(&gLinkSpinLock, &irql);
+    gLinkCfgCache = *Cfg;
+    if (gLinkClient && gLinkClient->OnConfigUpdate) {
+        gLinkClient->OnConfigUpdate(gLinkClient->Context, &gLinkCfgCache);
+    }
+    KeReleaseSpinLock(&gLinkSpinLock, irql);
+}
+
+VOID
+BmLinkDeliverRxIp(const UCHAR *IpPkt, ULONG IpLen)
+{
+    KIRQL irql;
+    if (!IpPkt || !IpLen || !gLinkSpinInit) return;
+    KeAcquireSpinLock(&gLinkSpinLock, &irql);
+    if (gLinkClient && gLinkClient->OnRxIpPacket) {
+        gLinkClient->OnRxIpPacket(gLinkClient->Context, IpPkt, IpLen);
+    }
+    KeReleaseSpinLock(&gLinkSpinLock, irql);
+}
+
+VOID
+BmLinkNotifyTxSpace(VOID)
+{
+    KIRQL irql;
+    if (!gLinkSpinInit) return;
+    KeAcquireSpinLock(&gLinkSpinLock, &irql);
+    if (gLinkClient && gLinkClient->OnTxSpace) {
+        gLinkClient->OnTxSpace(gLinkClient->Context);
+    }
+    KeReleaseSpinLock(&gLinkSpinLock, irql);
+}
 
 /* ---- Sleep, Registry, File I/O, and Persistent File Logger ---- */
 VOID
@@ -264,7 +445,7 @@ BmReadFileRange(PCWSTR FullPath, ULONGLONG Offset, PVOID Dst, ULONG Len, ULONG *
 VOID
 BmPublishStatus(VOID)
 {
-    CHAR summary[240];
+    CHAR summary[252];
     BmRegSetDword(L"Stage",         gModem.Stage);
     BmRegSetDword(L"Ready",         (ULONG)gModem.Ready);
     BmRegSetDword(L"Handover",      (ULONG)gModem.Handover);
@@ -276,6 +457,20 @@ BmPublishStatus(VOID)
     BmRegSetDword(L"AossOk",        gModem.AossOk);
     BmRegSetDword(L"DtbRc",         (ULONG)gModem.DtbRc);
     BmRegSetDword(L"FwRc",          (ULONG)gModem.FwRc);
+    BmRegSetDword(L"IpaPasRc",      (ULONG)gModem.IpaPasRc);
+    BmRegSetDword(L"IpaStage",      gModem.IpaStage);
+    BmRegSetDword(L"IpaReady",      (ULONG)gModem.IpaReady);
+    BmRegSetDword(L"IpaFailed",     (ULONG)gModem.IpaFailed);
+    BmRegSetDword(L"WdaReady",      gModem.WdaReady);
+    BmRegSetDword(L"WdsV4Up",       gModem.WdsV4Up);
+    BmRegSetDword(L"WdsV6Up",       gModem.WdsV6Up);
+    BmRegSetDword(L"CellularLinkUp",(ULONG)gModem.NetCfg.LinkUp);
+    BmRegSetDword(L"CellularMtu",   gModem.NetCfg.Mtu);
+    BmRegSetDword(L"ActiveSim",     (ULONG)gModem.NetCfg.ActiveSim);
+    BmRegSetDword(L"TxPkts",        (ULONG)gModem.TxPkts);
+    BmRegSetDword(L"RxPkts",        (ULONG)gModem.RxPkts);
+    BmRegSetDword(L"TxDrops",       (ULONG)gModem.TxDrops);
+    BmRegSetDword(L"RxDrops",       (ULONG)gModem.RxDrops);
     BmRegSetDword(L"ReadyMs",       gModem.ReadyMs);
     BmRegSetDword(L"RmtfsReads",    gModem.RmtfsReads);
     BmRegSetDword(L"RmtfsWrites",   gModem.RmtfsWrites);
@@ -293,9 +488,10 @@ BmPublishStatus(VOID)
     BmRegSetDword(L"Sim1Bars",      gModem.Sim[1].Bars);
 
     RtlStringCchPrintfA(summary, sizeof(summary),
-        "stage=%u rdy=%d glink=%d qrtr=%d svc=%u dms=%u sim0=%u/%u/%u(%hs) sim1=%u/%u/%u(%hs)",
-        gModem.Stage, gModem.Ready, gModem.GlinkOpen, gModem.QrtrHello, gModem.QrtrServices,
-        gModem.DmsMode,
+        "stage=%u rdy=%d ipa=%u/%d wda=%u wds=%u/%u tx/rx=%ld/%ld dms=%u sim0=%u/%u/%u(%hs) sim1=%u/%u/%u(%hs)",
+        gModem.Stage, gModem.Ready, gModem.IpaStage, gModem.IpaReady,
+        gModem.WdaReady, gModem.WdsV4Up, gModem.WdsV6Up,
+        gModem.TxPkts, gModem.RxPkts, gModem.DmsMode,
         gModem.Sim[0].CardState, gModem.Sim[0].RegState, gModem.Sim[0].Rat, gModem.Sim[0].Operator,
         gModem.Sim[1].CardState, gModem.Sim[1].RegState, gModem.Sim[1].Rat, gModem.Sim[1].Operator);
     BmRegSetSz(L"Summary", summary);
@@ -303,11 +499,14 @@ BmPublishStatus(VOID)
     if (gParamsKey) (VOID)ZwFlushKey(gParamsKey);
 }
 
-/* ---- Clean MPSS Quiesce / Shutdown ---- */
+/* ---- Clean IPA + MPSS Quiesce / Shutdown ---- */
 static VOID
 ModemShutdownHardware(VOID)
 {
     ULONGLONG res1 = 0;
+
+    BmLinkCleanup();
+    BmIpaStop();
 
     if (gFwAuthed) {
         BmSmp2pSetStop();
@@ -356,7 +555,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A v0.6.5 starting (SM8750-AB Snapdragon X80 5G)");
+    BmLog("BixiModem Stage 4B v0.7.0 starting (SM8750-AB Snapdragon X80 5G + IPA v5.5)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;
@@ -364,7 +563,8 @@ ModemWorker(PVOID Ctx)
         if (!BmFileExists(L"\\??\\C:\\Windows\\Temp\\bixi_modem_fw.tar") &&
             !BmFileExists(L"\\??\\C:\\Windows\\Temp\\bixi_modem_extra.tar") &&
             BmFileExists(BIXI_FW_ROOT L"\\modem.mdt") &&
-            BmFileExists(BIXI_FW_ROOT L"\\modem_dtb.mdt")) {
+            BmFileExists(BIXI_FW_ROOT L"\\modem_dtb.mdt") &&
+            BmFileExists(BIXI_FW_ROOT L"\\ipa_fws.mdt")) {
             break;
         }
         BmSleepMs(200);
@@ -373,6 +573,9 @@ ModemWorker(PVOID Ctx)
         BmLog("ERROR: modem.mdt or modem_dtb.mdt missing in C:\\BixiFw\\modem\\");
         BmPublishStatus();
         goto out;
+    }
+    if (!BmFileExists(BIXI_FW_ROOT L"\\ipa_fws.mdt")) {
+        BmLog("WARN: ipa_fws.mdt missing in C:\\BixiFw\\modem\\");
     }
 
     BmTzRpmhInit();
@@ -390,6 +593,8 @@ ModemWorker(PVOID Ctx)
         goto out;
     }
     BmQmiClientsStart();
+    BmIpaInit();
+    BmLinkInit();
 
     /* Step 3: AOSS load_state=on + RPMh proxy rails */
     gModem.Stage = 3;
@@ -503,7 +708,11 @@ ModemWorker(PVOID Ctx)
         BmQrtrSendHelloIfNeeded();
         (VOID)BmQrtrFlushResumes();
         BmServicesPoll();
-        if (gModem.Ready && gModem.GlinkOpen) break;
+        BmLinkPoll();
+        if (gModem.Ready && gModem.GlinkOpen) {
+            BmIpaPoll();
+            break;
+        }
         BmSleepMs(20);
     }
 
@@ -518,13 +727,18 @@ ModemWorker(PVOID Ctx)
     gModem.Stage = 9;
     BmPublishStatus();
 
-    /* Step 9: Continuous runtime GLINK/QRTR/Services/QMI poll loop (1ms during TFTP, 10ms steady) */
+    /* Step 9: Continuous runtime GLINK/QRTR/Services/IPA/QMI loop (woken immediately on TX packet) */
     while (!gModem.Stopping) {
+        LARGE_INTEGER waitTo;
+        ULONG waitMs;
+
         BmGlinkPollRx();
         BmQrtrSendHelloIfNeeded();
         (VOID)BmQrtrFlushResumes();
         BmServicesPoll();
+        BmIpaPoll();
         BmQmiClientsPoll(tick);
+        BmLinkPoll();
 
         if ((tick % 50u) == 0) {
             ULONG val = 0, flags = 0;
@@ -548,7 +762,9 @@ ModemWorker(PVOID Ctx)
         if (tick == 500u && !gModem.GlinkOpen) BmGlinkLogDiag(tick);
 
         tick++;
-        BmSleepMs(BmServicesHasPendingTftp() ? 1u : 10u);
+        waitMs = (BmServicesHasPendingTftp() || BmIpaNeedsFastPoll()) ? 1u : 10u;
+        waitTo.QuadPart = -(LONGLONG)waitMs * 10000LL;
+        (VOID)KeWaitForSingleObject(&gModemWakeEvent, Executive, KernelMode, FALSE, &waitTo);
     }
 
 cleanup:
@@ -574,6 +790,7 @@ DispatchShutdown(PDEVICE_OBJECT Dev, PIRP Irp)
     LARGE_INTEGER to;
     UNREFERENCED_PARAMETER(Dev);
     InterlockedExchange(&gModem.Stopping, 1);
+    if (gWakeEventInit) KeSetEvent(&gModemWakeEvent, IO_NO_INCREMENT, FALSE);
     if (gWorkerThread) {
         to.QuadPart = -30000000LL; /* 3s bounded wait — never hang Windows shutdown */
         (VOID)KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, &to);
@@ -592,6 +809,7 @@ DriverUnload(PDRIVER_OBJECT Driver)
     UNICODE_STRING sym;
     LARGE_INTEGER to;
     InterlockedExchange(&gModem.Stopping, 1);
+    if (gWakeEventInit) KeSetEvent(&gModemWakeEvent, IO_NO_INCREMENT, FALSE);
     if (gWorkerThread) {
         to.QuadPart = -30000000LL;
         (VOID)KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, &to);
@@ -621,6 +839,11 @@ DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     ULONG tries, enabled;
 
     RtlZeroMemory(&gModem, sizeof(gModem));
+    RtlZeroMemory(&gLinkCfgCache, sizeof(gLinkCfgCache));
+    KeInitializeSpinLock(&gLinkSpinLock);
+    gLinkSpinInit = TRUE;
+    KeInitializeEvent(&gModemWakeEvent, SynchronizationEvent, FALSE);
+    gWakeEventInit = TRUE;
     BmLockInit(&gLogLock);
     gLogLockInit = TRUE;
 

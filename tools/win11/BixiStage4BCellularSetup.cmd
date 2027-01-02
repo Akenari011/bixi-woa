@@ -1,0 +1,154 @@
+@echo off
+setlocal EnableDelayedExpansion
+
+REM Strictly one-shot direct-to-desktop hook: disarm SetupType=2 FIRST so Windows enters desktop cleanly
+reg add HKLM\SYSTEM\Setup /v SystemSetupInProgress /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v OOBEInProgress /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v SetupType /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v SetupPhase /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v RestartSetup /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v SetupShutdownRequired /t REG_DWORD /d 0 /f >nul 2>&1
+reg add HKLM\SYSTEM\Setup /v CmdLine /t REG_SZ /d "" /f >nul 2>&1
+
+set LOG=C:\Windows\Temp\bixi_stage4b_cellular_report.txt
+set STAGE=C:\Windows\Temp\BixiStage4B
+set FWDIR=C:\BixiFw\modem
+set LOGDIR=C:\BixiLogs
+
+if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
+if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
+
+echo ==================================================================== > %LOG%
+echo  bixi-woa Stage 4B v0.7.0: Snapdragon X80 5G IPA v5.5 + BixiCell 5G >> %LOG%
+echo  Direct-to-Desktop Cellular Data Plane (IPv4 + IPv6 Dual-Stack)      >> %LOG%
+echo ==================================================================== >> %LOG%
+date /t >> %LOG%
+time /t >> %LOG%
+ver >> %LOG%
+
+echo. >> %LOG%
+echo [1/4] Verifying read-only MPSS + IPA v5.5 firmware in %FWDIR%... >> %LOG%
+set FW_EXTRACTED=0
+if exist C:\Windows\Temp\bixi_modem_fw.tar (
+    C:\Windows\System32\tar.exe -xf C:\Windows\Temp\bixi_modem_fw.tar -C "%FWDIR%" >> %LOG% 2>&1
+    del /f /q C:\Windows\Temp\bixi_modem_fw.tar >nul 2>&1
+    set FW_EXTRACTED=1
+)
+if exist C:\Windows\Temp\bixi_modem_extra.tar (
+    C:\Windows\System32\tar.exe -xf C:\Windows\Temp\bixi_modem_extra.tar -C "%FWDIR%" >> %LOG% 2>&1
+    del /f /q C:\Windows\Temp\bixi_modem_extra.tar >nul 2>&1
+    set FW_EXTRACTED=1
+)
+if exist "%FWDIR%\modem.mdt" echo [OK] modem.mdt present >> %LOG%
+if exist "%FWDIR%\modem_dtb.mdt" echo [OK] modem_dtb.mdt present >> %LOG%
+if exist "%FWDIR%\ipa_fws.mdt" echo [OK] ipa_fws.mdt present >> %LOG%
+if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
+
+echo. >> %LOG%
+echo [2/4] Ensuring BixiModem.sys v0.7.0 (MPSS + IPA v5.5) kernel service is active... >> %LOG%
+set NEED_MODEM_START=0
+sc query BixiModem | findstr /I "RUNNING" >nul 2>&1
+if errorlevel 1 set NEED_MODEM_START=1
+reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v Skipped 2>nul | findstr /I "0x1 0x2" >nul 2>&1
+if not errorlevel 1 (
+    sc stop BixiModem >> %LOG% 2>&1
+    ping -n 3 127.0.0.1 >nul 2>&1
+    set NEED_MODEM_START=1
+)
+if "%NEED_MODEM_START%"=="1" (
+    if exist C:\Windows\Temp\BixiModem.sys (
+        copy /Y C:\Windows\Temp\BixiModem.sys C:\Windows\System32\drivers\BixiModem.sys >> %LOG% 2>&1
+    )
+    sc query BixiModem >nul 2>&1
+    if errorlevel 1 (
+        sc create BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto DisplayName= "bixi Snapdragon X80 5G Modem & IPA v5.5" >> %LOG% 2>&1
+    ) else (
+        sc config BixiModem binPath= C:\Windows\System32\drivers\BixiModem.sys type= kernel start= auto >> %LOG% 2>&1
+    )
+    reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v Enabled /t REG_DWORD /d 1 /f >nul 2>&1
+    reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v StartTries /t REG_DWORD /d 0 /f >nul 2>&1
+    reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v Skipped /t REG_DWORD /d 0 /f >nul 2>&1
+    del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
+    sc start BixiModem >> %LOG% 2>&1
+) else (
+    echo [OK] BixiModem v0.7.0 already RUNNING from System32\drivers\BixiModem.sys >> %LOG%
+)
+
+echo. >> %LOG%
+echo [3/4] Installing BixiCell.sys (NetAdapterCx 2.1 5G Cellular Adapter, root\bixicell)... >> %LOG%
+if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1
+mkdir "%STAGE%" >> %LOG% 2>&1
+if exist C:\Windows\Temp\bixi-stage4b-cellular.tar.gz (
+    C:\Windows\System32\tar.exe -xzf C:\Windows\Temp\bixi-stage4b-cellular.tar.gz -C "%STAGE%" >> %LOG% 2>&1
+) else (
+    echo [ERROR] C:\Windows\Temp\bixi-stage4b-cellular.tar.gz not found >> %LOG%
+)
+
+if exist "%STAGE%\bixi_root_ca.cer" (
+    certutil -addstore -f Root "%STAGE%\bixi_root_ca.cer" < nul >> %LOG% 2>&1
+    certutil -f -enterprise -addstore Root "%STAGE%\bixi_root_ca.cer" < nul >> %LOG% 2>&1
+)
+if exist "%STAGE%\bixi_testsign.cer" (
+    certutil -addstore -f TrustedPublisher "%STAGE%\bixi_testsign.cer" < nul >> %LOG% 2>&1
+    certutil -f -enterprise -addstore TrustedPublisher "%STAGE%\bixi_testsign.cer" < nul >> %LOG% 2>&1
+)
+
+reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
+if exist "%STAGE%\BixiCell\BixiCell.inf" (
+    call :InstallInf "%STAGE%\BixiCell\BixiCell.inf" bixi_pnp_cell_stage 20
+)
+if exist "%STAGE%\bixi_devgen.exe" (
+    "%STAGE%\bixi_devgen.exe" Net "root\bixicell" "%STAGE%\BixiCell\BixiCell.inf" >> %LOG% 2>&1
+) else (
+    echo [ERROR] bixi_devgen.exe missing in %STAGE% >> %LOG%
+)
+if exist "%STAGE%\BixiCell\BixiCell.inf" (
+    call :InstallInf "%STAGE%\BixiCell\BixiCell.inf" bixi_pnp_cell_bind 15
+)
+
+echo. >> %LOG%
+echo [4/4] Capturing initial 5G cellular bring-up snapshot and entering Windows 11 Desktop... >> %LOG%
+ping -n 9 127.0.0.1 >nul 2>&1
+sc query BixiModem >> %LOG% 2>&1
+sc query BixiCell >> %LOG% 2>&1
+pnputil /enum-devices /class Net /connected >> %LOG% 2>&1
+reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters >> %LOG% 2>&1
+reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters >> %LOG% 2>&1
+ipconfig /all >> %LOG% 2>&1
+if exist "%LOGDIR%\bixi_modem.log" (
+    echo --- C:\BixiLogs\bixi_modem.log --- >> %LOG%
+    type "%LOGDIR%\bixi_modem.log" >> %LOG% 2>&1
+)
+
+copy /Y %LOG% "%LOGDIR%\bixi_stage4b_cellular_report.txt" >nul 2>&1
+mountvol S: /s >nul 2>&1
+if exist S:\EFI\bixi-woa\ (
+    copy /Y %LOG% S:\EFI\bixi-woa\bixi_stage4b_cellular_report.txt >nul 2>&1
+    if exist "%LOGDIR%\bixi_modem.log" copy /Y "%LOGDIR%\bixi_modem.log" S:\EFI\bixi-woa\bixi_modem.log >nul 2>&1
+)
+mountvol S: /d >nul 2>&1
+
+echo [OK] Stage 4B cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
+exit /b 0
+
+:InstallInf
+set "INF_PATH=%~1"
+set "TAG=%~2"
+set "WAIT_SEC=%~3"
+del /f /q "C:\Windows\Temp\%TAG%.flg" >nul 2>&1
+del /f /q "C:\Windows\Temp\%TAG%.log" >nul 2>&1
+start "" /b cmd.exe /c "pnputil /add-driver "%INF_PATH%" /install < nul > C:\Windows\Temp\%TAG%.log 2>&1 & echo DONE > C:\Windows\Temp\%TAG%.flg"
+for /L %%I in (1,1,%WAIT_SEC%) do (
+    if not exist "C:\Windows\Temp\%TAG%.flg" (
+        ping -n 2 127.0.0.1 >nul 2>&1
+    )
+)
+if not exist "C:\Windows\Temp\%TAG%.flg" (
+    echo [WARN] %INF_PATH% pnputil exceeded %WAIT_SEC%s watchdog >> %LOG%
+    taskkill /f /t /im drvinst.exe >nul 2>&1
+    taskkill /f /t /im pnputil.exe >nul 2>&1
+)
+if exist "C:\Windows\Temp\%TAG%.log" (
+    type "C:\Windows\Temp\%TAG%.log" >> %LOG% 2>&1
+)
+exit /b 0

@@ -18,6 +18,7 @@
 
 #include <ntddk.h>
 #include <ntstrsafe.h>
+#include "bixi_modem_link.h"
 
 /* ---- SM8750-AB (bixi) Verified Physical Memory & MMIO Map ---- */
 #define BIXI_CMD_DB_PHYS                0x81C60000ULL
@@ -28,6 +29,14 @@
 #define BIXI_AOSS_QMP_SIZE              0x00001000UL
 #define BIXI_IPCC_MPROC_PHYS            0x00406000ULL
 #define BIXI_IPCC_MPROC_SIZE            0x00001000UL
+#define BIXI_TCSR_MUTEX3_PHYS           0x01F43000ULL
+#define BIXI_TCSR_MUTEX3_SIZE           0x00001000UL
+#define BIXI_APPS_SMMU_PHYS             0x15000000ULL
+#define BIXI_APPS_SMMU_SIZE             0x00100000UL
+#define BIXI_IPA_REG_PHYS               0x03F40000ULL
+#define BIXI_IPA_REG_SIZE               0x00084000UL
+#define BIXI_IPA_GSI_PHYS               0x03E04000ULL
+#define BIXI_IPA_GSI_SIZE               0x000FC000UL
 #define BIXI_SMEM_PHYS                  0x81D00000ULL
 #define BIXI_SMEM_SIZE                  0x00200000UL
 
@@ -39,6 +48,8 @@
 #define BIXI_MPSS_FW_SIZE               0x0F600000ULL
 #define BIXI_MPSS_DTB_PHYS              0x9B000000ULL
 #define BIXI_MPSS_DTB_SIZE              0x00080000ULL
+#define BIXI_IPA_GSI_MEM_PHYS           0x9B090000ULL
+#define BIXI_IPA_GSI_MEM_SIZE           0x0000A000ULL
 
 #define BIXI_MPSS_FW_PAS_ID             4u
 #define BIXI_MPSS_DTB_PAS_ID            38u
@@ -61,11 +72,16 @@
 #define ITEM_GLINK_DESCRIPTOR           478u
 #define ITEM_GLINK_OUR_QUEUE            479u
 #define ITEM_GLINK_THEIR_QUEUE          480u
+#define ITEM_IPA_FILTER_TABLE           497u
+#define IPA_Q6_SMEM_SIZE                0xD800u
+#define IPA_PER_STATS_SMEM_SIZE         2048u
 #define GLINK_QUEUE_SIZE                16384u
 
 #define SMP2P_MAGIC                     0x504D5324u
 #define SMP2P_VERSION                   1u
 #define SMP2P_SSR_ACK                   (1u << 0)
+#define SMP2P_FLAG_RESTART_DONE         (1u << 0)
+#define SMP2P_FLAG_RESTART_ACK          (1u << 1)
 #define SMP2P_MPSS_FATAL                (1u << 0)
 #define SMP2P_MPSS_READY                (1u << 1)
 #define SMP2P_MPSS_HANDOVER             (1u << 2)
@@ -90,6 +106,7 @@
 #define QMI_SVC_WMS                     0x0005u
 #define QMI_SVC_UIM                     0x000Bu
 #define QMI_SVC_RMTFS                   0x000Eu
+#define QMI_SVC_WDA                     0x001Au
 #define QMI_SVC_DPM                     0x002Fu
 #define QMI_SVC_IPA                     0x0031u
 #define QMI_SVC_MEMSHARE                0x0034u
@@ -121,13 +138,17 @@ typedef struct _BIXI_MODEM_STATE {
     volatile LONG Fatal;
     volatile LONG GlinkOpen;
     volatile LONG QrtrHello;
+    volatile LONG IpaReady;
+    volatile LONG IpaFailed;
     ULONG  Stage;
+    ULONG  IpaStage;
     ULONG  ProxyMask;
     ULONG  AossOk;
     LONG   Dsm1Rc;
     LONG   Dsm2Rc;
     LONG   DtbRc;
     LONG   FwRc;
+    LONG   IpaPasRc;
     ULONG  ReadyMs;
     ULONG  RmtfsReads;
     ULONG  RmtfsWrites;
@@ -140,7 +161,15 @@ typedef struct _BIXI_MODEM_STATE {
     ULONG  DmsOnlineSent;
     ULONG  QrtrServices;
     ULONG  SlotCount;
+    ULONG  WdaReady;
+    ULONG  WdsV4Up;
+    ULONG  WdsV6Up;
+    volatile LONG TxPkts;
+    volatile LONG RxPkts;
+    volatile LONG TxDrops;
+    volatile LONG RxDrops;
     BIXI_MODEM_RADIO_SLOT Sim[2];
+    BIXI_MODEM_NET_CONFIG NetCfg;
     CHAR   CrashReason[256];
 } BIXI_MODEM_STATE;
 
@@ -166,7 +195,7 @@ static __inline VOID BmLockRelease(BM_LOCK *L)
     KeSetEvent(&L->Event, IO_NO_INCREMENT, FALSE);
 }
 
-/* ---- Core Logging / Registry / File / Sleep Helpers (BixiModem.c) ---- */
+/* ---- Core Logging / Registry / File / Sleep / Link Helpers (BixiModem.c) ---- */
 VOID  BmSleepMs(ULONG Ms);
 VOID  BmLog(const CHAR *Fmt, ...);
 VOID  BmRegSetDword(PCWSTR Name, ULONG Value);
@@ -179,6 +208,13 @@ NTSTATUS BmReadFileRange(PCWSTR FullPath, ULONGLONG Offset, PVOID Dst, ULONG Len
 BOOLEAN  BmFileExists(PCWSTR FullPath);
 
 VOID BmCacheCleanInvalidate(const VOID *Va, SIZE_T Len);
+
+VOID BmLinkInit(VOID);
+VOID BmLinkPoll(VOID);
+VOID BmLinkCleanup(VOID);
+VOID BmLinkPublishConfig(const BIXI_MODEM_NET_CONFIG *Cfg);
+VOID BmLinkDeliverRxIp(const UCHAR *IpPkt, ULONG IpLen);
+VOID BmLinkNotifyTxSpace(VOID);
 
 /* ---- TrustZone SCM + AOSS + RPMh + MDT Loader (modem_tz_rpmh.c) ---- */
 VOID     BmTzRpmhInit(VOID);
@@ -193,6 +229,7 @@ LONG     BmTzUnassignMem(ULONGLONG Phys, ULONGLONG Size, ULONG PeerVmid, BOOLEAN
 BOOLEAN  BmAossSendMsg(const CHAR *Msg);
 ULONG    BmRpmhTakeMpssProxyVotes(VOID);
 VOID     BmRpmhDropMpssProxyVotes(VOID);
+BOOLEAN  BmRpmhAcquireIpaPower(VOID);
 BOOLEAN  BmLoadMdtImage(const CHAR *Prefix, ULONG PasId, ULONGLONG MemPhys, ULONGLONG RegionSize, BOOLEAN FullSetup);
 
 /* ---- SMEM + SMP2P + IPCC + GLINK-SMEM (modem_smem_glink.c) ---- */
@@ -200,8 +237,10 @@ BOOLEAN  BmSmemGlinkMap(VOID);
 VOID     BmSmemGlinkUnmap(VOID);
 VOID     BmSmp2pInitOurs(VOID);
 VOID     BmSmp2pSetStop(VOID);
+VOID     BmSmp2pSetIpaClk(BOOLEAN Valid, BOOLEAN Enabled);
 BOOLEAN  BmSmp2pReadSlave(ULONG *ValOut, ULONG *FlagsOut);
 VOID     BmReadCrashReason(CHAR *Out, SIZE_T Cap);
+ULONG    BmSmemInitIpaFilterTable(const UCHAR *Stats2K);
 VOID     BmGlinkInitPreboot(VOID);
 VOID     BmGlinkPollRx(VOID);
 BOOLEAN  BmGlinkIsOpen(VOID);
@@ -237,7 +276,17 @@ VOID     BmServicesPoll(VOID);
 BOOLEAN  BmServicesHasPendingTftp(VOID);
 VOID     BmServicesCleanup(VOID);
 
-/* ---- QMI Clients: DMS, UIM, NAS (modem_qmi_clients.c) ---- */
+/* ---- SM8750 IPA v5.5 + GSI v5.5 + QMI_IPA (0x31) + QMI_DPM (0x2F) Data Plane (modem_ipa.c) ---- */
+VOID     BmIpaInit(VOID);
+VOID     BmIpaPoll(VOID);
+BOOLEAN  BmIpaIsReady(VOID);
+BOOLEAN  BmIpaHasFailed(VOID);
+BOOLEAN  BmIpaNeedsFastPoll(VOID);
+BOOLEAN  BmIpaSetWanHdrLen(UCHAR UlHdrLen, UCHAR DlHdrLen);
+NTSTATUS BmIpaTxIp(UCHAR MuxId, const UCHAR *IpPkt, ULONG IpLen);
+VOID     BmIpaStop(VOID);
+
+/* ---- QMI Clients: DMS, UIM, NAS, WDA, WDS (modem_qmi_clients.c) ---- */
 VOID     BmQmiClientsStart(VOID);
 VOID     BmQmiClientsPoll(ULONG Tick);
 

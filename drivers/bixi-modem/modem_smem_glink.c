@@ -50,9 +50,14 @@ typedef struct _GLINK_INTENT {
 
 static volatile UCHAR *gSmemBase = NULL;
 static volatile UCHAR *gIpccBase = NULL;
+static volatile UCHAR *gTcsrMutex3Base = NULL;
 static BM_LOCK         gSmemLock;
 static BM_LOCK         gGlinkLock;
 static BOOLEAN         gLocksInit = FALSE;
+static BOOLEAN         gSmp2pSsrAck = FALSE;
+static BOOLEAN         gSmp2pIpaClkOn = FALSE;
+static BOOLEAN         gSmp2pIpaInSeen = FALSE;
+static ULONG           gSmp2pIpaInVal = 0;
 
 static struct {
     ULONG   DescOff;
@@ -286,6 +291,10 @@ BmSmemGlinkMap(VOID)
 VOID
 BmSmemGlinkUnmap(VOID)
 {
+    if (gTcsrMutex3Base) {
+        MmUnmapIoSpace((PVOID)gTcsrMutex3Base, BIXI_TCSR_MUTEX3_SIZE);
+        gTcsrMutex3Base = NULL;
+    }
     if (gIpccBase) {
         MmUnmapIoSpace((PVOID)gIpccBase, BIXI_IPCC_MPROC_SIZE);
         gIpccBase = NULL;
@@ -296,7 +305,100 @@ BmSmemGlinkUnmap(VOID)
     }
 }
 
+static BOOLEAN
+TcsrMutex3Acquire(VOID)
+{
+    volatile ULONG *reg;
+    if (!gTcsrMutex3Base) {
+        PHYSICAL_ADDRESS pa;
+        pa.QuadPart = (LONGLONG)BIXI_TCSR_MUTEX3_PHYS;
+        gTcsrMutex3Base = (volatile UCHAR *)MmMapIoSpaceEx(
+            pa, BIXI_TCSR_MUTEX3_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (!gTcsrMutex3Base) return FALSE;
+    }
+    reg = (volatile ULONG *)gTcsrMutex3Base;
+    for (ULONG i = 0; i < 10000u; i++) {
+        WRITE_REGISTER_ULONG(reg, 1u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (READ_REGISTER_ULONG(reg) == 1u) return TRUE;
+        KeStallExecutionProcessor(10);
+    }
+    return FALSE;
+}
+
+static VOID
+TcsrMutex3Release(VOID)
+{
+    if (gTcsrMutex3Base) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        WRITE_REGISTER_ULONG((volatile ULONG *)gTcsrMutex3Base, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
+ULONG
+BmSmemInitIpaFilterTable(const UCHAR *Stats2K)
+{
+    ULONG dataOff = 0, partSz = 0, cl = 0, part;
+    BOOLEAN hwLocked;
+
+    if (!gSmemBase || !Stats2K) return 0;
+
+    BmLockAcquire(&gSmemLock);
+    hwLocked = TcsrMutex3Acquire();
+    if (hwLocked) {
+        ULONG existSz = 0;
+        dataOff = SmemFindMpssItem(ITEM_IPA_FILTER_TABLE, &existSz);
+        if (dataOff != 0 && existSz < IPA_Q6_SMEM_SIZE) {
+            dataOff = 0;
+        }
+        if (dataOff == 0) {
+            part = SmemFindPartition(SMEM_HOST_APPS, SMEM_HOST_MPSS, &partSz, &cl);
+            if (part != 0) {
+                ULONG uncachedEnd = SmemRd(part + 12u);
+                ULONG cachedStart = SmemRd(part + 16u);
+                if (uncachedEnd >= 32u && uncachedEnd + 16u + IPA_Q6_SMEM_SIZE <= cachedStart &&
+                    cachedStart <= partSz) {
+                    ULONG off = part + uncachedEnd + 16u;
+                    for (ULONG i = 0; i < IPA_Q6_SMEM_SIZE; i += 4u) SmemWr(off + i, 0u);
+                    SmemWr(part + uncachedEnd + 0u,  SMEM_CANARY | (ITEM_IPA_FILTER_TABLE << 16));
+                    SmemWr(part + uncachedEnd + 4u,  IPA_Q6_SMEM_SIZE);
+                    SmemWr(part + uncachedEnd + 8u,  0u);
+                    SmemWr(part + uncachedEnd + 12u, 0u);
+                    SmemWr(part + 12u, uncachedEnd + 16u + IPA_Q6_SMEM_SIZE);
+                    dataOff = off;
+                }
+            }
+        }
+        if (dataOff != 0) {
+            for (ULONG i = 0; i < IPA_PER_STATS_SMEM_SIZE; i += 4u) {
+                ULONG w = 0;
+                RtlCopyMemory(&w, Stats2K + i, 4u);
+                SmemWr(dataOff + i, w);
+            }
+        }
+        TcsrMutex3Release();
+    }
+    BmLockRelease(&gSmemLock);
+
+    return (dataOff != 0) ? (ULONG)(BIXI_SMEM_PHYS + dataOff) : 0u;
+}
+
 /* ---- SMP2P Handshake (428 ours, 435 theirs) ---- */
+VOID
+BmSmp2pSetIpaClk(BOOLEAN Valid, BOOLEAN Enabled)
+{
+    ULONG sz = 0, at = SmemFindMpssItem(ITEM_SMP2P_MPSS_OURS, &sz);
+    ULONG val = (Valid ? 1u : 0u) | (Enabled ? 2u : 0u);
+
+    gSmp2pIpaClkOn = (Valid && Enabled);
+    if (!at || sz < sizeof(SMP2P_ITEM)) return;
+    SmemWr(at + 56u, val);
+    (VOID)SmemRd(at + 56u);
+    IpccRingMpss(IPCC_SIG_SMP2P);
+    BmLog("SMP2P: ipa-out val=0x%x (valid=%u en=%u)", val, Valid ? 1u : 0u, Enabled ? 1u : 0u);
+}
+
 VOID
 BmSmp2pInitOurs(VOID)
 {
@@ -304,6 +406,10 @@ BmSmp2pInitOurs(VOID)
     SMP2P_ITEM ours;
     CHAR name[16] = "master-kernel";
     CHAR ipaName[16] = "ipa";
+
+    gSmp2pIpaClkOn  = FALSE;
+    gSmp2pIpaInSeen = FALSE;
+    gSmp2pIpaInVal  = 0;
 
     if (!at) {
         BmLog("SMP2P: failed to alloc item 428");
@@ -350,7 +456,7 @@ BmSmp2pSetStop(VOID)
 {
     ULONG sz = 0, at = SmemFindMpssItem(ITEM_SMP2P_MPSS_OURS, &sz);
     if (!at || sz < sizeof(SMP2P_ITEM)) return;
-    SmemWr(at + 36u, 1u);
+    SmemWr(at + 36u, SmemRd(at + 36u) | 1u);
     (VOID)SmemRd(at + 36u);
     IpccRingMpss(IPCC_SIG_SMP2P);
 }
@@ -360,17 +466,43 @@ BmSmp2pReadSlave(ULONG *ValOut, ULONG *FlagsOut)
 {
     ULONG sz = 0, at = SmemFindMpssItem(ITEM_SMP2P_MPSS_THEIRS, &sz);
     SMP2P_ITEM item;
+    BOOLEAN foundSlave = FALSE;
+
     if (!at || sz < sizeof(SMP2P_ITEM)) return FALSE;
     SmemReadBytes(at, &item, sizeof(item));
     if (item.Magic != SMP2P_MAGIC || item.Valid == 0 || item.Valid > 16u) return FALSE;
+
+    if (((item.Version >> 8) & SMP2P_SSR_ACK) != 0 &&
+        (((item.Flags & SMP2P_FLAG_RESTART_DONE) != 0) != gSmp2pSsrAck)) {
+        ULONG oursSz = 0, ours = SmemFindMpssItem(ITEM_SMP2P_MPSS_OURS, &oursSz);
+        if (ours && oursSz >= sizeof(SMP2P_ITEM)) {
+            ULONG fl = SmemRd(ours + 16u) & ~SMP2P_FLAG_RESTART_ACK;
+            gSmp2pSsrAck = !gSmp2pSsrAck;
+            SmemWr(ours + 16u, fl | (gSmp2pSsrAck ? SMP2P_FLAG_RESTART_ACK : 0u));
+            (VOID)SmemRd(ours + 16u);
+            IpccRingMpss(IPCC_SIG_SMP2P);
+        }
+    }
+
     for (ULONG i = 0; i < item.Valid; i++) {
+        if (item.Entry[i].Name[0] == 'i' && item.Entry[i].Name[1] == 'p' &&
+            item.Entry[i].Name[2] == 'a' && item.Entry[i].Name[3] == '\0') {
+            ULONG cur = item.Entry[i].Value;
+            BOOLEAN fire = (!gSmp2pIpaInSeen && (cur & 1u) != 0u) ||
+                           (gSmp2pIpaInSeen && ((cur ^ gSmp2pIpaInVal) & 1u) != 0u);
+            gSmp2pIpaInSeen = TRUE;
+            gSmp2pIpaInVal  = cur;
+            if (fire && gSmp2pIpaClkOn) {
+                BmSmp2pSetIpaClk(TRUE, TRUE);
+            }
+        }
         if (RtlCompareMemory(item.Entry[i].Name, "slave-kernel", 12) == 12) {
             if (ValOut) *ValOut = item.Entry[i].Value;
             if (FlagsOut) *FlagsOut = item.Flags;
-            return TRUE;
+            foundSlave = TRUE;
         }
     }
-    return FALSE;
+    return foundSlave;
 }
 
 VOID

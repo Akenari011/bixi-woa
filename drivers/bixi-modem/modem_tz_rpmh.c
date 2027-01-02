@@ -504,11 +504,17 @@ CmdDbLookup(const CHAR *Name, const UCHAR **DataOut, ULONG *LenOut)
 }
 
 static BOOLEAN
-RpmhTcsSendOne(ULONG Addr, ULONG Val)
+RpmhTcsSendBatch(const ULONG *Addrs, const ULONG *Vals, ULONG Count, ULONG WaitMask)
 {
     ULONG id, major;
     ULONG offCtrl, offStatus, offEnable, offWait, offCmd, stride;
     ULONG slot = RSC_ACTIVE_SLOTS;
+    ULONG enableMask;
+
+    if (!Addrs || !Vals || Count == 0 || Count > 8u) return FALSE;
+    enableMask = (1u << Count) - 1u;
+    if (WaitMask == 0xFFFFFFFFu) WaitMask = enableMask;
+    if ((WaitMask & ~enableMask) != 0) return FALSE;
 
     if (!gRscVa) {
         PHYSICAL_ADDRESS pa;
@@ -558,12 +564,15 @@ RpmhTcsSendOne(ULONG Addr, ULONG Val)
         ctrl &= ~(TCS_TRIGGER | TCS_ACTIVE_MODE);
         RscWr(base + offCtrl, ctrl);
 
-        RscWr(cmdBase + 0, MSGID_WRITE_WAITED);
-        RscWr(cmdBase + 4, Addr);
-        RscWr(cmdBase + 8, Val);
+        for (ULONG i = 0; i < Count; i++) {
+            ULONG cOff = cmdBase + i * stride;
+            RscWr(cOff + 0u, MSGID_WRITE_WAITED);
+            RscWr(cOff + 4u, Addrs[i]);
+            RscWr(cOff + 8u, Vals[i]);
+        }
 
-        RscWr(base + offWait, 1u);
-        RscWr(base + offEnable, 1u);
+        RscWr(base + offWait, WaitMask);
+        RscWr(base + offEnable, enableMask);
         RscWr(RSC_IRQ_ENABLE, irqBefore | bit);
 
         (VOID)gTcs0Used;
@@ -583,9 +592,32 @@ RpmhTcsSendOne(ULONG Addr, ULONG Val)
             }
             KeStallExecutionProcessor(25);
         }
-        (VOID)stride;
     }
     return FALSE;
+}
+
+static BOOLEAN
+RpmhTcsSendOne(ULONG Addr, ULONG Val)
+{
+    return RpmhTcsSendBatch(&Addr, &Val, 1u, 1u);
+}
+
+static ULONG
+RpmhBcmKbps(const CHAR *Name, ULONGLONG Kbps, ULONG Divisor)
+{
+    const UCHAR *data = NULL;
+    ULONG len = 0, unit, width;
+    ULONGLONG v;
+
+    if (Kbps == 0 || !CmdDbLookup(Name, &data, &len) || !data || len < 8u) return 0;
+    unit  = (ULONG)data[0] | ((ULONG)data[1] << 8) | ((ULONG)data[2] << 16) | ((ULONG)data[3] << 24);
+    width = (ULONG)data[4] | ((ULONG)data[5] << 8);
+    if (unit == 0) return 0;
+    v = (Divisor != 0) ? (Kbps * width) : Kbps;
+    v = (Divisor == 0) ? v : ((v < Divisor) ? 1ULL : (v / Divisor));
+    v *= 1000ULL;
+    v = (v < unit) ? 1ULL : (v / unit);
+    return (v > BCM_VOTE_MASK) ? BCM_VOTE_MASK : (ULONG)v;
 }
 
 static BOOLEAN
@@ -654,6 +686,95 @@ BmRpmhDropMpssProxyVotes(VOID)
     if (gProxyHeldMask & (1u << 1)) (VOID)RpmhVoteArc("mss.lvl", 0);
     if (gProxyHeldMask & (1u << 2)) (VOID)RpmhVoteBcm("CE0",     0, FALSE);
     gProxyHeldMask = 0;
+}
+
+BOOLEAN
+BmRpmhAcquireIpaPower(VOID)
+{
+    /*
+     * SM8750 IPA v5.5 SVS2 active-set ICC paths (in VCD order) + IP0 120 MHz BCM clock vote,
+     * ported from bixi-ios annibale_rpmh_ipa_icc_active() + bixi-rpmh-ipa-icc-alloc-slots.
+     * Never dropped while Windows is running so shared MC0/SH0/CN0 rails remain active.
+     */
+    static const struct {
+        const CHAR *Name;
+        UCHAR       Vcd;
+        UCHAR       IsMask;
+    } icc[5] = {
+        { "MC0", 0u, 0u },
+        { "SH0", 1u, 0u },
+        { "SH1", 1u, 1u },
+        { "SN0", 3u, 0u },
+        { "CN0", 5u, 1u },
+    };
+    const UCHAR *ip0Aux = NULL;
+    ULONG ip0Len = 0, ip0Addr, ip0Khz, ip0Vote;
+    ULONG addrs[5], vals[5], waitMask = 0;
+    ULONG mc0Peak, sh0Peak;
+
+    ip0Addr = CmdDbLookup("IP0", &ip0Aux, &ip0Len);
+    if (((ip0Addr >> 16) & 7u) != 5u || !ip0Aux || ip0Len != 8u) {
+        BmLog("IPA POWER: IP0 CMD_DB invalid addr=0x%x len=%u", ip0Addr, ip0Len);
+        return FALSE;
+    }
+    ip0Khz  = (ULONG)ip0Aux[0] | ((ULONG)ip0Aux[1] << 8) | ((ULONG)ip0Aux[2] << 16) | ((ULONG)ip0Aux[3] << 24);
+    ip0Vote = (ip0Khz != 0) ? (120000u / ip0Khz) : 0u;
+    if (ip0Vote == 0 || ip0Vote > BCM_VOTE_MASK) {
+        BmLog("IPA POWER: IP0 quantize failed khz=%u vote=%u", ip0Khz, ip0Vote);
+        return FALSE;
+    }
+
+    mc0Peak = RpmhBcmKbps("MC0", 1300000ULL, 4u);
+    sh0Peak = RpmhBcmKbps("SH0", 1300000ULL, 16u);
+    if (mc0Peak == 0) {
+        BmLog("IPA POWER: MC0 quantize failed");
+        return FALSE;
+    }
+    if (sh0Peak == 0) sh0Peak = 1u;
+
+    for (ULONG i = 0; i < 5u; i++) {
+        const UCHAR *data = NULL;
+        ULONG len = 0, x = 0, y = 0;
+        addrs[i] = CmdDbLookup(icc[i].Name, &data, &len);
+        if (((addrs[i] >> 16) & 7u) != 5u || !data || len != 8u || data[6] != icc[i].Vcd) {
+            BmLog("IPA POWER: %hs CMD_DB mismatch addr=0x%x len=%u vcd=%u",
+                  icc[i].Name, addrs[i], len, (data && len >= 7u) ? data[6] : 0xFFu);
+            return FALSE;
+        }
+        if (i == 0u) {
+            x = (mc0Peak >= 4u) ? (mc0Peak / 4u) : 1u;
+            y = mc0Peak;
+        } else if (i == 1u) {
+            x = (sh0Peak >= 4u) ? (sh0Peak / 4u) : 1u;
+            y = sh0Peak;
+        } else if (icc[i].IsMask) {
+            x = 0u;
+            y = 1u;
+        } else {
+            x = 1u;
+            y = 1u;
+        }
+        vals[i] = BCM_CMD_VALID | ((x & BCM_VOTE_MASK) << BCM_VOTE_X_SHIFT) | (y & BCM_VOTE_MASK);
+        if (i > 0u && icc[i].Vcd != icc[i - 1u].Vcd) {
+            vals[i - 1u] |= BCM_CMD_COMMIT;
+            waitMask     |= (1u << (i - 1u));
+        }
+    }
+    vals[4]  |= BCM_CMD_COMMIT;
+    waitMask |= (1u << 4u);
+
+    if (!RpmhTcsSendBatch(addrs, vals, 5u, waitMask)) {
+        BmLog("IPA POWER: ICC active batch TCS failed");
+        return FALSE;
+    }
+    if (!RpmhTcsSendOne(ip0Addr, BCM_CMD_COMMIT | BCM_CMD_VALID | ip0Vote)) {
+        BmLog("IPA POWER: IP0 clock TCS failed addr=0x%x vote=%u", ip0Addr, ip0Vote);
+        return FALSE;
+    }
+    BmSleepMs(1);
+    BmLog("IPA POWER: ICC(5) + IP0(0x%x, vote=%u, mc0=%u, sh0=%u) ok",
+          ip0Addr, ip0Vote, mc0Peak, sh0Peak);
+    return TRUE;
 }
 
 /* ---- Bounded Carveout Copy/Zero & ELF32 MDT Firmware Loader ---- */
