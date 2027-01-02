@@ -4,7 +4,7 @@
  * Stage 4B: Standalone WDM kernel service bringing up SM8750 MPSS + IPA v5.5 via RPMh/AOSS +
  * TrustZone SCM PAS + SMEM/SMP2P + IPCC/GLINK-SMEM + QRTR v1 + Read-Only RAM RMTFS + MEMSHARE +
  * SERVREG + TFTP/RFS + QTEELS Hold + IPA v5.5/GSI v5.5 + QMI_IPA/DPM/WDA/WDS Dual-Stack +
- * \Callback\BixiModemLink datapath bridge to BixiCell.sys (NetAdapterCx 2.1).
+ * \Callback\BixiModemLink datapath & control bridge to BixiCell.sys (MBBCx 1.0 + NetAdapterCx 2.0).
  *
  * Safety:
  *   - StartTries boot-loop guard (auto-bypass if >= 2; cleared once steady).
@@ -88,6 +88,18 @@ ProviderQueryConfig(PVOID Context, BIXI_MODEM_NET_CONFIG *CfgOut)
     KeReleaseSpinLock(&gLinkSpinLock, irql);
 }
 
+static NTSTATUS
+ProviderSetPreferredSim(PVOID Context, UCHAR SimIdx)
+{
+    NTSTATUS st;
+    UNREFERENCED_PARAMETER(Context);
+    st = BmQmiSetPreferredSim(SimIdx);
+    if (NT_SUCCESS(st) && gWakeEventInit) {
+        KeSetEvent(&gModemWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return st;
+}
+
 static VOID
 ModemLinkCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
 {
@@ -120,12 +132,13 @@ BmLinkInit(VOID)
     OBJECT_ATTRIBUTES oa;
 
     RtlZeroMemory(&gLinkProvider, sizeof(gLinkProvider));
-    gLinkProvider.Size        = sizeof(gLinkProvider);
-    gLinkProvider.Version     = BIXI_MODEM_LINK_VERSION;
-    gLinkProvider.Context     = &gModem;
-    gLinkProvider.BindClient  = ProviderBindClient;
-    gLinkProvider.TxIpPacket  = ProviderTxIpPacket;
-    gLinkProvider.QueryConfig = ProviderQueryConfig;
+    gLinkProvider.Size            = sizeof(gLinkProvider);
+    gLinkProvider.Version         = BIXI_MODEM_LINK_VERSION;
+    gLinkProvider.Context         = &gModem;
+    gLinkProvider.BindClient      = ProviderBindClient;
+    gLinkProvider.TxIpPacket      = ProviderTxIpPacket;
+    gLinkProvider.QueryConfig     = ProviderQueryConfig;
+    gLinkProvider.SetPreferredSim = ProviderSetPreferredSim;
 
     RtlInitUnicodeString(&cbName, BIXI_MODEM_LINK_CALLBACK_NAME);
     InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -555,7 +568,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4B v0.7.1 starting (SM8750-AB Snapdragon X80 5G + IPA v5.5)");
+    BmLog("BixiModem Stage 4B v0.8.0 starting (SM8750-AB Snapdragon X80 5G + IPA v5.5 + MBBCx Link)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;

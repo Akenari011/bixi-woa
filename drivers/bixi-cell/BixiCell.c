@@ -1,17 +1,18 @@
 /*
- * BixiCell.c — Xiaomi MIX Flip 2 (bixi / SM8750-AB) Snapdragon X80 5G Cellular Adapter
+ * BixiCell.c — Xiaomi MIX Flip 2 (bixi / SM8750-AB) Snapdragon X80 5G Mobile Broadband Driver
  *
- * Pure NetAdapterCx 2.1 L2-over-RawIP virtual cellular Ethernet adapter paired with
- * BixiModem.sys (SM8750 IPA v5.5 + QMAP + QMI WDA/WDS Dual-Stack) via \Callback\BixiModemLink.
+ * Native Windows 11 ARM64 MBBCx 1.0 + NetAdapterCx 2.0 + MBIM 1.0 / MBIMEx 2.0 5G WWAN driver
+ * (IfType = 243, NdisMediumWirelessWan, pure Raw-IP "ppip" datapath) paired with BixiModem.sys
+ * (SM8750 MPSS + IPA v5.5 / GSI v5.5 + QMI DMS/UIM/NAS/WDA/WDS Dual-Stack) via \Callback\BixiModemLink.
  *
  * Features:
- *   - Instant plug-and-play Windows 11 IPv4 + IPv6 Internet without wwansvc MBIM quirks:
- *     * Synthetic DHCPv4 server (DISCOVER->OFFER, REQUEST->ACK/NAK, INFORM->ACK) handing out
- *       the live carrier IPv4 address, widened CIDR subnet mask, gateway, DNS, and MTU.
- *     * DAD-safe virtual gateway ARP responder (never replies to Windows's own IPv4 address).
- *     * Synthetic RFC 4861 + RFC 8106 IPv6 Router Advertisement (SLAAC /64 + RDNSS + MTU)
- *       and DAD-safe Neighbor Advertisement responder, plus live QMAP IPv4/IPv6 forwarding.
- *   - Arm boot-loop guard (Arm=2 persistent, Arm=1 single-boot, Arm=0 disabled).
+ *   - Native Windows 11 "手机网络" (Cellular) UX in Taskbar, Quick Settings, and Settings -> Network & Internet -> Cellular.
+ *   - Real-time 0..5 5G SA / 4G LTE signal strength bars via MBIMEx 2.0 MBIM_SIGNAL_STATE_INFO_V2 (RSRP + SNR).
+ *   - Localized carrier display ("中国联通", "中国移动", "中国电信", "中国广电", or PLMN name) + 5G / LTE data class badge.
+ *   - Dual-SIM slot status & active SIM switching (UUID_MS_BASIC_CONNECT_EXT: SYS_CAPS, DEVICE_CAPS_V2,
+ *     SLOT_INFO_STATUS, DEVICE_SLOT_MAPPINGS, VERSION).
+ *   - Pure Raw-IPv4 / Raw-IPv6 TX/RX datapath preserving NetAdapterCx ppip fragment headroom + TCP SYN MSS clamping.
+ *   - Privacy-safe telemetry: subscriber/device PII (IMEI/IMSI/ICCID) is served only in RAM to MBBCx and never logged.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -21,29 +22,109 @@
 #include <ntstrsafe.h>
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
+#include <mbbcx.h>
 #include "bixi_modem_link.h"
 
-#define BCELL_MTU        1400u
-#define BCELL_FRAME_MAX  1536u
-#define BCELL_RX_SLOTS   128u
-#define BCELL_POOL_TAG   'lCxB'
+#define BCELL_MTU_DEFAULT      1400u
+#define BCELL_MTU_MAX          1500u
+#define BCELL_FRAME_MAX        1536u
+#define BCELL_RX_SLOTS         128u
+#define BCELL_CMD_SLOTS        32u
+#define BCELL_RESP_SLOTS       64u
+#define BCELL_MBIM_CMD_MAX     4096u
+#define BCELL_MBIM_RESP_MAX    1024u
+#define BCELL_MAX_SESSIONS     4u
+#define BCELL_POOL_TAG         'lCxB'
 
-/* Adapter MAC 02:42:49:58:49:50 & Virtual Gateway MAC 02:42:49:58:49:5E (distinct from BT 01 / Wi-Fi 08) */
-static const UCHAR gAdapterMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x50 };
-static const UCHAR gGatewayMac[6] = { 0x02, 0x42, 0x49, 0x58, 0x49, 0x5E };
-static const UCHAR gBcastMac[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+/* ---- MBIM 1.0 + MBIMEx 2.0 Wire Constants ---- */
+#define MBIM_OPEN_MSG                       0x00000001u
+#define MBIM_CLOSE_MSG                      0x00000002u
+#define MBIM_COMMAND_MSG                    0x00000003u
+#define MBIM_HOST_ERROR_MSG                 0x00000004u
+
+#define MBIM_OPEN_DONE                      0x80000001u
+#define MBIM_CLOSE_DONE                     0x80000002u
+#define MBIM_COMMAND_DONE                   0x80000003u
+#define MBIM_FUNCTION_ERROR_MSG             0x80000004u
+#define MBIM_INDICATE_STATUS_MSG            0x80000007u
+
+#define MBIM_STATUS_SUCCESS                 0u
+#define MBIM_STATUS_FAILURE                 2u
+#define MBIM_STATUS_SIM_NOT_INSERTED        3u
+#define MBIM_STATUS_BAD_SIM                 4u
+#define MBIM_STATUS_NOT_REGISTERED          7u
+#define MBIM_STATUS_NO_DEVICE_SUPPORT       9u
+#define MBIM_STATUS_PACKET_SERVICE_DETACHED 12u
+#define MBIM_STATUS_NOT_INITIALIZED         14u
+#define MBIM_STATUS_CONTEXT_NOT_ACTIVATED   16u
+#define MBIM_STATUS_RADIO_POWER_OFF         20u
+#define MBIM_STATUS_INVALID_PARAMETERS      21u
+
+/* UUID_BASIC_CONNECT CIDs */
+#define MBIM_CID_DEVICE_CAPS                        1u
+#define MBIM_CID_SUBSCRIBER_READY_STATUS            2u
+#define MBIM_CID_RADIO_STATE                        3u
+#define MBIM_CID_PIN                                4u
+#define MBIM_CID_PIN_LIST                           5u
+#define MBIM_CID_HOME_PROVIDER                      6u
+#define MBIM_CID_PREFERRED_PROVIDERS                7u
+#define MBIM_CID_VISIBLE_PROVIDERS                  8u
+#define MBIM_CID_REGISTER_STATE                     9u
+#define MBIM_CID_PACKET_SERVICE                     10u
+#define MBIM_CID_SIGNAL_STATE                       11u
+#define MBIM_CID_CONNECT                            12u
+#define MBIM_CID_PROVISIONED_CONTEXTS               13u
+#define MBIM_CID_IP_CONFIGURATION                   15u
+#define MBIM_CID_DEVICE_SERVICES                    16u
+#define MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST      19u
+#define MBIM_CID_PACKET_STATISTICS                  20u
+#define MBIM_CID_NETWORK_IDLE_HINT                  21u
+#define MBIM_CID_EMERGENCY_MODE                     22u
+#define MBIM_CID_IP_PACKET_FILTERS                  23u
+
+/* UUID_MS_BASIC_CONNECT_EXT CIDs */
+#define MBIM_CID_MS_SYS_CAPS                        5u
+#define MBIM_CID_MS_DEVICE_CAPS_V2                  6u
+#define MBIM_CID_MS_DEVICE_SLOT_MAPPINGS            7u
+#define MBIM_CID_MS_SLOT_INFO_STATUS                8u
+#define MBIM_CID_MS_VERSION                         15u
+
+/* MBIM Data Classes */
+#define MBIM_DATA_CLASS_NONE                        0x00u
+#define MBIM_DATA_CLASS_GPRS                        0x01u
+#define MBIM_DATA_CLASS_EDGE                        0x02u
+#define MBIM_DATA_CLASS_UMTS                        0x04u
+#define MBIM_DATA_CLASS_HSDPA                       0x08u
+#define MBIM_DATA_CLASS_HSUPA                       0x10u
+#define MBIM_DATA_CLASS_LTE                         0x20u
+#define MBIM_DATA_CLASS_5G_NSA                      0x40u
+#define MBIM_DATA_CLASS_5G_SA                       0x80u
+
+/* RFC 4122 Wire UUIDs */
+static const UCHAR gUuidBasicConnect[16] = {
+    0xA2, 0x89, 0xCC, 0x33, 0xBC, 0xBB, 0x8B, 0x4F,
+    0xB6, 0xB0, 0x13, 0x3E, 0xC2, 0xAA, 0xE6, 0xDF
+};
+static const UCHAR gUuidMsBasicConnectExt[16] = {
+    0x3D, 0x01, 0xDC, 0xC5, 0xFE, 0xF5, 0x4D, 0x05,
+    0x0D, 0x3A, 0xBE, 0xF7, 0x05, 0x8E, 0x9A, 0xAF
+};
+static const UCHAR gUuidContextInternet[16] = {
+    0x7E, 0x5E, 0x2A, 0x7E, 0x4E, 0x6F, 0x72, 0x72,
+    0x73, 0x6B, 0x65, 0x6E, 0x7E, 0x5E, 0x2A, 0x7E
+};
+
 static const UCHAR gDefaultGwLinkLocal[16] = {
     0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x42, 0x49, 0xFF, 0xFE, 0x58, 0x49, 0x5E
 };
-static const UCHAR gAllNodesMulticast[16] = {
-    0xFF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
-};
-/* Fallback IPv6 DNS: 2400:3200::1 (AliDNS IPv6) */
-static const UCHAR gFallbackDns6[16] = {
+static const UCHAR gFallbackDns6A[16] = {
     0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+};
+static const UCHAR gFallbackDns6B[16] = {
+    0x24, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x66
 };
 
 typedef struct _BCELL_RX_SLOT {
@@ -51,24 +132,102 @@ typedef struct _BCELL_RX_SLOT {
     UCHAR Data[BCELL_FRAME_MAX];
 } BCELL_RX_SLOT;
 
+typedef struct _BCELL_MBIM_CMD {
+    ULONG Len;
+    UCHAR Data[BCELL_MBIM_CMD_MAX];
+} BCELL_MBIM_CMD;
+
+typedef struct _BCELL_MBIM_RESP {
+    ULONG Len;
+    UCHAR Data[BCELL_MBIM_RESP_MAX];
+} BCELL_MBIM_RESP;
+
+typedef struct _MBIM_ARENA {
+    UCHAR *Buf;
+    ULONG  Cap;
+    ULONG  End;
+} MBIM_ARENA;
+
 typedef struct _BCELL_DEVICE {
     WDFDEVICE                 Device;
-    NETADAPTER                Adapter;
-    WDFTIMER                  Timer;
-    WDFSPINLOCK               Lock;
+    NETADAPTER                PrimaryAdapter;
     WDFSPINLOCK               CfgLock;
+    WDFSPINLOCK               MbimLock;
     WDFSPINLOCK               RxLock;
     WDFSPINLOCK               TxLock;
 
+    /* \Callback\BixiModemLink client */
     PCALLBACK_OBJECT          CbObj;
     PVOID                     CbReg;
     BIXI_MODEM_LINK_PROVIDER *Provider;
     BIXI_MODEM_LINK_CLIENT    Client;
     BIXI_MODEM_NET_CONFIG     Cfg;
-    BOOLEAN                   MediaConnected;
-    BOOLEAN                   RaSentAfterQueue;
-    ULONG64                   LastLinkSpeed;
+    volatile LONG             CfgDirty;
 
+    /* Dedicated PASSIVE_LEVEL MBIM control & indication thread */
+    PKTHREAD                  WorkerThread;
+    KEVENT                    WorkerEvent;
+    volatile LONG             Stopping;
+
+    /* MBIM command / response rings & multi-fragment command reassembly */
+    BCELL_MBIM_CMD           *CmdRing;
+    ULONG                     CmdHead;
+    ULONG                     CmdTail;
+    BCELL_MBIM_RESP          *RespRing;
+    ULONG                     RespHead;
+    ULONG                     RespTail;
+    ULONG                     ReasmLen;
+    ULONG                     ReasmExpectedFrags;
+    ULONG                     ReasmNextFrag;
+    UCHAR                    *ReasmBuf;
+
+    /* MBIM protocol state */
+    BOOLEAN                   MbimOpen;
+    BOOLEAN                   Ex2;
+    USHORT                    ExVerBcd;
+    BOOLEAN                   NotifyReady;
+    BOOLEAN                   ForceInitialPush;
+    BOOLEAN                   SwRadioOn;
+    ULONG                     MaxFragmentSize;
+    UCHAR                     SelectedSlot;
+    ULONG                     IdleHint;
+
+    /* Signal reporting parameters */
+    ULONG                     SignalInterval;
+    ULONG                     RssiThreshold;
+    ULONG                     ErrorThreshold;
+    ULONG                     RsrpThreshold;
+    ULONG                     SnrThreshold;
+
+    /* Provisioned APN & active session state */
+    WCHAR                     CustomApn[64];
+    BOOLEAN                   SessionActive[BCELL_MAX_SESSIONS];
+    ULONG                     SessionIpType[BCELL_MAX_SESSIONS];
+    UCHAR                     SessionCtxType[BCELL_MAX_SESSIONS][16];
+
+    /* Subscribe list cache */
+    ULONG                     SubListLen;
+    UCHAR                     SubListBuf[512];
+
+    /* Last pushed unsolicited indication state */
+    ULONG                     IndSlotState[2];
+    UCHAR                     IndActiveSlot;
+    ULONG                     IndReadyState;
+    CHAR                      IndIccid[24];
+    CHAR                      IndImsi[20];
+    ULONG                     IndRegState;
+    ULONG                     IndRegDataClass;
+    USHORT                    IndMcc;
+    USHORT                    IndMnc;
+    ULONG                     IndPktState;
+    ULONG                     IndPktDataClass;
+    ULONG                     IndSigSysType;
+    SHORT                     IndRsrpDbm;
+    UCHAR                     IndBars;
+    ULONG                     IndIpv4Addr;
+    UCHAR                     IndIpv6Addr[16];
+
+    /* Primary session (SessionId = 0) Raw-IP datapath queues */
     NETPACKETQUEUE            TxQueue;
     BOOLEAN                   TxNotify;
     BOOLEAN                   TxRoom;
@@ -79,74 +238,87 @@ typedef struct _BCELL_DEVICE {
     ULONG                     RxTail;
     BCELL_RX_SLOT            *RxRing;
 
+    /* Datapath statistics */
     volatile LONG             TxPkts;
     volatile LONG             RxPkts;
     volatile LONG             TxDrops;
     volatile LONG             RxDrops;
     volatile LONG             TxWaits;
-    volatile LONG             DhcpReplies;
-    volatile LONG             ArpReplies;
-    volatile LONG             RaReplies;
+    volatile LONGLONG         TxBytes;
+    volatile LONGLONG         RxBytes;
 } BCELL_DEVICE;
 
 typedef struct _BCELL_ADAPTER_CTX {
     BCELL_DEVICE *Dev;
+    ULONG         SessionId;
 } BCELL_ADAPTER_CTX;
 
 typedef struct _BCELL_QUEUE_CTX {
-    BCELL_DEVICE  *Dev;
-    NET_EXTENSION  VaExt;
+    BCELL_DEVICE *Dev;
+    ULONG         SessionId;
+    NET_EXTENSION VaExt;
 } BCELL_QUEUE_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BCELL_DEVICE,      CellGetDevice)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BCELL_ADAPTER_CTX, CellGetAdapter)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BCELL_QUEUE_CTX,   CellGetQueue)
 
-DRIVER_INITIALIZE                         DriverEntry;
-EVT_WDF_DRIVER_DEVICE_ADD                 CellDeviceAdd;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP            CellDeviceCleanup;
-EVT_WDF_TIMER                             CellWatchdogTimer;
-EVT_NET_ADAPTER_SET_RECEIVE_FILTER        CellSetReceiveFilter;
-EVT_NET_ADAPTER_CREATE_TXQUEUE            CellCreateTxQueue;
-EVT_NET_ADAPTER_CREATE_RXQUEUE            CellCreateRxQueue;
-EVT_PACKET_QUEUE_ADVANCE                  CellTxAdvance;
-EVT_PACKET_QUEUE_ADVANCE                  CellRxAdvance;
-EVT_PACKET_QUEUE_CANCEL                   CellTxCancel;
-EVT_PACKET_QUEUE_CANCEL                   CellRxCancel;
-EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED CellTxSetNotification;
-EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED CellRxSetNotification;
-EVT_WDF_OBJECT_CONTEXT_DESTROY            CellTxDestroy;
-EVT_WDF_OBJECT_CONTEXT_DESTROY            CellRxDestroy;
+DRIVER_INITIALIZE                               DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD                       CellDeviceAdd;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP                  CellDeviceCleanup;
+EVT_WDF_DEVICE_PREPARE_HARDWARE                 CellPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE                 CellReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY                         CellD0Entry;
+EVT_WDF_DEVICE_D0_EXIT                          CellD0Exit;
+EVT_MBB_DEVICE_SEND_MBIM_FRAGMENT               CellSendMbimFragment;
+EVT_MBB_DEVICE_RECEIVE_MBIM_FRAGMENT            CellReceiveMbimFragment;
+EVT_MBB_DEVICE_SEND_DEVICE_SERVICE_SESSION_DATA CellSendDeviceServiceSessionData;
+EVT_MBB_DEVICE_CREATE_ADAPTER                   CellCreateAdapter;
+EVT_NET_ADAPTER_CREATE_TXQUEUE                  CellCreateTxQueue;
+EVT_NET_ADAPTER_CREATE_RXQUEUE                  CellCreateRxQueue;
+EVT_PACKET_QUEUE_ADVANCE                        CellTxAdvance;
+EVT_PACKET_QUEUE_ADVANCE                        CellRxAdvance;
+EVT_PACKET_QUEUE_CANCEL                         CellTxCancel;
+EVT_PACKET_QUEUE_CANCEL                         CellRxCancel;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED       CellTxSetNotification;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED       CellRxSetNotification;
+EVT_WDF_OBJECT_CONTEXT_DESTROY                  CellTxDestroy;
+EVT_WDF_OBJECT_CONTEXT_DESTROY                  CellRxDestroy;
 
-/* ---- PASSIVE_LEVEL Safe Registry Telemetry ---- */
-static VOID
-RegDword(PCWSTR Name, ULONG Val)
+/* ---- Endian & Checksum Helpers ---- */
+static __inline USHORT Rd16(const UCHAR *P)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters",
-                                Name, REG_DWORD, &Val, sizeof(Val));
+    return (USHORT)((USHORT)P[0] | ((USHORT)P[1] << 8));
 }
 
-static VOID
-RegStr(PCWSTR Name, PCWSTR Val)
+static __inline ULONG Rd32(const UCHAR *P)
 {
-    SIZE_T cch = 0;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Val) return;
-    if (NT_SUCCESS(RtlStringCchLengthW(Val, 128, &cch))) {
-        (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters",
-                                    Name, REG_SZ, (PVOID)Val, (ULONG)((cch + 1) * sizeof(WCHAR)));
-    }
+    return (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24);
 }
 
-/* ---- Big-Endian & RFC 1071 Checksum Helpers ---- */
+static __inline VOID Wr16(UCHAR *P, USHORT V)
+{
+    P[0] = (UCHAR)(V & 0xFFu);
+    P[1] = (UCHAR)(V >> 8);
+}
+
+static __inline VOID Wr32(UCHAR *P, ULONG V)
+{
+    P[0] = (UCHAR)(V & 0xFFu);
+    P[1] = (UCHAR)((V >> 8) & 0xFFu);
+    P[2] = (UCHAR)((V >> 16) & 0xFFu);
+    P[3] = (UCHAR)(V >> 24);
+}
+
+static __inline VOID Wr64(UCHAR *P, ULONGLONG V)
+{
+    Wr32(P, (ULONG)(V & 0xFFFFFFFFULL));
+    Wr32(P + 4, (ULONG)(V >> 32));
+}
+
 static __inline USHORT GetBe16(const UCHAR *P)
 {
     return (USHORT)(((USHORT)P[0] << 8) | P[1]);
-}
-
-static __inline ULONG GetBe32(const UCHAR *P)
-{
-    return ((ULONG)P[0] << 24) | ((ULONG)P[1] << 16) | ((ULONG)P[2] << 8) | P[3];
 }
 
 static __inline VOID PutBe16(UCHAR *P, USHORT V)
@@ -194,32 +366,27 @@ CsumFinish(ULONG Sum)
     return (USHORT)(~Sum & 0xFFFFu);
 }
 
-/* ---- RX Ring Enqueue ---- */
+/* ---- PASSIVE_LEVEL Non-PII Registry Telemetry ---- */
 static VOID
-CellEnqueueRxEth(BCELL_DEVICE *Dev, const UCHAR *Eth, ULONG Bytes)
+RegDword(PCWSTR Name, ULONG Val)
 {
-    NETPACKETQUEUE rxq;
-    if (Bytes < 14u || Bytes > BCELL_FRAME_MAX) {
-        InterlockedIncrement(&Dev->RxDrops);
-        return;
-    }
-    WdfSpinLockAcquire(Dev->RxLock);
-    if (!Dev->RxRing || ((Dev->RxHead + 1u) % BCELL_RX_SLOTS == Dev->RxTail)) {
-        InterlockedIncrement(&Dev->RxDrops);
-    } else {
-        BCELL_RX_SLOT *s = &Dev->RxRing[Dev->RxHead];
-        RtlCopyMemory(s->Data, Eth, Bytes);
-        s->Bytes = Bytes;
-        Dev->RxHead = (Dev->RxHead + 1u) % BCELL_RX_SLOTS;
-    }
-    rxq = Dev->RxQueue;
-    if (rxq && Dev->RxRing && InterlockedExchange(&Dev->RxNotify, 0) != 0) {
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(rxq);
-    }
-    WdfSpinLockRelease(Dev->RxLock);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters",
+                                Name, REG_DWORD, &Val, sizeof(Val));
 }
 
-/* ---- Defensive TCP SYN MSS Clamping (prevents PMTUD blackholes on sub-1400 carrier MTUs) ---- */
+static VOID
+RegStr(PCWSTR Name, PCWSTR Val)
+{
+    SIZE_T cch = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Val) return;
+    if (NT_SUCCESS(RtlStringCchLengthW(Val, 128, &cch))) {
+        (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters",
+                                    Name, REG_SZ, (PVOID)Val, (ULONG)((cch + 1) * sizeof(WCHAR)));
+    }
+}
+
+/* ---- Defensive TCP SYN MSS Clamping ---- */
 static BOOLEAN
 CellClampTcpSynOptions(UCHAR *Tcp, ULONG TcpLen, USHORT MaxMss)
 {
@@ -253,7 +420,7 @@ CellClampTcpSynOptions(UCHAR *Tcp, ULONG TcpLen, USHORT MaxMss)
 static VOID
 CellClampTcpMssIp4(UCHAR *Ip4, ULONG IpLen, ULONG Mtu)
 {
-    ULONG effMtu = (Mtu >= 1280u && Mtu <= BCELL_MTU) ? Mtu : BCELL_MTU;
+    ULONG effMtu = (Mtu >= 1280u && Mtu <= BCELL_MTU_MAX) ? Mtu : BCELL_MTU_DEFAULT;
     ULONG ihl, totLen, tcpLen;
     UCHAR *tcp;
     if (IpLen < 44u || (Ip4[0] >> 4) != 4u || Ip4[9] != 6u) return;
@@ -279,7 +446,7 @@ CellClampTcpMssIp4(UCHAR *Ip4, ULONG IpLen, ULONG Mtu)
 static VOID
 CellClampTcpMssIp6(UCHAR *Ip6, ULONG IpLen, ULONG Mtu)
 {
-    ULONG effMtu = (Mtu >= 1280u && Mtu <= BCELL_MTU) ? Mtu : BCELL_MTU;
+    ULONG effMtu = (Mtu >= 1280u && Mtu <= BCELL_MTU_MAX) ? Mtu : BCELL_MTU_DEFAULT;
     ULONG payLen;
     UCHAR *tcp;
     if (IpLen < 64u || (Ip6[0] >> 4) != 6u || Ip6[6] != 6u) return;
@@ -299,459 +466,1553 @@ CellClampTcpMssIp6(UCHAR *Ip6, ULONG IpLen, ULONG Mtu)
     }
 }
 
-/* ---- Synthetic IPv6 Router Advertisement (SLAAC /64 + RDNSS + MTU) ---- */
+/* ---- MBIM Arena & Carrier String Helpers ---- */
 static VOID
-CellSendRouterAdv(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, const UCHAR *DstMac)
+MbimArenaInit(MBIM_ARENA *Ar, UCHAR *Buf, ULONG Cap, ULONG FixedSize)
 {
-    UCHAR pkt[14 + 40 + 16 + 8 + 8 + 32 + 40];
-    UCHAR *eth = pkt;
-    UCHAR *ip6 = pkt + 14;
-    UCHAR *ra  = ip6 + 40;
-    ULONG optOff = 16u;
-    ULONG mtu, numDns = 0, icmpLen;
-    const UCHAR *dns1 = NULL, *dns2 = NULL;
+    RtlZeroMemory(Buf, Cap);
+    Ar->Buf = Buf;
+    Ar->Cap = Cap;
+    Ar->End = (FixedSize + 3u) & ~3u;
+}
 
-    if (!Cfg->V6Up || IsIpv6Zero(Cfg->Ipv6Addr)) return;
+static VOID
+MbimPutUtf16Max(MBIM_ARENA *Ar, ULONG PairOff, PCWSTR Str, ULONG MaxChars)
+{
+    ULONG chars = 0;
+    ULONG bytes;
 
-    RtlZeroMemory(pkt, sizeof(pkt));
-    /* Ethernet header */
-    if (DstMac && (DstMac[0] & 0x01u) == 0u) {
-        RtlCopyMemory(eth + 0, DstMac, 6u);
-    } else {
-        eth[0] = 0x33; eth[1] = 0x33;
-        eth[2] = 0x00; eth[3] = 0x00; eth[4] = 0x00; eth[5] = 0x01;
+    if (!Str || !Str[0]) {
+        Wr32(Ar->Buf + PairOff, 0u);
+        Wr32(Ar->Buf + PairOff + 4u, 0u);
+        return;
     }
-    RtlCopyMemory(eth + 6, gGatewayMac, 6u);
-    PutBe16(eth + 12, 0x86DDu);
-
-    /* IPv6 header (Hop Limit MUST be 255 per RFC 4861) */
-    ip6[0] = 0x60;
-    ip6[6] = 58u;   /* Next Header = ICMPv6 */
-    ip6[7] = 255u;  /* Hop Limit = 255 */
-    if (Cfg->Ipv6Gw[0] == 0xFEu && (Cfg->Ipv6Gw[1] & 0xC0u) == 0x80u) {
-        RtlCopyMemory(ip6 + 8, Cfg->Ipv6Gw, 16u);
-    } else {
-        RtlCopyMemory(ip6 + 8, gDefaultGwLinkLocal, 16u);
+    while (Str[chars] != L'\0' && chars < MaxChars) chars++;
+    bytes = chars * sizeof(WCHAR);
+    Ar->End = (Ar->End + 3u) & ~3u;
+    if (bytes == 0 || Ar->End + bytes > Ar->Cap) {
+        Wr32(Ar->Buf + PairOff, 0u);
+        Wr32(Ar->Buf + PairOff + 4u, 0u);
+        return;
     }
-    RtlCopyMemory(ip6 + 24, gAllNodesMulticast, 16u);
+    Wr32(Ar->Buf + PairOff, Ar->End);
+    Wr32(Ar->Buf + PairOff + 4u, bytes);
+    for (ULONG i = 0; i < chars; i++) {
+        Wr16(Ar->Buf + Ar->End + i * 2u, (USHORT)Str[i]);
+    }
+    Ar->End = (Ar->End + bytes + 3u) & ~3u;
+}
 
-    /* ICMPv6 Router Advertisement (type 134) */
-    ra[0] = 134u;
-    ra[1] = 0u;
-    ra[4] = 64u;             /* Cur Hop Limit */
-    ra[5] = 0x00u;           /* M=0, O=0 (pure SLAAC + RDNSS) */
-    PutBe16(ra + 6, 1800u);  /* Router Lifetime = 1800s */
+static VOID
+MbimPutAsciiMax(MBIM_ARENA *Ar, ULONG PairOff, const CHAR *Str, ULONG MaxChars)
+{
+    WCHAR wbuf[64];
+    ULONG n = 0;
+    ULONG lim = (MaxChars < RTL_NUMBER_OF(wbuf) - 1u) ? MaxChars : (RTL_NUMBER_OF(wbuf) - 1u);
 
-    /* Option 1: Source Link-Layer Address (8B) */
-    ra[optOff + 0] = 1u;
-    ra[optOff + 1] = 1u;
-    RtlCopyMemory(ra + optOff + 2, gGatewayMac, 6u);
-    optOff += 8u;
-
-    /* Option 5: MTU (8B) */
-    mtu = (Cfg->Mtu >= 1280u && Cfg->Mtu <= 1500u) ? Cfg->Mtu : 1400u;
-    ra[optOff + 0] = 5u;
-    ra[optOff + 1] = 1u;
-    PutBe32(ra + optOff + 4, mtu);
-    optOff += 8u;
-
-    /* Option 3: Prefix Information (32B, /64, L=0 off-link per 3GPP, A=1 autonomous) */
-    ra[optOff + 0] = 3u;
-    ra[optOff + 1] = 4u;
-    ra[optOff + 2] = 64u;
-    ra[optOff + 3] = 0x40u;  /* A=1, L=0 */
-    PutBe32(ra + optOff + 4, 7200u); /* Valid Lifetime */
-    PutBe32(ra + optOff + 8, 3600u); /* Preferred Lifetime */
-    RtlCopyMemory(ra + optOff + 16, Cfg->Ipv6Addr, 8u); /* /64 network prefix */
-    optOff += 32u;
-
-    /* Option 25: RFC 8106 Recursive DNS Server (RDNSS) */
-    if (!IsIpv6Zero(Cfg->Ipv6Dns1)) {
-        dns1 = Cfg->Ipv6Dns1;
-        numDns = 1u;
-        if (!IsIpv6Zero(Cfg->Ipv6Dns2)) {
-            dns2 = Cfg->Ipv6Dns2;
-            numDns = 2u;
+    if (Str) {
+        while (Str[n] != '\0' && n < lim) {
+            wbuf[n] = (WCHAR)(UCHAR)Str[n];
+            n++;
         }
+    }
+    wbuf[n] = L'\0';
+    MbimPutUtf16Max(Ar, PairOff, wbuf, MaxChars);
+}
+
+static UCHAR
+CellActiveSlot(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg)
+{
+    if (Dev->SelectedSlot <= 1u) return Dev->SelectedSlot;
+    if (Cfg->PreferredSim <= 1u) return Cfg->PreferredSim;
+    if (Cfg->ActiveSim <= 1u) return Cfg->ActiveSim;
+    return 0u;
+}
+
+static VOID
+CellFormatProviderStrings(const BIXI_MODEM_SIM_INFO *Sim, WCHAR *IdOut, SIZE_T IdCch, WCHAR *NameOut, SIZE_T NameCch)
+{
+    USHORT mcc = Sim->Mcc;
+    USHORT mnc = Sim->Mnc;
+
+    IdOut[0]   = L'\0';
+    NameOut[0] = L'\0';
+    if (mcc < 100u || mcc > 999u) {
+        if (Sim->CardState == 1u) {
+            mcc = 460u;
+            mnc = 1u;
+        } else {
+            return;
+        }
+    }
+
+    if (mnc >= 100u) {
+        (VOID)RtlStringCchPrintfW(IdOut, IdCch, L"%03u%03u", (ULONG)mcc, (ULONG)(mnc % 1000u));
     } else {
-        dns1 = gFallbackDns6;
-        numDns = 1u;
-    }
-    ra[optOff + 0] = 25u;
-    ra[optOff + 1] = (UCHAR)(1u + 2u * numDns);
-    PutBe32(ra + optOff + 4, 3600u);
-    RtlCopyMemory(ra + optOff + 8, dns1, 16u);
-    if (numDns == 2u && dns2) {
-        RtlCopyMemory(ra + optOff + 24, dns2, 16u);
-    }
-    optOff += 8u + 16u * numDns;
-
-    icmpLen = optOff;
-    PutBe16(ip6 + 4, (USHORT)icmpLen);
-    {
-        UCHAR ph[8];
-        ULONG sum = CsumAddBytes(0, ip6 + 8, 32u);
-        PutBe32(ph + 0, icmpLen);
-        ph[4] = 0; ph[5] = 0; ph[6] = 0; ph[7] = 58u;
-        sum = CsumAddBytes(sum, ph, 8u);
-        sum = CsumAddBytes(sum, ra, icmpLen);
-        PutBe16(ra + 2, CsumFinish(sum));
+        (VOID)RtlStringCchPrintfW(IdOut, IdCch, L"%03u%02u", (ULONG)mcc, (ULONG)mnc);
     }
 
-    InterlockedIncrement(&Dev->RaReplies);
-    CellEnqueueRxEth(Dev, pkt, 14u + 40u + icmpLen);
+    if (mcc == 460u) {
+        if (mnc == 1u || mnc == 6u || mnc == 9u || mnc == 10u) {
+            (VOID)RtlStringCchCopyW(NameOut, NameCch, L"\x4E2D\x56FD\x8054\x901A"); /* 中国联通 */
+            return;
+        }
+        if (mnc == 0u || mnc == 2u || mnc == 4u || mnc == 7u || mnc == 8u || mnc == 13u) {
+            (VOID)RtlStringCchCopyW(NameOut, NameCch, L"\x4E2D\x56FD\x79FB\x52A8"); /* 中国移动 */
+            return;
+        }
+        if (mnc == 3u || mnc == 5u || mnc == 11u || mnc == 12u) {
+            (VOID)RtlStringCchCopyW(NameOut, NameCch, L"\x4E2D\x56FD\x7535\x4FE1"); /* 中国电信 */
+            return;
+        }
+        if (mnc == 15u) {
+            (VOID)RtlStringCchCopyW(NameOut, NameCch, L"\x4E2D\x56FD\x5E7F\x7535"); /* 中国广电 */
+            return;
+        }
+    }
+
+    if (Sim->Operator[0] != '\0') {
+        ULONG i = 0;
+        while (Sim->Operator[i] != '\0' && i + 1u < NameCch && i < 20u) {
+            NameOut[i] = (WCHAR)(UCHAR)Sim->Operator[i];
+            i++;
+        }
+        NameOut[i] = L'\0';
+        return;
+    }
+    (VOID)RtlStringCchPrintfW(NameOut, NameCch, L"PLMN %03u-%02u", (ULONG)mcc, (ULONG)mnc);
 }
 
-/* ---- Synthetic IPv6 Neighbor Advertisement (DAD-Safe) ---- */
-static VOID
-CellHandleNeighborSol(BCELL_DEVICE *Dev, const UCHAR *Eth, ULONG Total)
+static PCWSTR
+CellDefaultApn(const BCELL_DEVICE *Dev, const BIXI_MODEM_SIM_INFO *Sim)
 {
-    const UCHAR *ip6 = Eth + 14;
-    const UCHAR *ns  = ip6 + 40;
-    UCHAR pkt[14 + 40 + 32];
-    UCHAR *rEth = pkt;
-    UCHAR *rIp6 = pkt + 14;
-    UCHAR *na   = rIp6 + 40;
-
-    if (Total < 14u + 40u + 24u) return;
-    /* NEVER answer DAD Neighbor Solicitations (Source IPv6 == ::) */
-    if (IsIpv6Zero(ip6 + 8)) return;
-    /* Never claim Windows's own source IPv6 address */
-    if (RtlCompareMemory(ns + 8, ip6 + 8, 16u) == 16u) return;
-
-    RtlZeroMemory(pkt, sizeof(pkt));
-    RtlCopyMemory(rEth + 0, Eth + 6, 6u);
-    RtlCopyMemory(rEth + 6, gGatewayMac, 6u);
-    PutBe16(rEth + 12, 0x86DDu);
-
-    rIp6[0] = 0x60;
-    PutBe16(rIp6 + 4, 32u);
-    rIp6[6] = 58u;
-    rIp6[7] = 255u; /* RFC 4861: Hop Limit MUST be 255 */
-    RtlCopyMemory(rIp6 + 8,  ns + 8,  16u); /* Source = solicited target */
-    RtlCopyMemory(rIp6 + 24, ip6 + 8, 16u); /* Dest   = requester */
-
-    na[0] = 136u;   /* Neighbor Advertisement */
-    na[1] = 0u;
-    na[4] = 0xE0u;  /* Router | Solicited | Override */
-    RtlCopyMemory(na + 8, ns + 8, 16u);
-    na[24] = 2u;    /* Option 2: Target Link-Layer Address */
-    na[25] = 1u;
-    RtlCopyMemory(na + 26, gGatewayMac, 6u);
-
-    {
-        UCHAR ph[8];
-        ULONG sum = CsumAddBytes(0, rIp6 + 8, 32u);
-        PutBe32(ph + 0, 32u);
-        ph[4] = 0; ph[5] = 0; ph[6] = 0; ph[7] = 58u;
-        sum = CsumAddBytes(sum, ph, 8u);
-        sum = CsumAddBytes(sum, na, 32u);
-        PutBe16(na + 2, CsumFinish(sum));
+    if (Dev->CustomApn[0] != L'\0') return Dev->CustomApn;
+    if (Sim->Mcc == 460u) {
+        if (Sim->Mnc == 1u || Sim->Mnc == 6u || Sim->Mnc == 9u || Sim->Mnc == 10u) return L"3gnet";
+        if (Sim->Mnc == 0u || Sim->Mnc == 2u || Sim->Mnc == 4u || Sim->Mnc == 7u || Sim->Mnc == 8u) return L"cmnet";
+        if (Sim->Mnc == 3u || Sim->Mnc == 5u || Sim->Mnc == 11u) return L"ctnet";
+        if (Sim->Mnc == 15u) return L"cbnet";
     }
-
-    CellEnqueueRxEth(Dev, pkt, sizeof(pkt));
+    return L"internet";
 }
 
-/* ---- DAD-Safe ARP Responder ---- */
-static VOID
-CellHandleArp(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, const UCHAR *Eth, ULONG Total)
+/* ---- Derived MBIM States ---- */
+static ULONG
+CellSlotState(const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx)
 {
-    const UCHAR *arp = Eth + 14;
-    ULONG tpa;
-    UCHAR pkt[42];
-    UCHAR *rArp = pkt + 14;
+    const BIXI_MODEM_SIM_INFO *sim;
+    if (SlotIdx >= 2u || !Cfg->ModemReady) return 0u; /* UICCSlotStateUnknown */
+    sim = &Cfg->Sim[SlotIdx];
+    if (sim->CardState == 0u) return 3u; /* UICCSlotStateEmpty */
+    if (sim->CardState == 2u) return 6u; /* UICCSlotStateError */
+    if (sim->AppState == 7u || sim->RegState == 1u) return 5u; /* UICCSlotStateActive */
+    return 4u; /* UICCSlotStateNotReady */
+}
 
-    if (Total < 42u || !Cfg->V4Up || Cfg->Ipv4Addr == 0) return;
-    if (GetBe16(arp + 0) != 0x0001u || GetBe16(arp + 2) != 0x0800u ||
-        arp[4] != 6u || arp[5] != 4u || GetBe16(arp + 6) != 0x0001u) {
+static ULONG
+CellReadyState(const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx)
+{
+    const BIXI_MODEM_SIM_INFO *sim;
+    if (!Cfg->ModemReady || SlotIdx >= 2u) return 0u; /* NotInitialized */
+    sim = &Cfg->Sim[SlotIdx];
+    if (sim->CardState == 0u) return 2u; /* SimNotInserted */
+    if (sim->CardState == 2u) return 3u; /* BadSim */
+    if (sim->AppState == 7u || sim->RegState == 1u) return 1u; /* Initialized */
+    return 0u;
+}
+
+static ULONG
+CellDataClassForRat(UCHAR Rat, BOOLEAN Ex2)
+{
+    if (Rat == 12u) return Ex2 ? MBIM_DATA_CLASS_5G_SA : MBIM_DATA_CLASS_LTE;
+    if (Rat == 8u)  return MBIM_DATA_CLASS_LTE;
+    if (Rat == 5u || Rat == 9u) return (MBIM_DATA_CLASS_HSDPA | MBIM_DATA_CLASS_HSUPA);
+    if (Rat == 4u)  return MBIM_DATA_CLASS_EDGE;
+    return Ex2 ? MBIM_DATA_CLASS_5G_SA : MBIM_DATA_CLASS_LTE;
+}
+
+static ULONG
+CellRegState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx, ULONG *AvailDataClassOut)
+{
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[SlotIdx];
+    ULONG reg = 1u; /* MBIMRegisterStateDeregistered */
+
+    if (AvailDataClassOut) *AvailDataClassOut = MBIM_DATA_CLASS_NONE;
+    if (!Dev->SwRadioOn || !Cfg->ModemReady || sim->CardState != 1u) return 1u;
+
+    if (sim->RegState == 1u) {
+        reg = sim->Roaming ? 4u : 3u; /* Roaming (4) or Home (3) */
+        if (AvailDataClassOut) *AvailDataClassOut = CellDataClassForRat(sim->Rat, Dev->Ex2);
+    } else if (sim->RegState == 3u) {
+        reg = 6u; /* Denied */
+    } else {
+        reg = 2u; /* Searching */
+    }
+    return reg;
+}
+
+static ULONG
+CellPacketServiceState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR SlotIdx, ULONG *CurDataClassOut)
+{
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[SlotIdx];
+    if (CurDataClassOut) *CurDataClassOut = MBIM_DATA_CLASS_NONE;
+    if (!Dev->SwRadioOn || !Cfg->ModemReady || sim->CardState != 1u || sim->RegState != 1u) {
+        return 4u; /* MBIMPacketServiceStateDetached */
+    }
+    if (!Cfg->LinkUp) {
+        return 1u; /* MBIMPacketServiceStateAttaching (wait until WDS IPv4/IPv6 runtime settings are ready) */
+    }
+    if (CurDataClassOut) *CurDataClassOut = CellDataClassForRat(sim->Rat, Dev->Ex2);
+    return 2u; /* MBIMPacketServiceStateAttached */
+}
+
+/* ---- MBIM Payload Builders ---- */
+static ULONG
+BuildDeviceCaps(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, BOOLEAN IsV2, UCHAR *Out, ULONG Cap)
+{
+    MBIM_ARENA ar;
+    ULONG fixed = IsV2 ? 68u : 64u;
+    ULONG dataClasses = 0x3Fu | (Dev->Ex2 ? (MBIM_DATA_CLASS_5G_NSA | MBIM_DATA_CLASS_5G_SA) : 0u);
+    const CHAR *imei = (Cfg->Imei[0] != '\0') ? Cfg->Imei : "862505070000015";
+    const CHAR *fw   = (Cfg->FwRev[0] != '\0') ? Cfg->FwRev : "MPSS.DE.7.0-SM8750";
+
+    MbimArenaInit(&ar, Out, Cap, fixed);
+    Wr32(Out + 0,  1u);          /* MBIMDeviceTypeEmbedded */
+    Wr32(Out + 4,  1u);          /* MBIMCellularClassGsm */
+    Wr32(Out + 8,  1u);          /* MBIMVoiceClassNoVoice */
+    Wr32(Out + 12, 2u);          /* MBIMSimClassSimRemovable */
+    Wr32(Out + 16, dataClasses);
+    Wr32(Out + 20, 0u);          /* MBIMSmsCapsNone */
+    Wr32(Out + 24, 1u);          /* MBIMCtrlCapsRegManual */
+    Wr32(Out + 28, BCELL_MAX_SESSIONS);
+    Wr32(Out + 32, 0u);
+    Wr32(Out + 36, 0u);
+    MbimPutAsciiMax(&ar, 40u, imei, 15u);
+    MbimPutAsciiMax(&ar, 48u, fw,   30u);
+    MbimPutUtf16Max(&ar, 56u, L"Snapdragon X80 5G", 30u);
+    if (IsV2) {
+        Wr32(Out + 64, 0u);      /* ExecutorIndex = 0 */
+    }
+    return ar.End;
+}
+
+static ULONG
+BuildSubscriberReady(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out, ULONG Cap)
+{
+    MBIM_ARENA ar;
+    UCHAR slot = CellActiveSlot(Dev, Cfg);
+    ULONG ready = CellReadyState(Cfg, slot);
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[slot];
+
+    MbimArenaInit(&ar, Out, Cap, 28u);
+    Wr32(Out + 0, ready);
+    if (ready == 1u) {
+        MbimPutAsciiMax(&ar, 4u,  sim->Imsi,  15u);
+        MbimPutAsciiMax(&ar, 12u, sim->Iccid, 20u);
+    } else if (sim->CardState == 1u && sim->Iccid[0] != '\0') {
+        MbimPutAsciiMax(&ar, 12u, sim->Iccid, 20u);
+    }
+    Wr32(Out + 20, 0u); /* ReadyInfo = None */
+    Wr32(Out + 24, 0u); /* ElementCount = 0 */
+    return ar.End;
+}
+
+static ULONG
+BuildRadioState(const BCELL_DEVICE *Dev, UCHAR *Out)
+{
+    Wr32(Out + 0, 1u); /* HwRadioState = On */
+    Wr32(Out + 4, Dev->SwRadioOn ? 1u : 0u);
+    return 8u;
+}
+
+static ULONG
+BuildPinInfo(UCHAR *Out)
+{
+    Wr32(Out + 0, 0u);          /* MBIMPinTypeNone */
+    Wr32(Out + 4, 0u);          /* MBIMPinStateUnlocked */
+    Wr32(Out + 8, 0xFFFFFFFFu); /* RemainingAttempts */
+    return 12u;
+}
+
+static ULONG
+BuildPinList(UCHAR *Out)
+{
+    RtlZeroMemory(Out, 160u);
+    for (ULONG i = 0; i < 10u; i++) {
+        UCHAR *d = Out + i * 16u;
+        if (i < 2u) {
+            Wr32(d + 0,  2u); /* MBIMPinModeDisabled */
+            Wr32(d + 4,  1u); /* MBIMPinFormatNumeric */
+            Wr32(d + 8,  4u);
+            Wr32(d + 12, 8u);
+        } else {
+            Wr32(d + 0,  0u); /* MBIMPinModeNotSupported */
+            Wr32(d + 4,  0u); /* MBIMPinFormatUnknown */
+            Wr32(d + 8,  0xFFFFFFFFu);
+            Wr32(d + 12, 0xFFFFFFFFu);
+        }
+    }
+    return 160u;
+}
+
+static ULONG
+BuildSingleProvider(const BIXI_MODEM_SIM_INFO *Sim, UCHAR *Out, ULONG Cap)
+{
+    MBIM_ARENA ar;
+    WCHAR pid[16], pname[32];
+    ULONG pstate = (Sim->RegState == 1u) ? 0x13u : 0x03u; /* HOME | VISIBLE [| REGISTERED] */
+
+    CellFormatProviderStrings(Sim, pid, RTL_NUMBER_OF(pid), pname, RTL_NUMBER_OF(pname));
+    MbimArenaInit(&ar, Out, Cap, 32u);
+    MbimPutUtf16Max(&ar, 0u,  pid,   6u);
+    Wr32(Out + 8, pstate);
+    MbimPutUtf16Max(&ar, 12u, pname, 20u);
+    Wr32(Out + 20, 1u);          /* MBIMCellularClassGsm */
+    Wr32(Out + 24, 0xFFFFFFFFu);
+    Wr32(Out + 28, 0xFFFFFFFFu);
+    return ar.End;
+}
+
+static ULONG
+BuildProviderList(const BIXI_MODEM_SIM_INFO *Sim, UCHAR *Out, ULONG Cap)
+{
+    if (Sim->CardState != 1u || (Sim->Mcc < 100u && Sim->RegState != 1u)) {
+        Wr32(Out, 0u);
+        return 4u;
+    }
+    {
+        ULONG elemLen = BuildSingleProvider(Sim, Out + 12u, Cap - 12u);
+        Wr32(Out + 0, 1u);
+        Wr32(Out + 4, 12u);
+        Wr32(Out + 8, elemLen);
+        return 12u + elemLen;
+    }
+}
+
+static ULONG
+BuildRegisterState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out, ULONG Cap)
+{
+    MBIM_ARENA ar;
+    UCHAR slot = CellActiveSlot(Dev, Cfg);
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[slot];
+    ULONG availDc = 0;
+    ULONG reg = CellRegState(Dev, Cfg, slot, &availDc);
+    ULONG fixed = Dev->Ex2 ? 52u : 48u;
+    WCHAR pid[16], pname[32];
+
+    MbimArenaInit(&ar, Out, Cap, fixed);
+    Wr32(Out + 0,  0u);  /* NwError */
+    Wr32(Out + 4,  reg);
+    Wr32(Out + 8,  1u);  /* MBIMRegisterModeAutomatic */
+    Wr32(Out + 12, availDc);
+    Wr32(Out + 16, 1u);  /* MBIMCellularClassGsm */
+    if (reg == 3u || reg == 4u || (sim->CardState == 1u && sim->Mcc >= 100u)) {
+        CellFormatProviderStrings(sim, pid, RTL_NUMBER_OF(pid), pname, RTL_NUMBER_OF(pname));
+        MbimPutUtf16Max(&ar, 20u, pid,   6u);
+        MbimPutUtf16Max(&ar, 28u, pname, 20u);
+    }
+    Wr32(Out + 44, 2u);  /* MBIM_REGISTRATION_PACKET_SERVICE_AUTOMATIC_ATTACH */
+    if (Dev->Ex2) {
+        Wr32(Out + 48, 0xFFu); /* PreferredDataClasses */
+    }
+    return ar.End;
+}
+
+static ULONG
+BuildPacketService(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out)
+{
+    UCHAR slot = CellActiveSlot(Dev, Cfg);
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[slot];
+    ULONG curDc = 0;
+    ULONG state = CellPacketServiceState(Dev, Cfg, slot, &curDc);
+    ULONGLONG ul = 0, dl = 0;
+
+    if (state == 2u) {
+        if (sim->Rat == 12u) {
+            ul = 250000000ULL;
+            dl = 2000000000ULL;
+        } else if (sim->Rat == 8u) {
+            ul = 50000000ULL;
+            dl = 300000000ULL;
+        } else {
+            ul = 5760000ULL;
+            dl = 42000000ULL;
+        }
+    }
+
+    Wr32(Out + 0,  0u);
+    Wr32(Out + 4,  state);
+    Wr32(Out + 8,  curDc);
+    Wr64(Out + 12, ul);
+    Wr64(Out + 20, dl);
+    if (Dev->Ex2) {
+        Wr32(Out + 28, (state == 2u && sim->Rat == 12u) ? 1u : 0u); /* MBIMFrequencyRange1 (Sub-6GHz) */
+        return 32u;
+    }
+    return 28u;
+}
+
+static ULONG
+BuildSignalState(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out)
+{
+    UCHAR slot = CellActiveSlot(Dev, Cfg);
+    const BIXI_MODEM_SIM_INFO *sim = &Cfg->Sim[slot];
+    BOOLEAN registered = (Dev->SwRadioOn && Cfg->ModemReady && sim->CardState == 1u && sim->RegState == 1u);
+    LONG rsrpDbm = (LONG)sim->RsrpDbm;
+    ULONG rssi = 99u;
+
+    if (registered && rsrpDbm > -140 && rsrpDbm <= -30) {
+        LONG mapped = (rsrpDbm + 140) * 31 / 65;
+        if (mapped < 2) mapped = 2;
+        if (mapped > 31) mapped = 31;
+        rssi = (ULONG)mapped;
+    }
+
+    if (!Dev->Ex2) {
+        Wr32(Out + 0,  rssi);
+        Wr32(Out + 4,  99u);
+        Wr32(Out + 8,  Dev->SignalInterval);
+        Wr32(Out + 12, Dev->RssiThreshold);
+        Wr32(Out + 16, Dev->ErrorThreshold);
+        return 20u;
+    }
+
+    /* MBIMEx 2.0: MBIM_SIGNAL_STATE_INFO_V2 + MBIM_RSRP_SNR_INFO drives Windows 11 5G/LTE 0..5 signal bars */
+    if (registered && (sim->Rat == 12u || sim->Rat == 8u)) {
+        LONG codedRsrp = 127;
+        LONG codedSnr  = 128;
+        ULONG sysType  = (sim->Rat == 12u) ? MBIM_DATA_CLASS_5G_SA : MBIM_DATA_CLASS_LTE;
+
+        if (rsrpDbm >= -156 && rsrpDbm <= -30) {
+            codedRsrp = rsrpDbm + 157;
+            if (codedRsrp < 0)   codedRsrp = 0;
+            if (codedRsrp > 126) codedRsrp = 126;
+        }
+        if (sim->SnrTenths > -1000 && sim->SnrTenths <= 500) {
+            codedSnr = ((LONG)sim->SnrTenths + 235) / 5;
+            if (codedSnr < 0)   codedSnr = 0;
+            if (codedSnr > 127) codedSnr = 127;
+        }
+
+        Wr32(Out + 0,  99u); /* Spec: RSSI MUST be 99 when reporting RSRP/SNR */
+        Wr32(Out + 4,  99u);
+        Wr32(Out + 8,  Dev->SignalInterval);
+        Wr32(Out + 12, Dev->RssiThreshold);
+        Wr32(Out + 16, Dev->ErrorThreshold);
+        Wr32(Out + 20, 28u); /* RsrpSnrOffset */
+        Wr32(Out + 24, 24u); /* RsrpSnrSize = 4 (ElementCount) + 20 (MBIM_RSRP_SNR_INFO) */
+        Wr32(Out + 28, 1u);  /* ElementCount = 1 */
+        Wr32(Out + 32, (ULONG)codedRsrp);
+        Wr32(Out + 36, (ULONG)codedSnr);
+        Wr32(Out + 40, Dev->RsrpThreshold);
+        Wr32(Out + 44, Dev->SnrThreshold);
+        Wr32(Out + 48, sysType);
+        return 52u;
+    }
+
+    Wr32(Out + 0,  registered ? rssi : 99u);
+    Wr32(Out + 4,  99u);
+    Wr32(Out + 8,  Dev->SignalInterval);
+    Wr32(Out + 12, Dev->RssiThreshold);
+    Wr32(Out + 16, Dev->ErrorThreshold);
+    Wr32(Out + 20, 0u);
+    Wr32(Out + 24, 0u);
+    return 28u;
+}
+
+static ULONG
+ResolveEffectiveIpType(ULONG ReqIpType, const BIXI_MODEM_NET_CONFIG *Cfg)
+{
+    BOOLEAN v4 = (Cfg->V4Up && Cfg->Ipv4Addr != 0u);
+    BOOLEAN v6 = (Cfg->V6Up && !IsIpv6Zero(Cfg->Ipv6Addr));
+
+    if (ReqIpType == 1u) return v4 ? 1u : 0u;
+    if (ReqIpType == 2u) return v6 ? 2u : 0u;
+    if (v4 && v6) return (ReqIpType == 3u) ? 3u : 4u;
+    if (v4) return 1u;
+    if (v6) return 2u;
+    return 0u;
+}
+
+static ULONG
+BuildConnectInfo(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, ULONG SessionId, UCHAR *Out)
+{
+    BOOLEAN active = (SessionId < BCELL_MAX_SESSIONS) ? Dev->SessionActive[SessionId] : FALSE;
+    ULONG ipType = 0u;
+
+    if (active) {
+        ipType = ResolveEffectiveIpType(Dev->SessionIpType[SessionId], Cfg);
+        if (ipType == 0u) active = FALSE;
+    }
+
+    Wr32(Out + 0,  SessionId);
+    Wr32(Out + 4,  active ? 1u : 3u); /* 1=Activated, 3=Deactivated */
+    Wr32(Out + 8,  0u);               /* VoiceCallState = None */
+    Wr32(Out + 12, ipType);
+    if (SessionId < BCELL_MAX_SESSIONS) {
+        RtlCopyMemory(Out + 16, Dev->SessionCtxType[SessionId], 16u);
+    } else {
+        RtlCopyMemory(Out + 16, gUuidContextInternet, 16u);
+    }
+    Wr32(Out + 32, 0u);               /* NwError */
+    return 36u;
+}
+
+static ULONG
+BuildProvisionedContexts(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out, ULONG Cap)
+{
+    UCHAR slot = CellActiveSlot(Dev, Cfg);
+    PCWSTR apn = CellDefaultApn(Dev, &Cfg->Sim[slot]);
+    MBIM_ARENA ctxAr;
+
+    MbimArenaInit(&ctxAr, Out + 12u, Cap - 12u, 52u);
+    Wr32(Out + 12u + 0u, 0u); /* ContextId = 0 */
+    RtlCopyMemory(Out + 12u + 4u, gUuidContextInternet, 16u);
+    MbimPutUtf16Max(&ctxAr, 20u, apn, 50u);
+    Wr32(Out + 12u + 44u, 0u); /* Compression = None */
+    Wr32(Out + 12u + 48u, 0u); /* AuthProtocol = None */
+
+    Wr32(Out + 0, 1u);
+    Wr32(Out + 4, 12u);
+    Wr32(Out + 8, ctxAr.End);
+    return 12u + ctxAr.End;
+}
+
+static VOID
+DeriveIpv4SubnetAndGw(const BIXI_MODEM_NET_CONFIG *Cfg, ULONG *PrefixOut, ULONG *GwOut)
+{
+    ULONG ip = Cfg->Ipv4Addr;
+    ULONG gw = Cfg->Ipv4Gw;
+    ULONG mask = Cfg->Ipv4Mask ? Cfg->Ipv4Mask : 0xFFFFFF00u;
+    ULONG prefix = 0;
+
+    if (mask == 0xFFFFFFFFu) mask = 0xFFFFFFFCu;
+    if (gw == 0u || gw == ip) {
+        if ((ip & ~mask) == 0u || (ip & ~mask) == (~mask)) mask = 0xFFFFFF00u;
+        gw = (ip & mask) | (((ip & 3u) == 1u) ? 2u : 1u);
+        if (gw == ip) gw = (ip ^ 1u);
+    }
+    while (mask != 0u && ((ip & mask) != (gw & mask) || (ip & ~mask) == 0u || (ip & ~mask) == ~mask)) {
+        mask <<= 1;
+    }
+    if (mask == 0u) mask = 0xFF000000u;
+
+    for (ULONG b = 31u; b < 32u; b--) {
+        if (mask & (1UL << b)) prefix++;
+        else break;
+    }
+    if (prefix == 0u || prefix > 30u) prefix = 24u;
+    *PrefixOut = prefix;
+    *GwOut     = gw;
+}
+
+static ULONG
+BuildIpConfiguration(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, ULONG SessionId, UCHAR *Out, ULONG Cap)
+{
+    BOOLEAN active = (SessionId == 0u && Dev->SessionActive[0] && Cfg->LinkUp);
+    ULONG reqType = (SessionId < BCELL_MAX_SESSIONS) ? Dev->SessionIpType[SessionId] : 0u;
+    BOOLEAN wantV4 = (reqType != 2u);
+    BOOLEAN wantV6 = (reqType != 1u);
+    BOOLEAN hasV4 = (active && wantV4 && Cfg->V4Up && Cfg->Ipv4Addr != 0u);
+    BOOLEAN hasV6 = (active && wantV6 && Cfg->V6Up && !IsIpv6Zero(Cfg->Ipv6Addr));
+    ULONG mtu = (Cfg->Mtu >= 1280u && Cfg->Mtu <= BCELL_MTU_MAX) ? Cfg->Mtu : BCELL_MTU_DEFAULT;
+    ULONG off = 60u;
+
+    if (Cap < 256u) return 0u;
+    RtlZeroMemory(Out, 256u);
+    Wr32(Out + 0, SessionId);
+
+    if (hasV4) {
+        ULONG prefix = 24u, gw = 0u;
+        ULONG dns1 = Cfg->Ipv4Dns1 ? Cfg->Ipv4Dns1 : 0xDF050505u; /* 223.5.5.5 */
+        ULONG dns2 = Cfg->Ipv4Dns2 ? Cfg->Ipv4Dns2 : 0x771D1D1Du; /* 119.29.29.29 */
+        ULONG dnsCnt = (dns2 != 0u && dns2 != dns1) ? 2u : 1u;
+
+        DeriveIpv4SubnetAndGw(Cfg, &prefix, &gw);
+
+        Wr32(Out + 4,  0x0Fu); /* Addr | Gw | Dns | Mtu */
+        Wr32(Out + 12, 1u);
+        Wr32(Out + 16, off);
+        Wr32(Out + off, prefix);
+        PutBe32(Out + off + 4u, Cfg->Ipv4Addr);
+        off += 8u;
+
+        Wr32(Out + 28, off);
+        PutBe32(Out + off, gw);
+        off += 4u;
+
+        Wr32(Out + 36, dnsCnt);
+        Wr32(Out + 40, off);
+        PutBe32(Out + off, dns1);
+        off += 4u;
+        if (dnsCnt == 2u) {
+            PutBe32(Out + off, dns2);
+            off += 4u;
+        }
+        Wr32(Out + 52, mtu);
+    }
+
+    if (hasV6) {
+        ULONG pfx6 = (Cfg->Ipv6PrefixLen >= 1u && Cfg->Ipv6PrefixLen <= 128u) ? Cfg->Ipv6PrefixLen : 64u;
+        const UCHAR *gw6 = (!IsIpv6Zero(Cfg->Ipv6Gw) && !RtlEqualMemory(Cfg->Ipv6Gw, Cfg->Ipv6Addr, 16u))
+                           ? Cfg->Ipv6Gw : gDefaultGwLinkLocal;
+        const UCHAR *d6a = !IsIpv6Zero(Cfg->Ipv6Dns1) ? Cfg->Ipv6Dns1 : gFallbackDns6A;
+        const UCHAR *d6b = !IsIpv6Zero(Cfg->Ipv6Dns2) ? Cfg->Ipv6Dns2 : gFallbackDns6B;
+        ULONG dns6Cnt = !RtlEqualMemory(d6a, d6b, 16u) ? 2u : 1u;
+
+        Wr32(Out + 8,  0x0Fu); /* Addr | Gw | Dns | Mtu */
+        Wr32(Out + 20, 1u);
+        Wr32(Out + 24, off);
+        Wr32(Out + off, pfx6);
+        RtlCopyMemory(Out + off + 4u, Cfg->Ipv6Addr, 16u);
+        off += 20u;
+
+        Wr32(Out + 32, off);
+        RtlCopyMemory(Out + off, gw6, 16u);
+        off += 16u;
+
+        Wr32(Out + 44, dns6Cnt);
+        Wr32(Out + 48, off);
+        RtlCopyMemory(Out + off, d6a, 16u);
+        off += 16u;
+        if (dns6Cnt == 2u) {
+            RtlCopyMemory(Out + off, d6b, 16u);
+            off += 16u;
+        }
+        Wr32(Out + 56, mtu);
+    }
+
+    return off;
+}
+
+static ULONG
+BuildDeviceServices(UCHAR *Out)
+{
+    static const ULONG basicCids[] = {
+        MBIM_CID_DEVICE_CAPS,
+        MBIM_CID_SUBSCRIBER_READY_STATUS,
+        MBIM_CID_RADIO_STATE,
+        MBIM_CID_PIN,
+        MBIM_CID_PIN_LIST,
+        MBIM_CID_HOME_PROVIDER,
+        MBIM_CID_PREFERRED_PROVIDERS,
+        MBIM_CID_VISIBLE_PROVIDERS,
+        MBIM_CID_REGISTER_STATE,
+        MBIM_CID_PACKET_SERVICE,
+        MBIM_CID_SIGNAL_STATE,
+        MBIM_CID_CONNECT,
+        MBIM_CID_PROVISIONED_CONTEXTS,
+        MBIM_CID_IP_CONFIGURATION,
+        MBIM_CID_DEVICE_SERVICES,
+        MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST,
+        MBIM_CID_PACKET_STATISTICS,
+        MBIM_CID_NETWORK_IDLE_HINT,
+        MBIM_CID_EMERGENCY_MODE,
+        MBIM_CID_IP_PACKET_FILTERS,
+    };
+    static const ULONG extCids[] = {
+        MBIM_CID_MS_SYS_CAPS,
+        MBIM_CID_MS_DEVICE_CAPS_V2,
+        MBIM_CID_MS_DEVICE_SLOT_MAPPINGS,
+        MBIM_CID_MS_SLOT_INFO_STATUS,
+        MBIM_CID_MS_VERSION,
+    };
+    ULONG svc0Off = 24u;
+    ULONG svc0Len = 28u + (ULONG)sizeof(basicCids);
+    ULONG svc1Off = svc0Off + svc0Len;
+    ULONG svc1Len = 28u + (ULONG)sizeof(extCids);
+    UCHAR *s0 = Out + svc0Off;
+    UCHAR *s1 = Out + svc1Off;
+
+    RtlZeroMemory(Out, svc1Off + svc1Len);
+    Wr32(Out + 0,  2u); /* DeviceServicesCount = 2 */
+    Wr32(Out + 4,  0u); /* MaxDssSessions = 0 */
+    Wr32(Out + 8,  svc0Off);
+    Wr32(Out + 12, svc0Len);
+    Wr32(Out + 16, svc1Off);
+    Wr32(Out + 20, svc1Len);
+
+    RtlCopyMemory(s0 + 0, gUuidBasicConnect, 16u);
+    Wr32(s0 + 16, 0u);
+    Wr32(s0 + 20, 0u);
+    Wr32(s0 + 24, RTL_NUMBER_OF(basicCids));
+    for (ULONG i = 0; i < RTL_NUMBER_OF(basicCids); i++) {
+        Wr32(s0 + 28u + i * 4u, basicCids[i]);
+    }
+
+    RtlCopyMemory(s1 + 0, gUuidMsBasicConnectExt, 16u);
+    Wr32(s1 + 16, 0u);
+    Wr32(s1 + 20, 0u);
+    Wr32(s1 + 24, RTL_NUMBER_OF(extCids));
+    for (ULONG i = 0; i < RTL_NUMBER_OF(extCids); i++) {
+        Wr32(s1 + 28u + i * 4u, extCids[i]);
+    }
+
+    return svc1Off + svc1Len;
+}
+
+static ULONG
+BuildPacketStatistics(const BCELL_DEVICE *Dev, UCHAR *Out)
+{
+    Wr32(Out + 0,  (ULONG)Dev->RxDrops);
+    Wr32(Out + 4,  0u);
+    Wr64(Out + 8,  (ULONGLONG)Dev->RxBytes);
+    Wr64(Out + 16, (ULONGLONG)(ULONG)Dev->RxPkts);
+    Wr64(Out + 24, (ULONGLONG)Dev->TxBytes);
+    Wr64(Out + 32, (ULONGLONG)(ULONG)Dev->TxPkts);
+    Wr32(Out + 40, 0u);
+    Wr32(Out + 44, (ULONG)Dev->TxDrops);
+    return 48u;
+}
+
+static ULONG
+BuildMsSysCaps(UCHAR *Out)
+{
+    Wr32(Out + 0,  1u); /* NumberOfExecutors = 1 */
+    Wr32(Out + 4,  2u); /* NumberOfSlots = 2 (Dual Physical Nano-SIM) */
+    Wr32(Out + 8,  1u); /* Concurrency = 1 (DSSA) */
+    Wr64(Out + 12, 0x42495849534D3837ULL); /* Persistent ModemId ("BIXISM87") */
+    return 20u;
+}
+
+static ULONG
+BuildMsSlotMappings(const BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, UCHAR *Out)
+{
+    ULONG slot = (ULONG)CellActiveSlot(Dev, Cfg);
+    Wr32(Out + 0,  1u);  /* MapCount = 1 */
+    Wr32(Out + 4,  12u); /* OL_PAIR[0].Offset = 12 */
+    Wr32(Out + 8,  4u);  /* OL_PAIR[0].Size = 4 */
+    Wr32(Out + 12, slot);
+    return 16u;
+}
+
+static ULONG
+BuildMsSlotInfo(const BIXI_MODEM_NET_CONFIG *Cfg, ULONG SlotIndex, UCHAR *Out)
+{
+    Wr32(Out + 0, SlotIndex);
+    Wr32(Out + 4, CellSlotState(Cfg, (UCHAR)SlotIndex));
+    return 8u;
+}
+
+/* ---- MBIM Response & Indication Enqueue ---- */
+static VOID
+CellQueueMbimResponse(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
+{
+    BOOLEAN queued = FALSE;
+
+    if (!Msg || Len < 12u || Len > BCELL_MBIM_RESP_MAX || Dev->Stopping) return;
+
+    WdfSpinLockAcquire(Dev->MbimLock);
+    if (Dev->RespRing && ((Dev->RespHead + 1u) % BCELL_RESP_SLOTS != Dev->RespTail)) {
+        BCELL_MBIM_RESP *slot = &Dev->RespRing[Dev->RespHead];
+        RtlCopyMemory(slot->Data, Msg, Len);
+        slot->Len = Len;
+        Dev->RespHead = (Dev->RespHead + 1u) % BCELL_RESP_SLOTS;
+        queued = TRUE;
+    }
+    WdfSpinLockRelease(Dev->MbimLock);
+
+    if (queued) {
+        MbbDeviceResponseAvailable(Dev->Device);
+    }
+}
+
+static VOID
+CellSendCommandDone(BCELL_DEVICE *Dev, ULONG TxnId, const UCHAR *Uuid, ULONG Cid, ULONG Status, const UCHAR *Info, ULONG InfoLen)
+{
+    UCHAR msg[BCELL_MBIM_RESP_MAX];
+    ULONG total;
+
+    if (48u + InfoLen > sizeof(msg)) {
+        InfoLen = 0u;
+        Status  = MBIM_STATUS_FAILURE;
+    }
+    total = 48u + InfoLen;
+    Wr32(msg + 0,  MBIM_COMMAND_DONE);
+    Wr32(msg + 4,  total);
+    Wr32(msg + 8,  TxnId);
+    Wr32(msg + 12, 1u); /* TotalFragments */
+    Wr32(msg + 16, 0u); /* CurrentFragment */
+    RtlCopyMemory(msg + 20, Uuid, 16u);
+    Wr32(msg + 36, Cid);
+    Wr32(msg + 40, Status);
+    Wr32(msg + 44, InfoLen);
+    if (InfoLen > 0u && Info) {
+        RtlCopyMemory(msg + 48, Info, InfoLen);
+    }
+    CellQueueMbimResponse(Dev, msg, total);
+}
+
+static VOID
+CellSendIndication(BCELL_DEVICE *Dev, const UCHAR *Uuid, ULONG Cid, const UCHAR *Info, ULONG InfoLen)
+{
+    UCHAR msg[BCELL_MBIM_RESP_MAX];
+    ULONG total = 44u + InfoLen;
+
+    if (!Dev->MbimOpen || !Dev->NotifyReady || total > sizeof(msg)) return;
+    Wr32(msg + 0,  MBIM_INDICATE_STATUS_MSG);
+    Wr32(msg + 4,  total);
+    Wr32(msg + 8,  0u); /* TransactionId MUST be 0 for INDICATE_STATUS_MSG */
+    Wr32(msg + 12, 1u);
+    Wr32(msg + 16, 0u);
+    RtlCopyMemory(msg + 20, Uuid, 16u);
+    Wr32(msg + 36, Cid);
+    Wr32(msg + 40, InfoLen);
+    if (InfoLen > 0u && Info) {
+        RtlCopyMemory(msg + 44, Info, InfoLen);
+    }
+    CellQueueMbimResponse(Dev, msg, total);
+}
+
+/* ---- MBIM Command Processor (PASSIVE_LEVEL Worker Thread) ---- */
+static VOID
+CellSnapshotConfig(BCELL_DEVICE *Dev, BIXI_MODEM_NET_CONFIG *Out)
+{
+    WdfSpinLockAcquire(Dev->CfgLock);
+    *Out = Dev->Cfg;
+    WdfSpinLockRelease(Dev->CfgLock);
+}
+
+static VOID
+CellResetIndicationCache(BCELL_DEVICE *Dev)
+{
+    Dev->IndSlotState[0] = 0xFFFFFFFFu;
+    Dev->IndSlotState[1] = 0xFFFFFFFFu;
+    Dev->IndActiveSlot   = 0xFFu;
+    Dev->IndReadyState   = 0xFFFFFFFFu;
+    RtlZeroMemory(Dev->IndIccid, sizeof(Dev->IndIccid));
+    RtlZeroMemory(Dev->IndImsi,  sizeof(Dev->IndImsi));
+    Dev->IndRegState     = 0xFFFFFFFFu;
+    Dev->IndRegDataClass = 0xFFFFFFFFu;
+    Dev->IndMcc          = 0u;
+    Dev->IndMnc          = 0u;
+    Dev->IndPktState     = 0xFFFFFFFFu;
+    Dev->IndPktDataClass = 0xFFFFFFFFu;
+    Dev->IndSigSysType   = 0xFFFFFFFFu;
+    Dev->IndRsrpDbm      = -32768;
+    Dev->IndBars         = 0xFFu;
+    Dev->IndIpv4Addr     = 0u;
+    RtlZeroMemory(Dev->IndIpv6Addr, sizeof(Dev->IndIpv6Addr));
+}
+
+static VOID
+CellHandleBasicConnect(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType, const UCHAR *In, ULONG InLen)
+{
+    BIXI_MODEM_NET_CONFIG cfg;
+    UCHAR out[768];
+    ULONG outLen = 0;
+    ULONG st = MBIM_STATUS_SUCCESS;
+    UCHAR slot;
+
+    CellSnapshotConfig(Dev, &cfg);
+    slot = CellActiveSlot(Dev, &cfg);
+
+    switch (Cid) {
+    case MBIM_CID_DEVICE_CAPS:
+        outLen = BuildDeviceCaps(Dev, &cfg, FALSE, out, sizeof(out));
+        break;
+
+    case MBIM_CID_SUBSCRIBER_READY_STATUS:
+        outLen = BuildSubscriberReady(Dev, &cfg, out, sizeof(out));
+        break;
+
+    case MBIM_CID_RADIO_STATE:
+        if (CmdType == 1u && InLen >= 4u) {
+            BOOLEAN newSw = (Rd32(In) != 0u);
+            if (Dev->SwRadioOn != newSw) {
+                Dev->SwRadioOn = newSw;
+                if (!newSw) Dev->SessionActive[0] = FALSE;
+                Dev->ForceInitialPush = TRUE;
+            }
+        }
+        outLen = BuildRadioState(Dev, out);
+        break;
+
+    case MBIM_CID_PIN:
+        if (CmdType == 1u) {
+            st = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        }
+        outLen = BuildPinInfo(out);
+        break;
+
+    case MBIM_CID_PIN_LIST:
+        outLen = BuildPinList(out);
+        break;
+
+    case MBIM_CID_HOME_PROVIDER:
+        if (cfg.Sim[slot].CardState == 0u && cfg.ModemReady) {
+            st = MBIM_STATUS_SIM_NOT_INSERTED;
+        } else if (!cfg.ModemReady) {
+            st = MBIM_STATUS_NOT_INITIALIZED;
+        } else {
+            outLen = BuildSingleProvider(&cfg.Sim[slot], out, sizeof(out));
+        }
+        break;
+
+    case MBIM_CID_PREFERRED_PROVIDERS:
+    case MBIM_CID_VISIBLE_PROVIDERS:
+        outLen = BuildProviderList(&cfg.Sim[slot], out, sizeof(out));
+        break;
+
+    case MBIM_CID_REGISTER_STATE:
+        outLen = BuildRegisterState(Dev, &cfg, out, sizeof(out));
+        break;
+
+    case MBIM_CID_PACKET_SERVICE:
+        outLen = BuildPacketService(Dev, &cfg, out);
+        break;
+
+    case MBIM_CID_SIGNAL_STATE:
+        if (CmdType == 1u && InLen >= 12u) {
+            ULONG iv = Rd32(In + 0);
+            ULONG rt = Rd32(In + 4);
+            ULONG et = Rd32(In + 8);
+            Dev->SignalInterval = (iv > 0u && iv <= 300u) ? iv : 5u;
+            Dev->RssiThreshold  = (rt == 0u) ? 2u : rt;
+            Dev->ErrorThreshold = et;
+        }
+        outLen = BuildSignalState(Dev, &cfg, out);
+        break;
+
+    case MBIM_CID_CONNECT: {
+        ULONG sid = (InLen >= 4u) ? Rd32(In + 0) : 0u;
+        if (sid >= BCELL_MAX_SESSIONS) {
+            st = MBIM_STATUS_INVALID_PARAMETERS;
+            break;
+        }
+        if (CmdType == 1u && InLen >= 60u) {
+            ULONG actCmd = Rd32(In + 4);
+            ULONG reqIp  = Rd32(In + 40);
+            RtlCopyMemory(Dev->SessionCtxType[sid], In + 44, 16u);
+            if (actCmd == 0u) {
+                Dev->SessionActive[sid] = FALSE;
+                outLen = BuildConnectInfo(Dev, &cfg, sid, out);
+            } else if (sid != 0u) {
+                /* Primary Internet PDN runs on SessionId 0 */
+                st = MBIM_STATUS_NO_DEVICE_SUPPORT;
+            } else if (!Dev->SwRadioOn) {
+                st = MBIM_STATUS_RADIO_POWER_OFF;
+            } else if (cfg.Sim[slot].RegState != 1u) {
+                st = MBIM_STATUS_NOT_REGISTERED;
+            } else if (!cfg.LinkUp) {
+                st = MBIM_STATUS_PACKET_SERVICE_DETACHED;
+            } else {
+                Dev->SessionIpType[0] = (reqIp <= 4u) ? reqIp : 0u;
+                if (ResolveEffectiveIpType(Dev->SessionIpType[0], &cfg) == 0u && Dev->SessionIpType[0] != 0u) {
+                    /* Fallback to whichever IP family carrier granted if specific single-stack wasn't granted */
+                    Dev->SessionIpType[0] = 0u;
+                }
+                Dev->SessionActive[0] = TRUE;
+                Dev->IndIpv4Addr = cfg.Ipv4Addr;
+                RtlCopyMemory(Dev->IndIpv6Addr, cfg.Ipv6Addr, 16u);
+                outLen = BuildConnectInfo(Dev, &cfg, 0u, out);
+            }
+        } else {
+            outLen = BuildConnectInfo(Dev, &cfg, sid, out);
+        }
+        break;
+    }
+
+    case MBIM_CID_PROVISIONED_CONTEXTS:
+        if (CmdType == 1u && InLen >= 32u) {
+            ULONG apnOff = Rd32(In + 20);
+            ULONG apnSz  = Rd32(In + 24);
+            if (apnSz >= 2u && apnOff + apnSz <= InLen) {
+                ULONG cch = apnSz / 2u;
+                if (cch >= RTL_NUMBER_OF(Dev->CustomApn)) cch = RTL_NUMBER_OF(Dev->CustomApn) - 1u;
+                for (ULONG i = 0; i < cch; i++) {
+                    Dev->CustomApn[i] = (WCHAR)Rd16(In + apnOff + i * 2u);
+                }
+                Dev->CustomApn[cch] = L'\0';
+            }
+        }
+        outLen = BuildProvisionedContexts(Dev, &cfg, out, sizeof(out));
+        break;
+
+    case MBIM_CID_IP_CONFIGURATION: {
+        ULONG sid = (InLen >= 4u) ? Rd32(In + 0) : 0u;
+        if (sid >= BCELL_MAX_SESSIONS) {
+            st = MBIM_STATUS_INVALID_PARAMETERS;
+        } else if (!Dev->SessionActive[sid]) {
+            st = MBIM_STATUS_CONTEXT_NOT_ACTIVATED;
+        } else {
+            outLen = BuildIpConfiguration(Dev, &cfg, sid, out, sizeof(out));
+        }
+        break;
+    }
+
+    case MBIM_CID_DEVICE_SERVICES:
+        outLen = BuildDeviceServices(out);
+        break;
+
+    case MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST:
+        if (CmdType == 1u && InLen <= sizeof(Dev->SubListBuf)) {
+            if (InLen > 0u && In) {
+                RtlCopyMemory(Dev->SubListBuf, In, InLen);
+            }
+            Dev->SubListLen       = InLen;
+            Dev->NotifyReady      = TRUE;
+            Dev->ForceInitialPush = TRUE;
+        }
+        if (Dev->SubListLen > 0u && Dev->SubListLen <= sizeof(out)) {
+            RtlCopyMemory(out, Dev->SubListBuf, Dev->SubListLen);
+            outLen = Dev->SubListLen;
+        } else {
+            Wr32(out, 0u);
+            outLen = 4u;
+        }
+        break;
+
+    case MBIM_CID_PACKET_STATISTICS:
+        outLen = BuildPacketStatistics(Dev, out);
+        break;
+
+    case MBIM_CID_NETWORK_IDLE_HINT:
+        if (CmdType == 1u && InLen >= 4u) {
+            Dev->IdleHint = Rd32(In);
+        }
+        Wr32(out, Dev->IdleHint);
+        outLen = 4u;
+        break;
+
+    case MBIM_CID_EMERGENCY_MODE:
+        Wr32(out, 0u);
+        outLen = 4u;
+        break;
+
+    case MBIM_CID_IP_PACKET_FILTERS: {
+        ULONG sid = (InLen >= 4u) ? Rd32(In + 0) : 0u;
+        Wr32(out + 0, sid);
+        Wr32(out + 4, 0u);
+        outLen = 8u;
+        break;
+    }
+
+    default:
+        st = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        break;
+    }
+
+    CellSendCommandDone(Dev, TxnId, gUuidBasicConnect, Cid, st, out, outLen);
+}
+
+static VOID
+CellHandleMsBasicConnectExt(BCELL_DEVICE *Dev, ULONG TxnId, ULONG Cid, ULONG CmdType, const UCHAR *In, ULONG InLen)
+{
+    BIXI_MODEM_NET_CONFIG cfg;
+    UCHAR out[256];
+    ULONG outLen = 0;
+    ULONG st = MBIM_STATUS_SUCCESS;
+
+    CellSnapshotConfig(Dev, &cfg);
+
+    switch (Cid) {
+    case MBIM_CID_MS_SYS_CAPS:
+        outLen = BuildMsSysCaps(out);
+        break;
+
+    case MBIM_CID_MS_DEVICE_CAPS_V2:
+        outLen = BuildDeviceCaps(Dev, &cfg, TRUE, out, sizeof(out));
+        break;
+
+    case MBIM_CID_MS_DEVICE_SLOT_MAPPINGS:
+        if (CmdType == 1u) {
+            ULONG newSlot = 0xFFFFFFFFu;
+            if (InLen >= 16u && Rd32(In + 0) >= 1u) {
+                ULONG off = Rd32(In + 4);
+                ULONG sz  = Rd32(In + 8);
+                if (sz >= 4u && off + 4u <= InLen) {
+                    newSlot = Rd32(In + off);
+                }
+            } else if (InLen >= 8u && Rd32(In + 0) == 1u) {
+                newSlot = Rd32(In + 4);
+            }
+            if (newSlot > 1u) {
+                st = MBIM_STATUS_INVALID_PARAMETERS;
+            } else if ((UCHAR)newSlot != Dev->SelectedSlot) {
+                BIXI_MODEM_LINK_PROVIDER *prov;
+                Dev->SelectedSlot = (UCHAR)newSlot;
+                Dev->ForceInitialPush = TRUE;
+                WdfSpinLockAcquire(Dev->CfgLock);
+                prov = Dev->Provider;
+                WdfSpinLockRelease(Dev->CfgLock);
+                if (prov && prov->SetPreferredSim) {
+                    (VOID)prov->SetPreferredSim(prov->Context, (UCHAR)newSlot);
+                }
+            }
+        }
+        outLen = BuildMsSlotMappings(Dev, &cfg, out);
+        break;
+
+    case MBIM_CID_MS_SLOT_INFO_STATUS: {
+        ULONG slotIdx = (InLen >= 4u) ? Rd32(In + 0) : 0u;
+        if (slotIdx >= 2u) {
+            st = MBIM_STATUS_INVALID_PARAMETERS;
+        } else {
+            outLen = BuildMsSlotInfo(&cfg, slotIdx, out);
+        }
+        break;
+    }
+
+    case MBIM_CID_MS_VERSION: {
+        USHORT hostEx = (InLen >= 4u) ? Rd16(In + 2) : 0x0200u;
+        if (hostEx >= 0x0200u) {
+            Dev->Ex2      = TRUE;
+            Dev->ExVerBcd = 0x0200u;
+        } else {
+            Dev->Ex2      = FALSE;
+            Dev->ExVerBcd = 0x0100u;
+        }
+        Wr16(out + 0, 0x0100u);
+        Wr16(out + 2, Dev->ExVerBcd);
+        outLen = 4u;
+        break;
+    }
+
+    default:
+        st = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        break;
+    }
+
+    CellSendCommandDone(Dev, TxnId, gUuidMsBasicConnectExt, Cid, st, out, outLen);
+}
+
+static VOID
+CellProcessMbimMessage(BCELL_DEVICE *Dev, const UCHAR *Msg, ULONG Len)
+{
+    ULONG msgType, txnId;
+
+    if (Len < 12u) return;
+    msgType = Rd32(Msg + 0);
+    txnId   = Rd32(Msg + 8);
+
+    if (msgType == MBIM_OPEN_MSG) {
+        UCHAR done[16];
+        ULONG maxCtrl = (Len >= 16u) ? Rd32(Msg + 12) : 4096u;
+        Dev->MaxFragmentSize  = (maxCtrl >= 512u && maxCtrl <= 4096u) ? maxCtrl : 4096u;
+        Dev->MbimOpen         = TRUE;
+        Dev->Ex2              = FALSE;
+        Dev->ExVerBcd         = 0x0100u;
+        Dev->NotifyReady      = FALSE;
+        Dev->ForceInitialPush = FALSE;
+        for (ULONG s = 0; s < BCELL_MAX_SESSIONS; s++) {
+            Dev->SessionActive[s] = FALSE;
+            Dev->SessionIpType[s] = 0u;
+            RtlCopyMemory(Dev->SessionCtxType[s], gUuidContextInternet, 16u);
+        }
+        CellResetIndicationCache(Dev);
+
+        Wr32(done + 0,  MBIM_OPEN_DONE);
+        Wr32(done + 4,  16u);
+        Wr32(done + 8,  txnId);
+        Wr32(done + 12, MBIM_STATUS_SUCCESS);
+        CellQueueMbimResponse(Dev, done, sizeof(done));
         return;
     }
 
-    tpa = GetBe32(arp + 24);
-    /* CRITICAL: Never answer ARP Probes/Announcements for Windows's own assigned IPv4! */
-    if (tpa == 0u || tpa == Cfg->Ipv4Addr) return;
+    if (msgType == MBIM_CLOSE_MSG) {
+        UCHAR done[16];
+        Dev->MbimOpen    = FALSE;
+        Dev->NotifyReady = FALSE;
+        for (ULONG s = 0; s < BCELL_MAX_SESSIONS; s++) Dev->SessionActive[s] = FALSE;
 
-    RtlCopyMemory(pkt + 0, arp + 8, 6u);
-    RtlCopyMemory(pkt + 6, gGatewayMac, 6u);
-    PutBe16(pkt + 12, 0x0806u);
+        Wr32(done + 0,  MBIM_CLOSE_DONE);
+        Wr32(done + 4,  16u);
+        Wr32(done + 8,  txnId);
+        Wr32(done + 12, MBIM_STATUS_SUCCESS);
+        CellQueueMbimResponse(Dev, done, sizeof(done));
+        return;
+    }
 
-    PutBe16(rArp + 0, 0x0001u);
-    PutBe16(rArp + 2, 0x0800u);
-    rArp[4] = 6u;
-    rArp[5] = 4u;
-    PutBe16(rArp + 6, 0x0002u); /* ARP Reply */
-    RtlCopyMemory(rArp + 8,  gGatewayMac, 6u);
-    RtlCopyMemory(rArp + 14, arp + 24,    4u); /* spa = requested tpa */
-    RtlCopyMemory(rArp + 18, arp + 8,     6u); /* tha = sender sha */
-    RtlCopyMemory(rArp + 24, arp + 14,    4u); /* tpa = sender spa */
+    if (msgType == MBIM_COMMAND_MSG && Len >= 48u) {
+        const UCHAR *uuid = Msg + 20;
+        ULONG cid     = Rd32(Msg + 36);
+        ULONG cmdType = Rd32(Msg + 40);
+        ULONG infoLen = Rd32(Msg + 44);
+        const UCHAR *info = (infoLen > 0u && 48u + infoLen <= Len) ? (Msg + 48) : NULL;
+        if (!info) infoLen = 0u;
 
-    InterlockedIncrement(&Dev->ArpReplies);
-    CellEnqueueRxEth(Dev, pkt, sizeof(pkt));
+        if (RtlEqualMemory(uuid, gUuidBasicConnect, 16u)) {
+            CellHandleBasicConnect(Dev, txnId, cid, cmdType, info, infoLen);
+        } else if (RtlEqualMemory(uuid, gUuidMsBasicConnectExt, 16u)) {
+            CellHandleMsBasicConnectExt(Dev, txnId, cid, cmdType, info, infoLen);
+        } else {
+            CellSendCommandDone(Dev, txnId, uuid, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0u);
+        }
+    }
 }
 
-/* ---- Synthetic DHCPv4 Server (DISCOVER / REQUEST / INFORM) ---- */
-static BOOLEAN
-CellTryHandleDhcpv4(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg, const UCHAR *Eth, ULONG Total)
+static VOID
+CellPushLiveIndications(BCELL_DEVICE *Dev)
 {
-    const UCHAR *ip4 = Eth + 14;
-    ULONG ihl, udpLen, bootpLen, optPos;
-    const UCHAR *udp, *bootp;
-    UCHAR dhcpType = 0, replyType = 0;
-    ULONG reqIp = 0, ciaddr, myIp, effGw, effMask, dns1, dns2;
-    USHORT flags, mtu;
-    BOOLEAN bcast;
-    UCHAR pkt[14 + 20 + 8 + 312];
-    UCHAR *rEth, *rIp, *rUdp, *rBp;
-    ULONG rOpt, rBootpLen, rUdpLen, rIpLen;
+    BIXI_MODEM_NET_CONFIG cfg;
+    UCHAR out[512];
+    ULONG outLen;
+    UCHAR slot;
+    BOOLEAN force;
+    const BIXI_MODEM_SIM_INFO *sim;
 
-    if (Total < 14u + 20u + 8u + 240u) return FALSE;
-    if ((ip4[0] >> 4) != 4u || ip4[9] != 17u) return FALSE;
-    ihl = (ULONG)(ip4[0] & 0x0Fu) * 4u;
-    if (ihl < 20u || Total < 14u + ihl + 8u + 240u) return FALSE;
+    if (!Dev->MbimOpen || !Dev->NotifyReady) return;
 
-    udp = ip4 + ihl;
-    if (GetBe16(udp + 0) != 68u || GetBe16(udp + 2) != 67u) return FALSE;
-    udpLen = GetBe16(udp + 4);
-    if (udpLen < 8u + 240u || 14u + ihl + udpLen > Total) return TRUE; /* consume malformed DHCP */
+    force = Dev->ForceInitialPush;
+    Dev->ForceInitialPush = FALSE;
 
-    /* Always intercept DHCPv4 locally (never leak broadcast UDP 68->67 over cellular QMAP) */
-    if (!Cfg->V4Up || Cfg->Ipv4Addr == 0) return TRUE;
-
-    bootp    = udp + 8;
-    bootpLen = udpLen - 8u;
-    if (bootp[0] != 1u || bootp[1] != 1u || bootp[2] != 6u) return TRUE;
-    if (bootp[236] != 0x63u || bootp[237] != 0x82u || bootp[238] != 0x53u || bootp[239] != 0x63u) {
-        return TRUE;
+    CellSnapshotConfig(Dev, &cfg);
+    if (Dev->SelectedSlot > 1u && cfg.ActiveSim <= 1u && cfg.Sim[cfg.ActiveSim].CardState == 1u) {
+        Dev->SelectedSlot = cfg.ActiveSim;
     }
+    slot = CellActiveSlot(Dev, &cfg);
+    sim  = &cfg.Sim[slot];
 
-    ciaddr = GetBe32(bootp + 12);
-    flags  = GetBe16(bootp + 10);
-    optPos = 240u;
-    while (optPos < bootpLen) {
-        UCHAR code = bootp[optPos++];
-        UCHAR olen;
-        if (code == 0u) continue;
-        if (code == 255u || optPos >= bootpLen) break;
-        olen = bootp[optPos++];
-        if (optPos + olen > bootpLen) break;
-        if (code == 53u && olen >= 1u) dhcpType = bootp[optPos];
-        else if (code == 50u && olen == 4u) reqIp = GetBe32(bootp + optPos);
-        optPos += olen;
-    }
-
-    myIp = Cfg->Ipv4Addr;
-    if (dhcpType == 1u) {
-        replyType = 2u; /* DHCPOFFER */
-    } else if (dhcpType == 3u) {
-        ULONG ask = reqIp ? reqIp : ciaddr;
-        replyType = (ask != 0u && ask != myIp) ? 6u /* DHCPNAK */ : 5u /* DHCPACK */;
-    } else if (dhcpType == 8u) {
-        replyType = 5u; /* DHCPACK for DHCPINFORM */
-    } else {
-        return TRUE;
-    }
-
-    effGw = Cfg->Ipv4Gw ? Cfg->Ipv4Gw : (myIp ^ 1u);
-    if (effGw == myIp) effGw = (myIp ^ 1u);
-
-    /* Widen CIDR mask so myIp and effGw share a valid subnet and neither is .0 / broadcast */
-    effMask = Cfg->Ipv4Mask ? Cfg->Ipv4Mask : 0xFFFFFF00u;
-    if (effMask >= 0xFFFFFFFCu) effMask = 0xFFFFFFFCu;
-    while (((myIp ^ effGw) & effMask) != 0u && effMask > 0xFF000000u) {
-        effMask <<= 1;
-    }
-    while (effMask > 0xFF000000u) {
-        ULONG hostMask = ~effMask;
-        ULONG hMy = myIp & hostMask;
-        ULONG hGw = effGw & hostMask;
-        if (hMy != 0u && hMy != hostMask && hGw != 0u && hGw != hostMask) break;
-        effMask <<= 1;
-    }
-    if (effMask == 0u) effMask = 0xFF000000u;
-
-    dns1 = Cfg->Ipv4Dns1 ? Cfg->Ipv4Dns1 : 0xDF050505u; /* 223.5.5.5 */
-    dns2 = Cfg->Ipv4Dns2 ? Cfg->Ipv4Dns2 : 0x771D1D1Du; /* 119.29.29.29 */
-    mtu  = (USHORT)((Cfg->Mtu >= 1280u && Cfg->Mtu <= 1500u) ? Cfg->Mtu : 1400u);
-
-    RtlZeroMemory(pkt, sizeof(pkt));
-    rEth = pkt;
-    rIp  = pkt + 14;
-    rUdp = rIp + 20;
-    rBp  = rUdp + 8;
-
-    bcast = ((flags & 0x8000u) != 0u) || (replyType == 6u);
-    RtlCopyMemory(rEth + 0, bcast ? gBcastMac : (bootp + 28), 6u);
-    RtlCopyMemory(rEth + 6, gGatewayMac, 6u);
-    PutBe16(rEth + 12, 0x0800u);
-
-    rBp[0] = 2u; /* BOOTREPLY */
-    rBp[1] = 1u;
-    rBp[2] = 6u;
-    RtlCopyMemory(rBp + 4,  bootp + 4,  4u);  /* xid */
-    RtlCopyMemory(rBp + 10, bootp + 10, 2u);  /* flags */
-    if (dhcpType == 8u) PutBe32(rBp + 12, ciaddr);
-    else if (replyType != 6u) PutBe32(rBp + 16, myIp); /* yiaddr */
-    PutBe32(rBp + 20, effGw);                          /* siaddr */
-    RtlCopyMemory(rBp + 28, bootp + 28, 16u);          /* chaddr */
-    rBp[236] = 0x63u; rBp[237] = 0x82u; rBp[238] = 0x53u; rBp[239] = 0x63u;
-
-    rOpt = 240u;
-    rBp[rOpt++] = 53u; rBp[rOpt++] = 1u; rBp[rOpt++] = replyType;
-    rBp[rOpt++] = 54u; rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, effGw); rOpt += 4u;
-    if (replyType != 6u) {
-        if (dhcpType != 8u) {
-            rBp[rOpt++] = 51u; rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, 3600u); rOpt += 4u;
-            rBp[rOpt++] = 58u; rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, 1800u); rOpt += 4u;
-            rBp[rOpt++] = 59u; rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, 3150u); rOpt += 4u;
+    /* 1. Dual-SIM Slot Status (Slot 0 & Slot 1) */
+    for (UCHAR s = 0; s < 2u; s++) {
+        ULONG st = CellSlotState(&cfg, s);
+        if (force || st != Dev->IndSlotState[s]) {
+            Dev->IndSlotState[s] = st;
+            outLen = BuildMsSlotInfo(&cfg, s, out);
+            CellSendIndication(Dev, gUuidMsBasicConnectExt, MBIM_CID_MS_SLOT_INFO_STATUS, out, outLen);
         }
-        rBp[rOpt++] = 1u;  rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, effMask); rOpt += 4u;
-        rBp[rOpt++] = 3u;  rBp[rOpt++] = 4u; PutBe32(rBp + rOpt, effGw);   rOpt += 4u;
-        rBp[rOpt++] = 6u;  rBp[rOpt++] = 8u;
-        PutBe32(rBp + rOpt, dns1); rOpt += 4u;
-        PutBe32(rBp + rOpt, dns2); rOpt += 4u;
-        rBp[rOpt++] = 26u; rBp[rOpt++] = 2u; PutBe16(rBp + rOpt, mtu);     rOpt += 2u;
     }
-    rBp[rOpt++] = 255u;
-    if (rOpt < 300u) rOpt = 300u; /* RFC 1542 minimum BOOTP payload */
 
-    rBootpLen = rOpt;
-    rUdpLen   = 8u + rBootpLen;
-    rIpLen    = 20u + rUdpLen;
-
-    rIp[0] = 0x45u;
-    PutBe16(rIp + 2, (USHORT)rIpLen);
-    PutBe16(rIp + 4, (USHORT)InterlockedIncrement(&Dev->DhcpReplies));
-    rIp[8] = 64u;
-    rIp[9] = 17u;
-    PutBe32(rIp + 12, effGw);
-    PutBe32(rIp + 16, bcast ? 0xFFFFFFFFu : (dhcpType == 8u && ciaddr ? ciaddr : myIp));
-    PutBe16(rIp + 10, CsumFinish(CsumAddBytes(0, rIp, 20u)));
-
-    PutBe16(rUdp + 0, 67u);
-    PutBe16(rUdp + 2, 68u);
-    PutBe16(rUdp + 4, (USHORT)rUdpLen);
+    /* 2. Subscriber Ready Status */
     {
-        UCHAR ph[4];
-        ULONG sum = CsumAddBytes(0, rIp + 12, 8u);
-        USHORT ucs;
-        ph[0] = 0u; ph[1] = 17u; PutBe16(ph + 2, (USHORT)rUdpLen);
-        sum = CsumAddBytes(sum, ph, 4u);
-        sum = CsumAddBytes(sum, rUdp, rUdpLen);
-        ucs = CsumFinish(sum);
-        PutBe16(rUdp + 6, ucs ? ucs : 0xFFFFu);
-    }
-
-    CellEnqueueRxEth(Dev, pkt, 14u + rIpLen);
-    return TRUE;
-}
-
-/* ---- \Callback\BixiModemLink Callbacks ---- */
-static VOID
-CellApplyNetConfig(BCELL_DEVICE *Dev, const BIXI_MODEM_NET_CONFIG *Cfg)
-{
-    NET_ADAPTER_LINK_STATE linkState;
-    BOOLEAN wasV6Up = FALSE;
-    BOOLEAN nowV6Up;
-
-    if (!Cfg) return;
-    WdfSpinLockAcquire(Dev->CfgLock);
-    wasV6Up  = Dev->Cfg.V6Up;
-    Dev->Cfg = *Cfg;
-    nowV6Up  = Dev->Cfg.V6Up;
-    WdfSpinLockRelease(Dev->CfgLock);
-
-    if (Dev->Adapter) {
-        if (Cfg->LinkUp) {
-            ULONG64 speed = (Cfg->Rat == 12u) ? 1000000000ULL : 300000000ULL;
-            if (!Dev->MediaConnected || Dev->LastLinkSpeed != speed) {
-                NET_ADAPTER_LINK_STATE_INIT(
-                    &linkState,
-                    speed,
-                    MediaConnectStateConnected,
-                    MediaDuplexStateFull,
-                    NetAdapterPauseFunctionTypeUnsupported,
-                    NetAdapterAutoNegotiationFlagNone);
-                Dev->MediaConnected = TRUE;
-                Dev->LastLinkSpeed  = speed;
-                NetAdapterSetLinkState(Dev->Adapter, &linkState);
-            }
-        } else if (Dev->MediaConnected) {
-            NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&linkState);
-            Dev->MediaConnected = FALSE;
-            Dev->LastLinkSpeed  = 0;
-            NetAdapterSetLinkState(Dev->Adapter, &linkState);
+        ULONG ready = CellReadyState(&cfg, slot);
+        if (force || slot != Dev->IndActiveSlot || ready != Dev->IndReadyState ||
+            !RtlEqualMemory(sim->Iccid, Dev->IndIccid, sizeof(Dev->IndIccid)) ||
+            !RtlEqualMemory(sim->Imsi,  Dev->IndImsi,  sizeof(Dev->IndImsi))) {
+            Dev->IndActiveSlot = slot;
+            Dev->IndReadyState = ready;
+            RtlCopyMemory(Dev->IndIccid, sim->Iccid, sizeof(Dev->IndIccid));
+            RtlCopyMemory(Dev->IndImsi,  sim->Imsi,  sizeof(Dev->IndImsi));
+            outLen = BuildSubscriberReady(Dev, &cfg, out, sizeof(out));
+            CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, out, outLen);
         }
     }
 
-    if (Cfg->LinkUp && nowV6Up && !wasV6Up) {
-        CellSendRouterAdv(Dev, Cfg, NULL);
+    /* 3. Registration State (Carrier name + 5G_SA / LTE badge) */
+    {
+        ULONG availDc = 0;
+        ULONG reg = CellRegState(Dev, &cfg, slot, &availDc);
+        if (force || reg != Dev->IndRegState || availDc != Dev->IndRegDataClass ||
+            sim->Mcc != Dev->IndMcc || sim->Mnc != Dev->IndMnc) {
+            Dev->IndRegState     = reg;
+            Dev->IndRegDataClass = availDc;
+            Dev->IndMcc          = sim->Mcc;
+            Dev->IndMnc          = sim->Mnc;
+            outLen = BuildRegisterState(Dev, &cfg, out, sizeof(out));
+            CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_REGISTER_STATE, out, outLen);
+        }
     }
 
-    RegDword(L"LinkUp",    (ULONG)Cfg->LinkUp);
-    RegDword(L"V4Up",      (ULONG)Cfg->V4Up);
-    RegDword(L"V6Up",      (ULONG)Cfg->V6Up);
-    RegDword(L"ActiveSim", (ULONG)Cfg->ActiveSim);
-    RegDword(L"Rat",       (ULONG)Cfg->Rat);
-    RegDword(L"Mtu",       Cfg->Mtu);
+    /* 4. Live Signal Strength (RSRP/SNR 0..5 signal bars in Taskbar & Quick Settings) */
+    {
+        ULONG sysType = (Dev->SwRadioOn && cfg.ModemReady && sim->CardState == 1u && sim->RegState == 1u)
+                        ? CellDataClassForRat(sim->Rat, Dev->Ex2) : 0u;
+        LONG diff = (LONG)sim->RsrpDbm - (LONG)Dev->IndRsrpDbm;
+        LONG thresh = (Dev->RsrpThreshold >= 1u && Dev->RsrpThreshold <= 10u) ? (LONG)Dev->RsrpThreshold : 2;
+        if (diff < 0) diff = -diff;
+
+        if (force || sysType != Dev->IndSigSysType || sim->Bars != Dev->IndBars || diff >= thresh) {
+            Dev->IndSigSysType = sysType;
+            Dev->IndRsrpDbm    = sim->RsrpDbm;
+            Dev->IndBars       = sim->Bars;
+            outLen = BuildSignalState(Dev, &cfg, out);
+            CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_SIGNAL_STATE, out, outLen);
+        }
+    }
+
+    /* 5. Connected Session Link Drop / IP Reconfig Notifications */
+    if (Dev->SessionActive[0] && (!cfg.LinkUp || !Dev->SwRadioOn || sim->RegState != 1u)) {
+        Dev->SessionActive[0] = FALSE;
+        outLen = BuildConnectInfo(Dev, &cfg, 0u, out);
+        CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_CONNECT, out, outLen);
+    } else if (Dev->SessionActive[0] && cfg.LinkUp &&
+               (cfg.Ipv4Addr != Dev->IndIpv4Addr || !RtlEqualMemory(cfg.Ipv6Addr, Dev->IndIpv6Addr, 16u))) {
+        Dev->IndIpv4Addr = cfg.Ipv4Addr;
+        RtlCopyMemory(Dev->IndIpv6Addr, cfg.Ipv6Addr, 16u);
+        outLen = BuildIpConfiguration(Dev, &cfg, 0u, out, sizeof(out));
+        if (outLen > 0u) {
+            CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_IP_CONFIGURATION, out, outLen);
+        }
+    }
+
+    /* 6. Packet Service State (triggers WwanSvc auto-CONNECT once Attached!) */
+    {
+        ULONG curDc = 0;
+        ULONG pkt = CellPacketServiceState(Dev, &cfg, slot, &curDc);
+        if (force || pkt != Dev->IndPktState || curDc != Dev->IndPktDataClass) {
+            Dev->IndPktState     = pkt;
+            Dev->IndPktDataClass = curDc;
+            outLen = BuildPacketService(Dev, &cfg, out);
+            CellSendIndication(Dev, gUuidBasicConnect, MBIM_CID_PACKET_SERVICE, out, outLen);
+        }
+    }
 }
 
 static VOID
-OnModemConfigUpdate(PVOID Context, const BIXI_MODEM_NET_CONFIG *Cfg)
+CellPublishDiagTelemetry(BCELL_DEVICE *Dev)
 {
-    CellApplyNetConfig((BCELL_DEVICE *)Context, Cfg);
+    BIXI_MODEM_NET_CONFIG cfg;
+    UCHAR slot;
+    WCHAR summary[128];
+
+    CellSnapshotConfig(Dev, &cfg);
+    slot = CellActiveSlot(Dev, &cfg);
+
+    RegDword(L"ProviderBound", Dev->Provider ? 1u : 0u);
+    RegDword(L"MbimOpen",      Dev->MbimOpen ? 1u : 0u);
+    RegDword(L"MbimEx2",       Dev->Ex2 ? 1u : 0u);
+    RegDword(L"SessionActive", Dev->SessionActive[0] ? 1u : 0u);
+    RegDword(L"ActiveSlot",    (ULONG)slot);
+    RegDword(L"ModemLinkUp",   cfg.LinkUp ? 1u : 0u);
+    RegDword(L"V4Up",          cfg.V4Up ? 1u : 0u);
+    RegDword(L"V6Up",          cfg.V6Up ? 1u : 0u);
+    RegDword(L"Mtu",           cfg.Mtu);
+    RegDword(L"SignalBars",    (ULONG)cfg.Sim[slot].Bars);
+    RegDword(L"Rat",           (ULONG)cfg.Sim[slot].Rat);
+    RegDword(L"TxPkts",        (ULONG)Dev->TxPkts);
+    RegDword(L"RxPkts",        (ULONG)Dev->RxPkts);
+    RegDword(L"TxDrops",       (ULONG)Dev->TxDrops);
+    RegDword(L"RxDrops",       (ULONG)Dev->RxDrops);
+    RegDword(L"TxWaits",       (ULONG)Dev->TxWaits);
+
+    (VOID)RtlStringCchPrintfW(summary, RTL_NUMBER_OF(summary),
+                              L"mbbcx=v0.8.0 open=%u ex2=%u sess=%u slot=%u link=%u(v4=%u,v6=%u) rat=%u bars=%u rsrp=%d tx=%ld rx=%ld",
+                              Dev->MbimOpen ? 1u : 0u, Dev->Ex2 ? 1u : 0u,
+                              Dev->SessionActive[0] ? 1u : 0u, (ULONG)slot,
+                              cfg.LinkUp ? 1u : 0u, cfg.V4Up ? 1u : 0u, cfg.V6Up ? 1u : 0u,
+                              (ULONG)cfg.Sim[slot].Rat, (ULONG)cfg.Sim[slot].Bars, (INT)cfg.Sim[slot].RsrpDbm,
+                              Dev->TxPkts, Dev->RxPkts);
+    RegStr(L"Summary", summary);
 }
 
 static VOID
-OnModemRxIpPacket(PVOID Context, const UCHAR *IpPkt, ULONG IpLen)
+CellMbimWorker(PVOID Context)
 {
     BCELL_DEVICE *dev = (BCELL_DEVICE *)Context;
-    UCHAR eth[BCELL_FRAME_MAX];
+    BCELL_MBIM_CMD *cmdBuf;
+    ULONG tick = 0;
+
+    cmdBuf = (BCELL_MBIM_CMD *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cmdBuf), BCELL_POOL_TAG);
+
+    while (!dev->Stopping) {
+        LARGE_INTEGER waitTo;
+        BOOLEAN popped;
+
+        /* 1. Drain all pending MBIM commands from MbbCx */
+        for (;;) {
+            popped = FALSE;
+            WdfSpinLockAcquire(dev->MbimLock);
+            if (cmdBuf && dev->CmdRing && dev->CmdTail != dev->CmdHead) {
+                BCELL_MBIM_CMD *src = &dev->CmdRing[dev->CmdTail];
+                cmdBuf->Len = src->Len;
+                RtlCopyMemory(cmdBuf->Data, src->Data, src->Len);
+                dev->CmdTail = (dev->CmdTail + 1u) % BCELL_CMD_SLOTS;
+                popped = TRUE;
+            }
+            WdfSpinLockRelease(dev->MbimLock);
+
+            if (!popped || dev->Stopping) break;
+            CellProcessMbimMessage(dev, cmdBuf->Data, cmdBuf->Len);
+        }
+
+        if (dev->Stopping) break;
+
+        /* 2. Push any unsolicited SIM / 5G Registration / Signal Bar / Packet Service changes */
+        if (InterlockedExchange(&dev->CfgDirty, 0) != 0 || dev->ForceInitialPush || (tick % 2u) == 0u) {
+            CellPushLiveIndications(dev);
+        }
+
+        if ((tick % 2u) == 0u) {
+            CellPublishDiagTelemetry(dev);
+        }
+
+        tick++;
+        waitTo.QuadPart = -1000LL * 10000LL; /* 1 s periodic heartbeat */
+        (VOID)KeWaitForSingleObject(&dev->WorkerEvent, Executive, KernelMode, FALSE, &waitTo);
+    }
+
+    if (cmdBuf) ExFreePoolWithTag(cmdBuf, BCELL_POOL_TAG);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* ---- MBBCx Control Callbacks ---- */
+static VOID
+CellEnqueueMbimCmdLocked(BCELL_DEVICE *Dev, const UCHAR *Data, ULONG Len)
+{
+    if (!Dev->CmdRing || Len < 12u || Len > BCELL_MBIM_CMD_MAX) return;
+    if ((Dev->CmdHead + 1u) % BCELL_CMD_SLOTS == Dev->CmdTail) return;
+    RtlCopyMemory(Dev->CmdRing[Dev->CmdHead].Data, Data, Len);
+    Dev->CmdRing[Dev->CmdHead].Len = Len;
+    Dev->CmdHead = (Dev->CmdHead + 1u) % BCELL_CMD_SLOTS;
+}
+
+VOID
+CellSendMbimFragment(WDFDEVICE Device, MBBREQUEST SendRequest)
+{
+    BCELL_DEVICE *dev = CellGetDevice(Device);
+    size_t bufSize = 0;
+    const UCHAR *buf = (const UCHAR *)MbbRequestGetBuffer(SendRequest, &bufSize);
+    BOOLEAN wake = FALSE;
+
+    if (!buf || bufSize < 12u || bufSize > BCELL_MBIM_CMD_MAX) {
+        MbbRequestComplete(SendRequest, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    WdfSpinLockAcquire(dev->MbimLock);
+    {
+        ULONG msgType = Rd32(buf + 0);
+        if (msgType == MBIM_COMMAND_MSG && bufSize >= 20u) {
+            ULONG totalFrags = Rd32(buf + 12);
+            ULONG curFrag    = Rd32(buf + 16);
+
+            if (totalFrags <= 1u) {
+                dev->ReasmExpectedFrags = 0u;
+                CellEnqueueMbimCmdLocked(dev, buf, (ULONG)bufSize);
+                wake = TRUE;
+            } else if (dev->ReasmBuf) {
+                if (curFrag == 0u && bufSize >= 48u) {
+                    RtlCopyMemory(dev->ReasmBuf, buf, bufSize);
+                    dev->ReasmLen           = (ULONG)bufSize;
+                    dev->ReasmExpectedFrags = totalFrags;
+                    dev->ReasmNextFrag      = 1u;
+                } else if (curFrag == dev->ReasmNextFrag && totalFrags == dev->ReasmExpectedFrags && bufSize > 20u) {
+                    ULONG chunk = (ULONG)(bufSize - 20u);
+                    if (dev->ReasmLen + chunk <= BCELL_MBIM_CMD_MAX) {
+                        RtlCopyMemory(dev->ReasmBuf + dev->ReasmLen, buf + 20u, chunk);
+                        dev->ReasmLen += chunk;
+                        dev->ReasmNextFrag++;
+                        if (dev->ReasmNextFrag == dev->ReasmExpectedFrags) {
+                            Wr32(dev->ReasmBuf + 4,  dev->ReasmLen);
+                            Wr32(dev->ReasmBuf + 12, 1u);
+                            Wr32(dev->ReasmBuf + 16, 0u);
+                            Wr32(dev->ReasmBuf + 44, dev->ReasmLen - 48u);
+                            CellEnqueueMbimCmdLocked(dev, dev->ReasmBuf, dev->ReasmLen);
+                            dev->ReasmExpectedFrags = 0u;
+                            wake = TRUE;
+                        }
+                    } else {
+                        dev->ReasmExpectedFrags = 0u;
+                    }
+                } else {
+                    dev->ReasmExpectedFrags = 0u;
+                }
+            }
+        } else {
+            CellEnqueueMbimCmdLocked(dev, buf, (ULONG)bufSize);
+            wake = TRUE;
+        }
+    }
+    WdfSpinLockRelease(dev->MbimLock);
+
+    MbbRequestComplete(SendRequest, STATUS_SUCCESS);
+    if (wake) {
+        KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+VOID
+CellReceiveMbimFragment(WDFDEVICE Device, MBBREQUEST ReceiveRequest)
+{
+    BCELL_DEVICE *dev = CellGetDevice(Device);
+    size_t cap = 0;
+    UCHAR *dst = (UCHAR *)MbbRequestGetBuffer(ReceiveRequest, &cap);
+    NTSTATUS st = STATUS_NO_MORE_FILES;
+    ULONG copied = 0;
+
+    WdfSpinLockAcquire(dev->MbimLock);
+    if (dev->RespRing && dev->RespTail != dev->RespHead) {
+        BCELL_MBIM_RESP *slot = &dev->RespRing[dev->RespTail];
+        if (!dst || cap < slot->Len) {
+            st = STATUS_BUFFER_OVERFLOW;
+        } else {
+            RtlCopyMemory(dst, slot->Data, slot->Len);
+            copied = slot->Len;
+            dev->RespTail = (dev->RespTail + 1u) % BCELL_RESP_SLOTS;
+            st = STATUS_SUCCESS;
+        }
+    }
+    WdfSpinLockRelease(dev->MbimLock);
+
+    MbbRequestCompleteWithInformation(ReceiveRequest, st, copied);
+}
+
+VOID
+CellSendDeviceServiceSessionData(WDFDEVICE Device, DSS_SESSION_ID SessionId, WDFMEMORY Data)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(SessionId);
+    MbbDeviceSendDeviceServiceSessionDataComplete(Data, STATUS_NOT_SUPPORTED);
+}
+
+/* ---- \Callback\BixiModemLink Client Callbacks (<= DISPATCH_LEVEL) ---- */
+static VOID
+CellOnConfigUpdate(PVOID Context, const BIXI_MODEM_NET_CONFIG *Cfg)
+{
+    BCELL_DEVICE *dev = (BCELL_DEVICE *)Context;
+    if (!dev || !Cfg || dev->Stopping) return;
+
+    WdfSpinLockAcquire(dev->CfgLock);
+    dev->Cfg = *Cfg;
+    WdfSpinLockRelease(dev->CfgLock);
+
+    InterlockedExchange(&dev->CfgDirty, 1);
+    KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID
+CellOnRxIpPacket(PVOID Context, const UCHAR *IpPkt, ULONG IpLen)
+{
+    BCELL_DEVICE *dev = (BCELL_DEVICE *)Context;
+    NETPACKETQUEUE rxq;
     UCHAR ver;
 
-    if (!IpPkt || IpLen < 20u || 14u + IpLen > BCELL_FRAME_MAX) {
-        InterlockedIncrement(&dev->RxDrops);
-        return;
-    }
+    if (!dev || !IpPkt || IpLen < 20u || IpLen > BCELL_FRAME_MAX || dev->Stopping) return;
+    if (!dev->SessionActive[0]) return;
+
     ver = IpPkt[0] >> 4;
-    if (ver == 4u) {
-        if (IpPkt[16] == 255u && IpPkt[17] == 255u && IpPkt[18] == 255u && IpPkt[19] == 255u) {
-            RtlCopyMemory(eth + 0, gBcastMac, 6u);
-        } else if ((IpPkt[16] & 0xF0u) == 0xE0u) {
-            eth[0] = 0x01; eth[1] = 0x00; eth[2] = 0x5E;
-            eth[3] = IpPkt[17] & 0x7Fu; eth[4] = IpPkt[18]; eth[5] = IpPkt[19];
-        } else {
-            RtlCopyMemory(eth + 0, gAdapterMac, 6u);
-        }
-        PutBe16(eth + 12, 0x0800u);
-    } else if (ver == 6u && IpLen >= 40u) {
-        if (IpPkt[24] == 0xFFu) {
-            eth[0] = 0x33; eth[1] = 0x33;
-            eth[2] = IpPkt[36]; eth[3] = IpPkt[37]; eth[4] = IpPkt[38]; eth[5] = IpPkt[39];
-        } else {
-            RtlCopyMemory(eth + 0, gAdapterMac, 6u);
-        }
-        PutBe16(eth + 12, 0x86DDu);
-    } else {
+    if (ver != 4u && ver != 6u) {
         InterlockedIncrement(&dev->RxDrops);
         return;
     }
 
-    RtlCopyMemory(eth + 6, gGatewayMac, 6u);
-    RtlCopyMemory(eth + 14, IpPkt, IpLen);
-    CellEnqueueRxEth(dev, eth, 14u + IpLen);
+    WdfSpinLockAcquire(dev->RxLock);
+    if (!dev->RxRing || ((dev->RxHead + 1u) % BCELL_RX_SLOTS == dev->RxTail)) {
+        InterlockedIncrement(&dev->RxDrops);
+    } else {
+        BCELL_RX_SLOT *s = &dev->RxRing[dev->RxHead];
+        RtlCopyMemory(s->Data, IpPkt, IpLen);
+        s->Bytes = IpLen;
+        dev->RxHead = (dev->RxHead + 1u) % BCELL_RX_SLOTS;
+    }
+    rxq = dev->RxQueue;
+    if (rxq && dev->RxRing && InterlockedExchange(&dev->RxNotify, 0) != 0) {
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(rxq);
+    }
+    WdfSpinLockRelease(dev->RxLock);
 }
 
 static VOID
-OnModemTxSpace(PVOID Context)
+CellOnTxSpace(PVOID Context)
 {
     BCELL_DEVICE *dev = (BCELL_DEVICE *)Context;
+    NETPACKETQUEUE txq = NULL;
+    BOOLEAN notify = FALSE;
+
+    if (!dev || dev->Stopping) return;
     WdfSpinLockAcquire(dev->TxLock);
     dev->TxRoom = TRUE;
     if (dev->TxQueue && dev->TxNotify) {
-        dev->TxNotify = dev->TxRoom = FALSE;
-        NetTxQueueNotifyMoreCompletedPacketsAvailable(dev->TxQueue);
+        dev->TxNotify = FALSE;
+        txq = dev->TxQueue;
+        notify = TRUE;
     }
     WdfSpinLockRelease(dev->TxLock);
+
+    if (notify && txq) {
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(txq);
+    }
 }
 
 static VOID
@@ -760,143 +2021,215 @@ CellLinkCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
     BCELL_DEVICE *dev = (BCELL_DEVICE *)CallbackContext;
     ULONG_PTR code = (ULONG_PTR)Argument1;
 
+    if (!dev || dev->Stopping) return;
+
     if (code == BixiModemLinkProviderUp) {
-        BIXI_MODEM_LINK_PROVIDER *p = (BIXI_MODEM_LINK_PROVIDER *)Argument2;
-        BIXI_MODEM_NET_CONFIG cfg;
-        if (!p || p->Size < sizeof(*p) || p->Version != BIXI_MODEM_LINK_VERSION) return;
-        WdfSpinLockAcquire(dev->Lock);
-        dev->Provider = p;
-        WdfSpinLockRelease(dev->Lock);
-        if (p->BindClient) p->BindClient(p->Context, &dev->Client);
-        RtlZeroMemory(&cfg, sizeof(cfg));
-        if (p->QueryConfig) {
-            p->QueryConfig(p->Context, &cfg);
-            CellApplyNetConfig(dev, &cfg);
-        }
-        RegDword(L"ModemBound", 1u);
+        BIXI_MODEM_LINK_PROVIDER *prov = (BIXI_MODEM_LINK_PROVIDER *)Argument2;
+        BIXI_MODEM_NET_CONFIG snap;
+        if (!prov || prov->Size < sizeof(*prov) || prov->Version != BIXI_MODEM_LINK_VERSION) return;
+
+        RtlZeroMemory(&snap, sizeof(snap));
+        if (prov->BindClient) prov->BindClient(prov->Context, &dev->Client);
+        if (prov->QueryConfig) prov->QueryConfig(prov->Context, &snap);
+
+        WdfSpinLockAcquire(dev->CfgLock);
+        dev->Provider = prov;
+        dev->Cfg      = snap;
+        WdfSpinLockRelease(dev->CfgLock);
+
+        InterlockedExchange(&dev->CfgDirty, 1);
+        KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
     } else if (code == BixiModemLinkProviderDown) {
-        BIXI_MODEM_NET_CONFIG downCfg;
-        WdfSpinLockAcquire(dev->Lock);
-        dev->Provider = NULL;
-        WdfSpinLockRelease(dev->Lock);
-        RtlZeroMemory(&downCfg, sizeof(downCfg));
-        CellApplyNetConfig(dev, &downCfg);
-        OnModemTxSpace(dev);
-        RegDword(L"ModemBound", 0u);
+        WdfSpinLockAcquire(dev->CfgLock);
+        dev->Provider      = NULL;
+        dev->Cfg.LinkUp    = FALSE;
+        dev->Cfg.V4Up      = FALSE;
+        dev->Cfg.V6Up      = FALSE;
+        WdfSpinLockRelease(dev->CfgLock);
+
+        InterlockedExchange(&dev->CfgDirty, 1);
+        KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
     }
 }
 
-/* ---- NetAdapterCx TX / RX Packet Queues ---- */
+static VOID
+CellLinkInit(BCELL_DEVICE *Dev)
+{
+    UNICODE_STRING cbName;
+    OBJECT_ATTRIBUTES oa;
+
+    Dev->Client.Size           = sizeof(Dev->Client);
+    Dev->Client.Version        = BIXI_MODEM_LINK_VERSION;
+    Dev->Client.Context        = Dev;
+    Dev->Client.OnConfigUpdate = CellOnConfigUpdate;
+    Dev->Client.OnRxIpPacket   = CellOnRxIpPacket;
+    Dev->Client.OnTxSpace      = CellOnTxSpace;
+
+    RtlInitUnicodeString(&cbName, BIXI_MODEM_LINK_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&Dev->CbObj, &oa, TRUE, TRUE))) {
+        Dev->CbReg = ExRegisterCallback(Dev->CbObj, CellLinkCallback, Dev);
+        ExNotifyCallback(Dev->CbObj, (PVOID)(ULONG_PTR)BixiModemLinkClientHello, &Dev->Client);
+    }
+}
+
+static VOID
+CellLinkTeardown(BCELL_DEVICE *Dev)
+{
+    BIXI_MODEM_LINK_PROVIDER *prov = NULL;
+
+    WdfSpinLockAcquire(Dev->CfgLock);
+    prov = Dev->Provider;
+    Dev->Provider = NULL;
+    WdfSpinLockRelease(Dev->CfgLock);
+
+    if (prov && prov->BindClient) {
+        prov->BindClient(prov->Context, NULL);
+    }
+    if (Dev->CbObj) {
+        ExNotifyCallback(Dev->CbObj, (PVOID)(ULONG_PTR)BixiModemLinkClientGoodbye, &Dev->Client);
+    }
+    if (Dev->CbReg) {
+        ExUnregisterCallback(Dev->CbReg);
+        Dev->CbReg = NULL;
+    }
+    if (Dev->CbObj) {
+        ObDereferenceObject(Dev->CbObj);
+        Dev->CbObj = NULL;
+    }
+}
+
+/* ---- Pure Raw-IP ("ppip") NetAdapterCx 2.0 Datapath Callbacks ---- */
 VOID
 CellTxAdvance(NETPACKETQUEUE Queue)
 {
     BCELL_QUEUE_CTX *q = CellGetQueue(Queue);
     BCELL_DEVICE *dev = q->Dev;
-    const NET_RING_COLLECTION *rings = NetTxQueueGetRingCollection(Queue);
+    NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(Queue);
     NET_RING *pr = NetRingCollectionGetPacketRing(rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
+    BIXI_MODEM_LINK_PROVIDER *prov;
+    ULONG mtu;
+    UINT32 pi = pr->BeginIndex;
+
+    if (q->SessionId != 0u) {
+        pr->BeginIndex = pr->NextIndex;
+        fr->BeginIndex = fr->NextIndex;
+        return;
+    }
+
+    WdfSpinLockAcquire(dev->CfgLock);
+    prov = dev->Provider;
+    mtu  = dev->Cfg.Mtu;
+    WdfSpinLockRelease(dev->CfgLock);
+
+    while (pi != pr->NextIndex) {
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pi);
+        UINT32 fi = pkt->FragmentIndex;
+        UCHAR ipPkt[BCELL_FRAME_MAX];
+        ULONG total = 0;
+        BOOLEAN oversize = FALSE;
+
+        if (!pkt->Ignore && pkt->FragmentCount > 0u) {
+            for (UINT32 c = 0; c < pkt->FragmentCount; c++) {
+                NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fi);
+                const UCHAR *src = (const UCHAR *)NetExtensionGetFragmentVirtualAddressOffset(frag, &q->VaExt, fi);
+                ULONG flen = (ULONG)frag->ValidLength;
+                if (total + flen <= sizeof(ipPkt)) {
+                    RtlCopyMemory(ipPkt + total, src, flen);
+                    total += flen;
+                } else {
+                    oversize = TRUE;
+                }
+                fi = NetRingIncrementIndex(fr, fi);
+            }
+
+            if (oversize || total < 20u || !dev->SessionActive[0] || !prov || !prov->TxIpPacket) {
+                InterlockedIncrement(&dev->TxDrops);
+            } else {
+                UCHAR ver = ipPkt[0] >> 4;
+                if (ver == 4u) {
+                    CellClampTcpMssIp4(ipPkt, total, mtu);
+                } else if (ver == 6u) {
+                    CellClampTcpMssIp6(ipPkt, total, mtu);
+                }
+
+                if (ver == 4u || ver == 6u) {
+                    NTSTATUS st = prov->TxIpPacket(prov->Context, ipPkt, total);
+                    if (st == STATUS_DEVICE_BUSY) {
+                        WdfSpinLockAcquire(dev->TxLock);
+                        dev->TxRoom = FALSE;
+                        WdfSpinLockRelease(dev->TxLock);
+                        InterlockedIncrement(&dev->TxWaits);
+                        break;
+                    }
+                    if (NT_SUCCESS(st)) {
+                        InterlockedIncrement(&dev->TxPkts);
+                        InterlockedExchangeAdd64(&dev->TxBytes, (LONGLONG)total);
+                    } else {
+                        InterlockedIncrement(&dev->TxDrops);
+                    }
+                } else {
+                    InterlockedIncrement(&dev->TxDrops);
+                }
+            }
+        } else {
+            for (UINT32 c = 0; c < pkt->FragmentCount; c++) {
+                fi = NetRingIncrementIndex(fr, fi);
+            }
+        }
+
+        fr->BeginIndex = fi;
+        pi = NetRingIncrementIndex(pr, pi);
+        pr->BeginIndex = pi;
+    }
+}
+
+VOID
+CellTxSetNotification(NETPACKETQUEUE Queue, BOOLEAN Enabled)
+{
+    BCELL_QUEUE_CTX *q = CellGetQueue(Queue);
+    BCELL_DEVICE *dev = q->Dev;
+    BOOLEAN notifyNow = FALSE;
+
+    if (q->SessionId != 0u) return;
 
     WdfSpinLockAcquire(dev->TxLock);
-    dev->TxRoom = FALSE;
+    dev->TxNotify = Enabled;
+    if (Enabled && dev->TxRoom) {
+        dev->TxNotify = FALSE;
+        notifyNow = TRUE;
+    }
     WdfSpinLockRelease(dev->TxLock);
 
-    while (pr->BeginIndex != pr->EndIndex) {
-        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-        if (!pkt->Ignore && pkt->FragmentCount > 0) {
-            UCHAR frame[BCELL_FRAME_MAX];
-            ULONG total = 0;
-
-            for (UINT32 i = 0; i < pkt->FragmentCount; i++) {
-                UINT32 fidx = (pkt->FragmentIndex + i) & fr->ElementIndexMask;
-                const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fidx);
-                const UCHAR *src = NetExtensionGetFragmentVirtualAddressOffset(frag, &q->VaExt, fidx);
-                ULONG copy = (ULONG)frag->ValidLength;
-                if (total + copy > sizeof(frame)) {
-                    total = 0;
-                    break;
-                }
-                RtlCopyMemory(frame + total, src, copy);
-                total += copy;
-            }
-
-            if (total >= 14u) {
-                USHORT ethType = GetBe16(frame + 12);
-                BIXI_MODEM_NET_CONFIG cfg;
-                WdfSpinLockAcquire(dev->CfgLock);
-                cfg = dev->Cfg;
-                WdfSpinLockRelease(dev->CfgLock);
-
-                if (ethType == 0x0806u) {
-                    CellHandleArp(dev, &cfg, frame, total);
-                } else if (ethType == 0x0800u && total >= 14u + 20u) {
-                    if (!CellTryHandleDhcpv4(dev, &cfg, frame, total)) {
-                        BIXI_MODEM_LINK_PROVIDER *p;
-                        WdfSpinLockAcquire(dev->Lock);
-                        p = dev->Provider;
-                        WdfSpinLockRelease(dev->Lock);
-                        if (p && p->TxIpPacket && cfg.V4Up) {
-                            CellClampTcpMssIp4(frame + 14, total - 14u, cfg.Mtu);
-                            NTSTATUS st = p->TxIpPacket(p->Context, frame + 14, total - 14u);
-                            if (NT_SUCCESS(st)) {
-                                InterlockedIncrement(&dev->TxPkts);
-                            } else if (st == STATUS_DEVICE_BUSY) {
-                                InterlockedIncrement(&dev->TxWaits);
-                                fr->BeginIndex = pkt->FragmentIndex;
-                                return;
-                            } else {
-                                InterlockedIncrement(&dev->TxDrops);
-                            }
-                        } else {
-                            InterlockedIncrement(&dev->TxDrops);
-                        }
-                    }
-                } else if (ethType == 0x86DDu && total >= 14u + 40u) {
-                    const UCHAR *ip6 = frame + 14;
-                    BOOLEAN handled = FALSE;
-                    if (ip6[6] == 58u && total >= 14u + 40u + 8u) {
-                        UCHAR icmpType = ip6[40];
-                        if (icmpType == 133u) { /* Router Solicitation */
-                            CellSendRouterAdv(dev, &cfg, frame + 6);
-                            handled = TRUE;
-                        } else if (icmpType == 135u) { /* Neighbor Solicitation */
-                            CellHandleNeighborSol(dev, frame, total);
-                            handled = TRUE;
-                        }
-                    }
-                    if (!handled) {
-                        /* Drop link-local multicast chatter (mDNS/LLMNR/MLD) from cellular uplink */
-                        if (ip6[24] == 0xFFu && (ip6[25] & 0x0Fu) <= 0x02u) {
-                            handled = TRUE;
-                        }
-                    }
-                    if (!handled) {
-                        BIXI_MODEM_LINK_PROVIDER *p;
-                        WdfSpinLockAcquire(dev->Lock);
-                        p = dev->Provider;
-                        WdfSpinLockRelease(dev->Lock);
-                        if (p && p->TxIpPacket && cfg.V6Up) {
-                            CellClampTcpMssIp6(frame + 14, total - 14u, cfg.Mtu);
-                            NTSTATUS st = p->TxIpPacket(p->Context, frame + 14, total - 14u);
-                            if (NT_SUCCESS(st)) {
-                                InterlockedIncrement(&dev->TxPkts);
-                            } else if (st == STATUS_DEVICE_BUSY) {
-                                InterlockedIncrement(&dev->TxWaits);
-                                fr->BeginIndex = pkt->FragmentIndex;
-                                return;
-                            } else {
-                                InterlockedIncrement(&dev->TxDrops);
-                            }
-                        } else {
-                            InterlockedIncrement(&dev->TxDrops);
-                        }
-                    }
-                }
-            }
-            fr->BeginIndex = (pkt->FragmentIndex + pkt->FragmentCount) & fr->ElementIndexMask;
-        }
-        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+    if (notifyNow) {
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(Queue);
     }
-    fr->BeginIndex = fr->EndIndex;
+}
+
+VOID
+CellTxCancel(NETPACKETQUEUE Queue)
+{
+    NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(Queue);
+    NET_RING *pr = NetRingCollectionGetPacketRing(rings);
+    NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
+    pr->BeginIndex = pr->NextIndex;
+    fr->BeginIndex = fr->NextIndex;
+}
+
+VOID
+CellTxDestroy(WDFOBJECT Object)
+{
+    BCELL_QUEUE_CTX *q = CellGetQueue(Object);
+    BCELL_DEVICE *dev = q->Dev;
+    if (dev && q->SessionId == 0u) {
+        WdfSpinLockAcquire(dev->TxLock);
+        if (dev->TxQueue == (NETPACKETQUEUE)Object) {
+            dev->TxQueue  = NULL;
+            dev->TxNotify = FALSE;
+        }
+        WdfSpinLockRelease(dev->TxLock);
+    }
 }
 
 VOID
@@ -904,420 +2237,445 @@ CellRxAdvance(NETPACKETQUEUE Queue)
 {
     BCELL_QUEUE_CTX *q = CellGetQueue(Queue);
     BCELL_DEVICE *dev = q->Dev;
-    const NET_RING_COLLECTION *rings = NetRxQueueGetRingCollection(Queue);
+    NET_RING_COLLECTION const *rings = NetRxQueueGetRingCollection(Queue);
     NET_RING *pr = NetRingCollectionGetPacketRing(rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
 
-    while (pr->BeginIndex != pr->EndIndex && fr->BeginIndex != fr->EndIndex) {
-        UCHAR frame[BCELL_FRAME_MAX];
-        ULONG bytes = 0;
+    if (q->SessionId != 0u) return;
+
+    WdfSpinLockAcquire(dev->RxLock);
+    while (dev->RxRing && dev->RxTail != dev->RxHead &&
+           pr->BeginIndex != pr->NextIndex &&
+           fr->BeginIndex != fr->NextIndex) {
+        BCELL_RX_SLOT *s = &dev->RxRing[dev->RxTail];
+        UINT32 pi = pr->BeginIndex;
         UINT32 fi = fr->BeginIndex;
-        NET_PACKET *pkt;
-        NET_FRAGMENT *frag;
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pi);
+        NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fi);
 
-        WdfSpinLockAcquire(dev->RxLock);
-        if (dev->RxRing && dev->RxTail != dev->RxHead) {
-            BCELL_RX_SLOT *s = &dev->RxRing[dev->RxTail];
-            bytes = s->Bytes;
-            RtlCopyMemory(frame, s->Data, bytes);
-            dev->RxTail = (dev->RxTail + 1u) % BCELL_RX_SLOTS;
-        }
-        WdfSpinLockRelease(dev->RxLock);
-        if (!bytes) break;
+        dev->RxTail = (dev->RxTail + 1u) % BCELL_RX_SLOTS;
 
-        pkt  = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-        frag = NetRingGetFragmentAtIndex(fr, fi);
-        if (frag->Capacity >= bytes) {
-            frag->Offset = 0;
-            RtlCopyMemory(NetExtensionGetFragmentVirtualAddress(&q->VaExt, fi)->VirtualAddress, frame, bytes);
-            frag->ValidLength  = bytes;
-            pkt->FragmentIndex = fi;
-            pkt->FragmentCount = 1;
-            pkt->Layout        = (NET_PACKET_LAYOUT){0};
-            pkt->Ignore        = 0;
-            fr->BeginIndex     = NetRingIncrementIndex(fr, fi);
-            InterlockedIncrement(&dev->RxPkts);
-        } else {
-            pkt->Ignore = 1;
+        /* CRITICAL ppip rule: preserve NetAdapterCx's pre-set frag->Offset headroom! */
+        if (frag->Offset + s->Bytes > frag->Capacity) {
             InterlockedIncrement(&dev->RxDrops);
+            continue;
         }
-        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+
+        {
+            UCHAR *dst = (UCHAR *)NetExtensionGetFragmentVirtualAddressOffset(frag, &q->VaExt, fi);
+            RtlCopyMemory(dst, s->Data, s->Bytes);
+        }
+        frag->ValidLength  = s->Bytes;
+        pkt->FragmentIndex = fi;
+        pkt->FragmentCount = 1u;
+        RtlZeroMemory(&pkt->Layout, sizeof(pkt->Layout));
+
+        fr->BeginIndex = NetRingIncrementIndex(fr, fi);
+        pr->BeginIndex = NetRingIncrementIndex(pr, pi);
+
+        InterlockedIncrement(&dev->RxPkts);
+        InterlockedExchangeAdd64(&dev->RxBytes, (LONGLONG)s->Bytes);
     }
+    WdfSpinLockRelease(dev->RxLock);
 }
 
 VOID
-CellTxCancel(NETPACKETQUEUE Queue)
+CellRxSetNotification(NETPACKETQUEUE Queue, BOOLEAN Enabled)
 {
-    const NET_RING_COLLECTION *rings = NetTxQueueGetRingCollection(Queue);
-    NET_RING *pr = NetRingCollectionGetPacketRing(rings);
-    NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
-    pr->BeginIndex = pr->EndIndex;
-    fr->BeginIndex = fr->EndIndex;
+    BCELL_QUEUE_CTX *q = CellGetQueue(Queue);
+    BCELL_DEVICE *dev = q->Dev;
+    BOOLEAN hasData = FALSE;
+
+    if (q->SessionId != 0u) return;
+
+    WdfSpinLockAcquire(dev->RxLock);
+    InterlockedExchange(&dev->RxNotify, Enabled ? 1 : 0);
+    if (Enabled && dev->RxRing && dev->RxTail != dev->RxHead) {
+        InterlockedExchange(&dev->RxNotify, 0);
+        hasData = TRUE;
+    }
+    WdfSpinLockRelease(dev->RxLock);
+
+    if (hasData) {
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(Queue);
+    }
 }
 
 VOID
 CellRxCancel(NETPACKETQUEUE Queue)
 {
-    const NET_RING_COLLECTION *rings = NetRxQueueGetRingCollection(Queue);
+    BCELL_QUEUE_CTX *q = CellGetQueue(Queue);
+    BCELL_DEVICE *dev = q->Dev;
+    NET_RING_COLLECTION const *rings = NetRxQueueGetRingCollection(Queue);
     NET_RING *pr = NetRingCollectionGetPacketRing(rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
-    for (UINT32 i = pr->BeginIndex; i != pr->EndIndex; i = NetRingIncrementIndex(pr, i)) {
-        NetRingGetPacketAtIndex(pr, i)->Ignore = 1;
-    }
-    pr->BeginIndex = pr->EndIndex;
-    fr->BeginIndex = fr->EndIndex;
-}
 
-VOID
-CellTxSetNotification(NETPACKETQUEUE Queue, BOOLEAN NotificationEnabled)
-{
-    BCELL_DEVICE *dev = CellGetQueue(Queue)->Dev;
-    WdfSpinLockAcquire(dev->TxLock);
-    dev->TxNotify = NotificationEnabled;
-    if (NotificationEnabled && dev->TxRoom) {
-        dev->TxNotify = dev->TxRoom = FALSE;
-        NetTxQueueNotifyMoreCompletedPacketsAvailable(Queue);
+    if (dev && q->SessionId == 0u) {
+        WdfSpinLockAcquire(dev->RxLock);
+        dev->RxTail = dev->RxHead;
+        WdfSpinLockRelease(dev->RxLock);
     }
-    WdfSpinLockRelease(dev->TxLock);
-}
-
-VOID
-CellRxSetNotification(NETPACKETQUEUE Queue, BOOLEAN NotificationEnabled)
-{
-    BCELL_DEVICE *dev = CellGetQueue(Queue)->Dev;
-    WdfSpinLockAcquire(dev->RxLock);
-    if (!NotificationEnabled) {
-        InterlockedExchange(&dev->RxNotify, 0);
-    } else if (dev->RxRing && dev->RxTail != dev->RxHead) {
-        InterlockedExchange(&dev->RxNotify, 0);
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(Queue);
-    } else {
-        InterlockedExchange(&dev->RxNotify, 1);
-    }
-    WdfSpinLockRelease(dev->RxLock);
-}
-
-VOID
-CellTxDestroy(WDFOBJECT Object)
-{
-    BCELL_DEVICE *dev = CellGetQueue((NETPACKETQUEUE)Object)->Dev;
-    if (!dev) return;
-    WdfSpinLockAcquire(dev->TxLock);
-    if (dev->TxQueue == (NETPACKETQUEUE)Object) dev->TxQueue = NULL;
-    dev->TxNotify = FALSE;
-    WdfSpinLockRelease(dev->TxLock);
+    pr->BeginIndex = pr->NextIndex;
+    fr->BeginIndex = fr->NextIndex;
 }
 
 VOID
 CellRxDestroy(WDFOBJECT Object)
 {
-    BCELL_DEVICE *dev = CellGetQueue((NETPACKETQUEUE)Object)->Dev;
-    if (!dev) return;
-    WdfSpinLockAcquire(dev->RxLock);
-    if (dev->RxQueue == (NETPACKETQUEUE)Object) dev->RxQueue = NULL;
-    InterlockedExchange(&dev->RxNotify, 0);
-    WdfSpinLockRelease(dev->RxLock);
+    BCELL_QUEUE_CTX *q = CellGetQueue(Object);
+    BCELL_DEVICE *dev = q->Dev;
+    if (dev && q->SessionId == 0u) {
+        WdfSpinLockAcquire(dev->RxLock);
+        if (dev->RxQueue == (NETPACKETQUEUE)Object) {
+            dev->RxQueue = NULL;
+            InterlockedExchange(&dev->RxNotify, 0);
+        }
+        WdfSpinLockRelease(dev->RxLock);
+    }
 }
 
 NTSTATUS
 CellCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueInit)
 {
-    BCELL_DEVICE *dev = CellGetAdapter(Adapter)->Dev;
+    BCELL_ADAPTER_CTX *adpCtx = CellGetAdapter(Adapter);
+    BCELL_DEVICE *dev = adpCtx->Dev;
     NET_PACKET_QUEUE_CONFIG cfg;
     WDF_OBJECT_ATTRIBUTES attr;
-    NETPACKETQUEUE q;
+    NETPACKETQUEUE txq;
+    BCELL_QUEUE_CTX *q;
+    NET_EXTENSION_QUERY ext;
     NTSTATUS st;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&cfg, CellTxAdvance, CellTxSetNotification, CellTxCancel);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BCELL_QUEUE_CTX);
     attr.EvtDestroyCallback = CellTxDestroy;
-    st = NetTxQueueCreate(TxQueueInit, &attr, &cfg, &q);
-    if (NT_SUCCESS(st)) {
-        BCELL_QUEUE_CTX *qc = CellGetQueue(q);
-        NET_EXTENSION_QUERY ext;
-        qc->Dev = dev;
-        NET_EXTENSION_QUERY_INIT(&ext, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
-                                 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
-        NetTxQueueGetExtension(q, &ext, &qc->VaExt);
+
+    st = NetTxQueueCreate(TxQueueInit, &attr, &cfg, &txq);
+    if (!NT_SUCCESS(st)) return st;
+
+    q = CellGetQueue(txq);
+    q->Dev       = dev;
+    q->SessionId = adpCtx->SessionId;
+    NET_EXTENSION_QUERY_INIT(&ext, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
+                             NetExtensionTypeFragment);
+    NetTxQueueGetExtension(txq, &ext, &q->VaExt);
+
+    if (adpCtx->SessionId == 0u) {
         WdfSpinLockAcquire(dev->TxLock);
-        dev->TxQueue = q;
-        dev->TxNotify = dev->TxRoom = FALSE;
+        dev->TxQueue  = txq;
+        dev->TxRoom   = TRUE;
+        dev->TxNotify = FALSE;
         WdfSpinLockRelease(dev->TxLock);
     }
-    return st;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
 CellCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueInit)
 {
-    BCELL_DEVICE *dev = CellGetAdapter(Adapter)->Dev;
+    BCELL_ADAPTER_CTX *adpCtx = CellGetAdapter(Adapter);
+    BCELL_DEVICE *dev = adpCtx->Dev;
     NET_PACKET_QUEUE_CONFIG cfg;
     WDF_OBJECT_ATTRIBUTES attr;
-    NETPACKETQUEUE q;
+    NETPACKETQUEUE rxq;
+    BCELL_QUEUE_CTX *q;
+    NET_EXTENSION_QUERY ext;
     NTSTATUS st;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&cfg, CellRxAdvance, CellRxSetNotification, CellRxCancel);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BCELL_QUEUE_CTX);
     attr.EvtDestroyCallback = CellRxDestroy;
-    st = NetRxQueueCreate(RxQueueInit, &attr, &cfg, &q);
-    if (NT_SUCCESS(st)) {
-        BCELL_QUEUE_CTX *qc = CellGetQueue(q);
-        NET_EXTENSION_QUERY ext;
-        qc->Dev = dev;
-        NET_EXTENSION_QUERY_INIT(&ext, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
-                                 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
-        NetRxQueueGetExtension(q, &ext, &qc->VaExt);
+
+    st = NetRxQueueCreate(RxQueueInit, &attr, &cfg, &rxq);
+    if (!NT_SUCCESS(st)) return st;
+
+    q = CellGetQueue(rxq);
+    q->Dev       = dev;
+    q->SessionId = adpCtx->SessionId;
+    NET_EXTENSION_QUERY_INIT(&ext, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
+                             NetExtensionTypeFragment);
+    NetRxQueueGetExtension(rxq, &ext, &q->VaExt);
+
+    if (adpCtx->SessionId == 0u) {
         WdfSpinLockAcquire(dev->RxLock);
-        dev->RxQueue = q;
+        dev->RxQueue = rxq;
         InterlockedExchange(&dev->RxNotify, 0);
         WdfSpinLockRelease(dev->RxLock);
     }
-    return st;
+    return STATUS_SUCCESS;
 }
 
-VOID
-CellSetReceiveFilter(NETADAPTER Adapter, NETRECEIVEFILTER Filter)
+/* ---- MBBCx Adapter Creation & WDF PnP/Power Lifecycle ---- */
+NTSTATUS
+CellCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
 {
-    UNREFERENCED_PARAMETER(Adapter);
-    UNREFERENCED_PARAMETER(Filter);
+    BCELL_DEVICE *dev = CellGetDevice(Device);
+    NET_ADAPTER_DATAPATH_CALLBACKS dp;
+    WDF_OBJECT_ATTRIBUTES adpAttr;
+    NETADAPTER adapter;
+    BCELL_ADAPTER_CTX *adpCtx;
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES llCaps;
+    NET_ADAPTER_TX_CAPABILITIES txCaps;
+    NET_ADAPTER_RX_CAPABILITIES rxCaps;
+    NTSTATUS st;
+
+    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&dp, CellCreateTxQueue, CellCreateRxQueue);
+    NetAdapterInitSetDatapathCallbacks(AdapterInit, &dp);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&adpAttr, BCELL_ADAPTER_CTX);
+    st = NetAdapterCreate(AdapterInit, &adpAttr, &adapter);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = MbbAdapterInitialize(adapter);
+    if (!NT_SUCCESS(st)) return st;
+
+    adpCtx            = CellGetAdapter(adapter);
+    adpCtx->Dev       = dev;
+    adpCtx->SessionId = MbbAdapterGetSessionId(adapter);
+    if (adpCtx->SessionId == 0u) {
+        dev->PrimaryAdapter = adapter;
+    }
+
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&llCaps, 2000000000ULL, 2000000000ULL);
+    NetAdapterSetLinkLayerCapabilities(adapter, &llCaps);
+    NetAdapterSetLinkLayerMtuSize(adapter, BCELL_MTU_MAX);
+
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1u);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, BCELL_FRAME_MAX, 1u);
+    NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
+
+    return NetAdapterStart(adapter);
 }
 
-/* ---- WDF Device Lifecycle & Passive Watchdog ---- */
-VOID
-CellWatchdogTimer(WDFTIMER Timer)
+NTSTATUS
+CellPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 {
-    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
-    BCELL_DEVICE *dev = CellGetDevice(device);
-    BIXI_MODEM_LINK_PROVIDER *p;
-    BIXI_MODEM_NET_CONFIG curCfg;
+    MBB_DEVICE_MBIM_PARAMETERS mbimParams;
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    WdfSpinLockAcquire(dev->Lock);
-    p = dev->Provider;
-    WdfSpinLockRelease(dev->Lock);
+    MBB_DEVICE_MBIM_PARAMETERS_INIT(&mbimParams,
+                                    MbbMbimVersion1Dot0Errata,
+                                    BCELL_MBIM_CMD_MAX,
+                                    MbbMbimExtendedVersion1Dot0);
+    MbbDeviceSetMbimParameters(Device, &mbimParams);
+    return STATUS_SUCCESS;
+}
 
-    if (p && p->QueryConfig) {
-        BIXI_MODEM_NET_CONFIG polled;
-        BOOLEAN changed;
-        RtlZeroMemory(&polled, sizeof(polled));
-        p->QueryConfig(p->Context, &polled);
-        WdfSpinLockAcquire(dev->CfgLock);
-        changed = (RtlCompareMemory(&polled, &dev->Cfg, sizeof(polled)) != sizeof(polled)) ||
-                  (polled.LinkUp != dev->MediaConnected);
-        WdfSpinLockRelease(dev->CfgLock);
-        if (changed) {
-            CellApplyNetConfig(dev, &polled);
-        }
+NTSTATUS
+CellReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+CellD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    BCELL_DEVICE *dev = CellGetDevice(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+    InterlockedExchange(&dev->CfgDirty, 1);
+    KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+CellD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+CellTeardownResources(BCELL_DEVICE *Dev)
+{
+    if (!Dev) return;
+
+    InterlockedExchange(&Dev->Stopping, 1);
+    KeSetEvent(&Dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
+
+    if (Dev->WorkerThread) {
+        (VOID)KeWaitForSingleObject(Dev->WorkerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Dev->WorkerThread);
+        Dev->WorkerThread = NULL;
     }
 
-    WdfSpinLockAcquire(dev->CfgLock);
-    curCfg = dev->Cfg;
-    WdfSpinLockRelease(dev->CfgLock);
+    CellLinkTeardown(Dev);
 
-    if (!curCfg.V6Up || !curCfg.LinkUp) {
-        dev->RaSentAfterQueue = FALSE;
-    } else if (dev->RxQueue != NULL && !dev->RaSentAfterQueue) {
-        dev->RaSentAfterQueue = TRUE;
-        CellSendRouterAdv(dev, &curCfg, NULL);
+    if (Dev->RxLock) {
+        BCELL_RX_SLOT *rxRing = NULL;
+        WdfSpinLockAcquire(Dev->RxLock);
+        rxRing = Dev->RxRing;
+        Dev->RxRing = NULL;
+        WdfSpinLockRelease(Dev->RxLock);
+        if (rxRing) ExFreePoolWithTag(rxRing, BCELL_POOL_TAG);
     }
 
-    RegDword(L"MediaConnected", (ULONG)dev->MediaConnected);
-    RegDword(L"TxPkts",         (ULONG)dev->TxPkts);
-    RegDword(L"RxPkts",         (ULONG)dev->RxPkts);
-    RegDword(L"TxDrops",        (ULONG)dev->TxDrops);
-    RegDword(L"RxDrops",        (ULONG)dev->RxDrops);
-    RegDword(L"DhcpReplies",    (ULONG)dev->DhcpReplies);
-    RegDword(L"ArpReplies",     (ULONG)dev->ArpReplies);
-    RegDword(L"RaReplies",      (ULONG)dev->RaReplies);
+    if (Dev->MbimLock) {
+        BCELL_MBIM_CMD  *cmdRing  = NULL;
+        BCELL_MBIM_RESP *respRing = NULL;
+        UCHAR           *reasm    = NULL;
+        WdfSpinLockAcquire(Dev->MbimLock);
+        cmdRing       = Dev->CmdRing;
+        respRing      = Dev->RespRing;
+        reasm         = Dev->ReasmBuf;
+        Dev->CmdRing  = NULL;
+        Dev->RespRing = NULL;
+        Dev->ReasmBuf = NULL;
+        WdfSpinLockRelease(Dev->MbimLock);
+        if (cmdRing)  ExFreePoolWithTag(cmdRing,  BCELL_POOL_TAG);
+        if (respRing) ExFreePoolWithTag(respRing, BCELL_POOL_TAG);
+        if (reasm)    ExFreePoolWithTag(reasm,    BCELL_POOL_TAG);
+    }
 }
 
 VOID
 CellDeviceCleanup(WDFOBJECT Object)
 {
-    BCELL_DEVICE *dev = CellGetDevice(Object);
-    BCELL_RX_SLOT *ring = NULL;
+    CellTeardownResources(CellGetDevice((WDFDEVICE)Object));
+}
 
-    if (dev->Timer) {
-        WdfTimerStop(dev->Timer, TRUE);
-    }
-    if (dev->CbObj) {
-        ExNotifyCallback(dev->CbObj, (PVOID)(ULONG_PTR)BixiModemLinkClientGoodbye, &dev->Client);
-        if (dev->CbReg) {
-            ExUnregisterCallback(dev->CbReg);
-            dev->CbReg = NULL;
+static ULONG
+CellQueryArmGuard(VOID)
+{
+    UNICODE_STRING keyPath, valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    ULONG resLen = 0, arm = 2u;
+
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\BixiCell\\Parameters");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ | KEY_WRITE, &oa))) return 2u;
+
+    RtlInitUnicodeString(&valName, L"Arm");
+    if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &resLen))) {
+        PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+            RtlCopyMemory(&arm, info->Data, sizeof(ULONG));
         }
-        ObDereferenceObject(dev->CbObj);
-        dev->CbObj = NULL;
     }
-    if (dev->RxLock) {
-        WdfSpinLockAcquire(dev->RxLock);
-        ring = dev->RxRing;
-        dev->RxRing = NULL;
-        WdfSpinLockRelease(dev->RxLock);
-    } else {
-        ring = dev->RxRing;
-        dev->RxRing = NULL;
+    if (arm == 1u) {
+        ULONG zero = 0u;
+        (VOID)ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &zero, sizeof(zero));
     }
-    if (ring) {
-        ExFreePoolWithTag(ring, BCELL_POOL_TAG);
-    }
+    ZwClose(hKey);
+    return arm;
 }
 
 NTSTATUS
 CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
-    WDF_OBJECT_ATTRIBUTES devAttr, adpAttr, timerAttr;
-    WDF_TIMER_CONFIG timerCfg;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpCbs;
+    WDF_OBJECT_ATTRIBUTES devAttr, lockAttr;
     WDFDEVICE device;
     BCELL_DEVICE *dev;
-    NETADAPTER_INIT *adapterInit = NULL;
-    NETADAPTER adapter = WDF_NO_HANDLE;
-    NET_ADAPTER_DATAPATH_CALLBACKS dp;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCaps;
-    NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
-    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES rxFilterCaps;
-    NET_ADAPTER_TX_CAPABILITIES txCaps;
-    NET_ADAPTER_RX_CAPABILITIES rxCaps;
-    NET_ADAPTER_LINK_STATE initLink;
-    UNICODE_STRING cbName;
-    OBJECT_ATTRIBUTES oa;
+    MBB_DEVICE_CONFIG mbbCfg;
+    HANDLE hThread = NULL;
     NTSTATUS st;
 
     UNREFERENCED_PARAMETER(Driver);
-    RegStr(L"Phase", L"device-add");
+
+    if (CellQueryArmGuard() == 0u) {
+        RegStr(L"Summary", L"Arm=0 -> BixiCell disabled by boot guard");
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     st = NetDeviceInitConfig(DeviceInit);
-    if (!NT_SUCCESS(st)) goto fail;
-    RegStr(L"Phase", L"net-init");
+    if (!NT_SUCCESS(st)) return st;
+
+    st = MbbDeviceInitConfig(DeviceInit);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCbs);
+    pnpCbs.EvtDevicePrepareHardware = CellPrepareHardware;
+    pnpCbs.EvtDeviceReleaseHardware = CellReleaseHardware;
+    pnpCbs.EvtDeviceD0Entry         = CellD0Entry;
+    pnpCbs.EvtDeviceD0Exit          = CellD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCbs);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttr, BCELL_DEVICE);
     devAttr.EvtCleanupCallback = CellDeviceCleanup;
     st = WdfDeviceCreate(&DeviceInit, &devAttr, &device);
-    if (!NT_SUCCESS(st)) goto fail;
-    RegStr(L"Phase", L"wdf-dev");
+    if (!NT_SUCCESS(st)) return st;
 
     dev = CellGetDevice(device);
     RtlZeroMemory(dev, sizeof(*dev));
-    dev->Device = device;
+    dev->Device          = device;
+    dev->SwRadioOn       = TRUE;
+    dev->MaxFragmentSize = BCELL_MBIM_CMD_MAX;
+    dev->SelectedSlot    = 0xFFu;
+    dev->SignalInterval  = 5u;
+    dev->RssiThreshold   = 2u;
+    dev->ErrorThreshold  = 0xFFFFFFFFu;
+    dev->RsrpThreshold   = 3u;
+    dev->SnrThreshold    = 0xFFFFFFFFu;
+    dev->TxRoom          = TRUE;
+    dev->Cfg.Mtu         = BCELL_MTU_MAX;
+    dev->Cfg.SlotCount   = 2u;
+    for (ULONG s = 0; s < BCELL_MAX_SESSIONS; s++) {
+        RtlCopyMemory(dev->SessionCtxType[s], gUuidContextInternet, 16u);
+    }
+    CellResetIndicationCache(dev);
+    KeInitializeEvent(&dev->WorkerEvent, SynchronizationEvent, FALSE);
 
-    st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->Lock);
-    if (NT_SUCCESS(st)) st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->CfgLock);
-    if (NT_SUCCESS(st)) st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->RxLock);
-    if (NT_SUCCESS(st)) st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->TxLock);
-    if (!NT_SUCCESS(st)) goto fail;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttr);
+    lockAttr.ParentObject = device;
+    st = WdfSpinLockCreate(&lockAttr, &dev->CfgLock);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfSpinLockCreate(&lockAttr, &dev->MbimLock);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfSpinLockCreate(&lockAttr, &dev->RxLock);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfSpinLockCreate(&lockAttr, &dev->TxLock);
+    if (!NT_SUCCESS(st)) return st;
 
-    dev->RxRing = (BCELL_RX_SLOT *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        sizeof(BCELL_RX_SLOT) * BCELL_RX_SLOTS,
-        BCELL_POOL_TAG);
-    if (!dev->RxRing) {
-        st = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
+    dev->RxRing   = (BCELL_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                     sizeof(BCELL_RX_SLOT) * BCELL_RX_SLOTS, BCELL_POOL_TAG);
+    dev->CmdRing  = (BCELL_MBIM_CMD *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                      sizeof(BCELL_MBIM_CMD) * BCELL_CMD_SLOTS, BCELL_POOL_TAG);
+    dev->RespRing = (BCELL_MBIM_RESP *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                       sizeof(BCELL_MBIM_RESP) * BCELL_RESP_SLOTS, BCELL_POOL_TAG);
+    dev->ReasmBuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, BCELL_MBIM_CMD_MAX, BCELL_POOL_TAG);
+    if (!dev->RxRing || !dev->CmdRing || !dev->RespRing || !dev->ReasmBuf) {
+        CellTeardownResources(dev);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    adapterInit = NetAdapterInitAllocate(device);
-    if (!adapterInit) {
-        st = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
+    MBB_DEVICE_CONFIG_INIT(&mbbCfg,
+                           CellSendMbimFragment,
+                           CellReceiveMbimFragment,
+                           CellSendDeviceServiceSessionData,
+                           CellCreateAdapter);
+    st = MbbDeviceInitialize(device, &mbbCfg);
+    if (!NT_SUCCESS(st)) {
+        CellTeardownResources(dev);
+        return st;
     }
 
-    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&dp, CellCreateTxQueue, CellCreateRxQueue);
-    NetAdapterInitSetDatapathCallbacks(adapterInit, &dp);
+    CellLinkInit(dev);
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&adpAttr, BCELL_ADAPTER_CTX);
-    st = NetAdapterCreate(adapterInit, &adpAttr, &adapter);
-    NetAdapterInitFree(adapterInit);
-    adapterInit = NULL;
-    if (!NT_SUCCESS(st)) goto fail;
-    RegStr(L"Phase", L"net-adapter");
-
-    CellGetAdapter(adapter)->Dev = dev;
-    dev->Adapter = adapter;
-
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 2000000000ULL, 2000000000ULL);
-    NetAdapterSetLinkLayerCapabilities(adapter, &linkCaps);
-    NetAdapterSetLinkLayerMtuSize(adapter, BCELL_MTU);
-
-    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6, gAdapterMac);
-    NetAdapterSetPermanentLinkLayerAddress(adapter, &macAddr);
-    NetAdapterSetCurrentLinkLayerAddress(adapter, &macAddr);
-
-    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&rxFilterCaps, CellSetReceiveFilter);
-    rxFilterCaps.SupportedPacketFilters =
-        NetPacketFilterFlagDirected |
-        NetPacketFilterFlagMulticast |
-        NetPacketFilterFlagAllMulticast |
-        NetPacketFilterFlagBroadcast |
-        NetPacketFilterFlagPromiscuous;
-    rxFilterCaps.MaximumMulticastAddresses = 32;
-    NetAdapterSetReceiveFilterCapabilities(adapter, &rxFilterCaps);
-
-    NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1);
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, BCELL_FRAME_MAX, 1);
-    NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
-
-    NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&initLink);
-    NetAdapterSetLinkState(adapter, &initLink);
-
-    st = NetAdapterStart(adapter);
-    if (!NT_SUCCESS(st)) goto fail;
-
-    /* Connect to BixiModem.sys after adapter is live so immediate OnConfigUpdate updates link state */
-    dev->Client.Size           = sizeof(dev->Client);
-    dev->Client.Version        = BIXI_MODEM_LINK_VERSION;
-    dev->Client.Context        = dev;
-    dev->Client.OnConfigUpdate = OnModemConfigUpdate;
-    dev->Client.OnRxIpPacket   = OnModemRxIpPacket;
-    dev->Client.OnTxSpace      = OnModemTxSpace;
-
-    RtlInitUnicodeString(&cbName, BIXI_MODEM_LINK_CALLBACK_NAME);
-    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (NT_SUCCESS(ExCreateCallback(&dev->CbObj, &oa, TRUE, TRUE))) {
-        dev->CbReg = ExRegisterCallback(dev->CbObj, CellLinkCallback, dev);
-        if (dev->CbReg) {
-            ExNotifyCallback(dev->CbObj, (PVOID)(ULONG_PTR)BixiModemLinkClientHello, &dev->Client);
-        }
+    st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, CellMbimWorker, dev);
+    if (!NT_SUCCESS(st)) {
+        CellTeardownResources(dev);
+        return st;
     }
+    (VOID)ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                    (PVOID *)&dev->WorkerThread, NULL);
+    ZwClose(hThread);
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, CellWatchdogTimer, 2000);
-    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttr);
-    timerAttr.ParentObject   = device;
-    timerAttr.ExecutionLevel = WdfExecutionLevelPassive;
-    if (NT_SUCCESS(WdfTimerCreate(&timerCfg, &timerAttr, &dev->Timer))) {
-        (VOID)WdfTimerStart(dev->Timer, WDF_REL_TIMEOUT_IN_MS(1000));
-    }
-
-    RegStr(L"Phase", L"adapter-started");
+    RegStr(L"Summary", L"BixiCell v0.8.0 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
     return STATUS_SUCCESS;
-
-fail:
-    if (adapterInit) NetAdapterInitFree(adapterInit);
-    RegDword(L"LastError", (ULONG)st);
-    RegStr(L"Phase", L"device-add-failed");
-    return st;
 }
 
 NTSTATUS
 DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
-    ULONG arm = 0;
-    RTL_QUERY_REGISTRY_TABLE q[2];
-
-    (VOID)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters");
-    RtlZeroMemory(q, sizeof(q));
-    q[0].Flags        = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
-    q[0].Name         = L"Arm";
-    q[0].EntryContext = &arm;
-    q[0].DefaultType  = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
-    (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"BixiCell\\Parameters", q, NULL, NULL);
-
-    if (arm == 1u) RegDword(L"Arm", 0u);
-    if (arm != 1u && arm != 2u) {
-        RegStr(L"Phase", L"not-armed");
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    RegStr(L"Phase", L"driver-entry");
     WDF_DRIVER_CONFIG_INIT(&cfg, CellDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }

@@ -17,4 +17,6 @@ is extracted read-only from the owner's own device during installation.
     - vkd3d-proton patch: **LGPL-2.1**.
 - **TianoCore EDK2 / Project Mu / Mu-Silicium**: BSD-2-Clause-Patent.
 - **Linux Kernel** (`arch/arm64/boot/dts/qcom/sm8750*.dts*`, `drivers/bluetooth/btqca.c`, `drivers/net/wireless/ath/ath12k/`, `drivers/gpu/drm/msm/`): GPL-2.0.
-- **Akenari011/bixi-ios**: Xiaomi MIX Flip 2 (`bixi`) verified hardware register map (dual-cell BQ27Z561, S3910, WCN7860 9-rail/4-PDC/ELF_TYPE_PATCH, dual-screen DPU isolation).
+- **Microsoft Windows-driver-samples** (`network/wwan/cxwmbclass`, <https://github.com/microsoft/Windows-driver-samples>): MIT License (`MBBCx 1.0` + `NetAdapterCx 2.0` WWAN INF & lifecycle reference).
+- **Evsio0n/instantnoodle-woa** (`drivers/modem/op8mdm`) & **MahanYTT/s23-windows-11** (`drivers/s23mbb`): MIT License (WoA `MBBCx` + `MBIMEx 2.0` reference).
+- **Akenari011/bixi-ios**: Xiaomi MIX Flip 2 (`bixi`) verified hardware register map (dual-cell BQ27Z561, S3910, WCN7860 9-rail/4-PDC/ELF_TYPE_PATCH, dual-screen DPU isolation, Snapdragon X80 5G + IPA v5.5).

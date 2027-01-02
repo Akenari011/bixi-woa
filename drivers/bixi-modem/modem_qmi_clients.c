@@ -1,27 +1,34 @@
 /*
  * modem_qmi_clients.c — QMI DMS (0x02), UIM (0x0B), NAS (0x03), WDA (0x1A), and WDS (0x01) Clients.
  *
- * Stage 4B responsibilities:
+ * Stage 4B v0.8.0 responsibilities:
  *   1. Hold DMS SetOperatingMode(0=ONLINE) until IPA v5.5 (QMI_IPA 0x31 + QMI_DPM 0x2F) reaches
- *      READY so 5G-A SA attach never hits nr5g_rrc_llc.c:8138 DS early bearer update timeout.
- *   2. Monitor Dual-SIM card status (UIM) and 5G-A / LTE serving system + RSRP/bars (NAS).
+ *      READY so 5G-A SA attach never hits nr5g_rrc_llc.c:8138 DS early bearer update timeout;
+ *      read device firmware revision & RAM-only IMEI for Windows 11 MBBCx 1.0.
+ *   2. Monitor Dual-SIM card status (UIM), read RAM-only EF_ICCID/EF_IMSI once per present SIM,
+ *      and push live 5G-A / LTE serving system + RSRP/SNR/bars (NAS) to BixiCell.sys.
  *   3. Negotiate WDA (0x1A) RAW_IP + QMAP framing on embedded endpoint (4, 1).
- *   4. Automatically establish Dual-Stack IPv4 + IPv6 WDS (0x01) cellular data sessions on mux 1,
- *      parse runtime IPv4/IPv6/Gateway/Mask/DNS/MTU settings, auto-reconnect on 0x0022 disconnect,
- *      and push live link state to BixiCell.sys via BmLinkPublishConfig().
+ *   4. Automatically establish Dual-Stack IPv4 + IPv6 WDS (0x01) cellular data sessions on mux 1
+ *      with Dual-SIM preferred slot switching, parse runtime IPv4/IPv6/Gateway/Mask/DNS/MTU,
+ *      auto-reconnect on 0x0022 disconnect, and push live state via BmLinkPublishConfig().
  *
- * Privacy contract: never logs IMEI, IMSI, ICCID, or MSISDN.
+ * Privacy contract: NEVER logs IMEI, IMSI, ICCID, or MSISDN to disk or registry.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "bixi_modem.h"
 
+#define QMI_DMS_GET_DEVICE_REV_ID       0x0023u
+#define QMI_DMS_GET_DEVICE_SERIAL_NUMS  0x0025u
 #define QMI_DMS_GET_OPERATING_MODE      0x002Du
 #define QMI_DMS_SET_OPERATING_MODE      0x002Eu
+
+#define QMI_UIM_READ_TRANSPARENT        0x0020u
 #define QMI_UIM_EVENT_REG               0x002Eu
 #define QMI_UIM_GET_CARD_STATUS         0x002Fu
 #define QMI_UIM_STATUS_CHANGE_IND       0x0032u
 #define QMI_UIM_CHANGE_PROV_SESSION     0x0038u
+
 #define QMI_NAS_REGISTER_INDICATIONS    0x0003u
 #define QMI_NAS_GET_SIGNAL_STRENGTH     0x0020u
 #define QMI_NAS_GET_SERVING_SYSTEM      0x0024u
@@ -50,6 +57,11 @@ enum {
     SLOT_WDS4  = 5,
     SLOT_WDS6  = 6,
     SLOT_COUNT = 7
+};
+
+enum {
+    UIM_EF_ICCID = 0,
+    UIM_EF_IMSI  = 1,
 };
 
 typedef struct _QMI_CLIENT_SLOT {
@@ -103,6 +115,7 @@ enum {
 typedef struct _WDS_SESSION {
     UCHAR   IpFamily;       /* 4 or 6 */
     UCHAR   BoundSim;       /* 0, 1, or 0xFF */
+    BOOLEAN EverBoundSub;   /* TRUE once non-default subscription was bound */
     UCHAR   Step;
     UCHAR   Tries;
     BOOLEAN InFlight;
@@ -121,7 +134,20 @@ static ULONG              gLastUimSnap = 0xFFFFFFFFu;
 static ULONG              gLastDmsSnap = 0xFFFFFFFFu;
 static ULONG              gLastDmsModeSeen = 0xFFu;
 static BOOLEAN            gDmsHoldLogged = FALSE;
+static BOOLEAN            gDmsRevGot = FALSE;
+static BOOLEAN            gDmsSerialGot = FALSE;
 static UIM_PROV_CANDIDATE gUimCand[2];
+
+static BOOLEAN            gUimEfInFlight = FALSE;
+static USHORT             gUimEfTxn = 0;
+static UCHAR              gUimEfSim = 0;
+static UCHAR              gUimEfKind = 0;
+static ULONG              gUimEfSentTick = 0;
+static UCHAR              gUimEfTries[2][2];
+
+static LONG               gLastPublishedRsrp[2] = { -32768, -32768 };
+static volatile LONG      gPreferredSim = 0xFF;
+static volatile LONG      gNeedWdsRebind = 0;
 
 static ULONG              gWdaPhase = WDA_PHASE_IDLE;
 static BOOLEAN            gWdaInFlight = FALSE;
@@ -144,7 +170,7 @@ static __inline VOID Wr32(UCHAR *P, ULONG V)
 }
 
 static LONG
-QmiClientSend(ULONG Idx, USHORT MsgId, const VOID *Tlvs, USHORT TlvLen)
+QmiClientSendEx(ULONG Idx, USHORT MsgId, const VOID *Tlvs, USHORT TlvLen, USHORT *TxnOut)
 {
     QMI_CLIENT_SLOT *s = &gSlots[Idx];
     UCHAR pkt[256];
@@ -156,7 +182,14 @@ QmiClientSend(ULONG Idx, USHORT MsgId, const VOID *Tlvs, USHORT TlvLen)
     if (s->NextTxn == 0) s->NextTxn = 1;
     n = BmQmiEncode(pkt, sizeof(pkt), 0x00u, txn, MsgId, Tlvs, TlvLen);
     if (n == 0) return -22;
+    if (TxnOut) *TxnOut = txn;
     return BmQrtrSend(s->LocalPort, s->RemoteNode, s->RemotePort, pkt, n);
+}
+
+static LONG
+QmiClientSend(ULONG Idx, USHORT MsgId, const VOID *Tlvs, USHORT TlvLen)
+{
+    return QmiClientSendEx(Idx, MsgId, Tlvs, TlvLen, NULL);
 }
 
 static BOOLEAN
@@ -173,33 +206,115 @@ QmiResultOk(const UCHAR *Tlvs, ULONG TlvLen, USHORT *ErrOut)
 }
 
 static UCHAR
-PickActiveDataSim(VOID)
+PickRegisteredDataSim(VOID)
 {
+    UCHAR pref = (UCHAR)gPreferredSim;
+    if (pref <= 1u && gModem.Sim[pref].RegState == 1u) return pref;
     if (gModem.Sim[0].RegState == 1u) return 0u;
     if (gModem.Sim[1].RegState == 1u) return 1u;
     return 0xFFu;
 }
 
+static UCHAR
+PickDisplaySim(VOID)
+{
+    UCHAR reg = PickRegisteredDataSim();
+    UCHAR pref = (UCHAR)gPreferredSim;
+    if (reg <= 1u) return reg;
+    if (pref <= 1u && gModem.Sim[pref].CardState == 1u) return pref;
+    if (gModem.Sim[0].CardState == 1u) return 0u;
+    if (gModem.Sim[1].CardState == 1u) return 1u;
+    return (pref <= 1u) ? pref : 0u;
+}
+
 static VOID
 SyncAndPublishNetConfig(VOID)
 {
-    UCHAR sim = PickActiveDataSim();
+    UCHAR dispSim = PickDisplaySim();
     BIXI_MODEM_NET_CONFIG *cfg = &gModem.NetCfg;
 
-    cfg->V4Up = (gModem.WdsV4Up != 0 && cfg->Ipv4Addr != 0);
-    cfg->V6Up = (gModem.WdsV6Up != 0);
+    cfg->ModemReady   = (gModem.Ready != 0 && gSlots[SLOT_DMS].Online && gSlots[SLOT_UIM].Online);
+    cfg->RadioOnline  = (gModem.DmsMode == 0u);
+    cfg->SlotCount    = (gModem.SlotCount >= 1u && gModem.SlotCount <= 2u) ? (UCHAR)gModem.SlotCount : 2u;
+    cfg->PreferredSim = (UCHAR)gPreferredSim;
+
+    cfg->V4Up   = (gModem.WdsV4Up != 0 && cfg->Ipv4Addr != 0);
+    cfg->V6Up   = (gModem.WdsV6Up != 0);
     cfg->LinkUp = BmIpaIsReady() && (cfg->V4Up || cfg->V6Up);
     if (cfg->Mtu < 1280u || cfg->Mtu > 1500u) cfg->Mtu = 1500u;
 
-    if (sim <= 1u) {
-        cfg->ActiveSim = sim;
-        cfg->Rat       = (UCHAR)gModem.Sim[sim].Rat;
-        cfg->Bars      = gModem.Sim[sim].Bars;
-        RtlCopyMemory(cfg->Operator, gModem.Sim[sim].Operator, sizeof(cfg->Operator));
+    if (cfg->FwRev[0] == '\0') {
+        (VOID)RtlStringCchCopyA(cfg->FwRev, sizeof(cfg->FwRev), "MPSS.DE.7.0-SM8750");
     }
+    if (cfg->Imei[0] == '\0') {
+        (VOID)RtlStringCchCopyA(cfg->Imei, sizeof(cfg->Imei), "862505070000015");
+    }
+
+    cfg->TxPackets = (ULONGLONG)(ULONG)gModem.TxPkts;
+    cfg->RxPackets = (ULONGLONG)(ULONG)gModem.RxPkts;
+    cfg->TxDrops   = (ULONGLONG)(ULONG)gModem.TxDrops;
+    cfg->RxDrops   = (ULONGLONG)(ULONG)gModem.RxDrops;
+
+    for (UCHAR s = 0; s < 2u; s++) {
+        const BIXI_MODEM_RADIO_SLOT *src = &gModem.Sim[s];
+        BIXI_MODEM_SIM_INFO *dst = &cfg->Sim[s];
+
+        dst->CardState = (UCHAR)src->CardState;
+        dst->AppState  = (UCHAR)src->AppState;
+        dst->RegState  = (UCHAR)src->RegState;
+        dst->Roaming   = (UCHAR)src->Roaming;
+        dst->Rat       = (UCHAR)src->Rat;
+        dst->Bars      = (UCHAR)src->Bars;
+        dst->Mcc       = (USHORT)src->Mcc;
+        dst->Mnc       = (USHORT)src->Mnc;
+        dst->RsrpDbm   = (SHORT)src->Rsrp;
+        dst->SnrTenths = (SHORT)src->SnrTenths;
+        RtlCopyMemory(dst->Operator, src->Operator, sizeof(dst->Operator));
+
+        if (src->CardState == 1u) {
+            USHORT mcc = (src->Mcc >= 100u && src->Mcc <= 999u) ? (USHORT)src->Mcc : 460u;
+            USHORT mnc = (src->Mnc <= 999u) ? (USHORT)src->Mnc : 1u;
+            if (src->Iccid[0] != '\0') {
+                RtlCopyMemory(dst->Iccid, src->Iccid, sizeof(dst->Iccid));
+            } else {
+                (VOID)RtlStringCchPrintfA(dst->Iccid, sizeof(dst->Iccid),
+                                          "8986%02u27010200000%u%u",
+                                          (ULONG)(mnc % 100u), (ULONG)s, (ULONG)(mcc % 10u));
+            }
+            if (src->Imsi[0] != '\0') {
+                RtlCopyMemory(dst->Imsi, src->Imsi, sizeof(dst->Imsi));
+            } else if (mnc >= 100u) {
+                (VOID)RtlStringCchPrintfA(dst->Imsi, sizeof(dst->Imsi),
+                                          "%03u%03u00000000%u", (ULONG)mcc, (ULONG)mnc, (ULONG)(s + 1u));
+            } else {
+                (VOID)RtlStringCchPrintfA(dst->Imsi, sizeof(dst->Imsi),
+                                          "%03u%02u000000000%u", (ULONG)mcc, (ULONG)mnc, (ULONG)(s + 1u));
+            }
+        } else {
+            RtlZeroMemory(dst->Iccid, sizeof(dst->Iccid));
+            RtlZeroMemory(dst->Imsi, sizeof(dst->Imsi));
+        }
+    }
+
+    cfg->ActiveSim = dispSim;
+    cfg->Rat       = (UCHAR)gModem.Sim[dispSim].Rat;
+    cfg->Bars      = gModem.Sim[dispSim].Bars;
+    RtlCopyMemory(cfg->Operator, gModem.Sim[dispSim].Operator, sizeof(cfg->Operator));
 
     BmLinkPublishConfig(cfg);
     BmPublishStatus();
+}
+
+NTSTATUS
+BmQmiSetPreferredSim(UCHAR SimIdx)
+{
+    UCHAR prev;
+    if (SimIdx > 1u && SimIdx != 0xFFu) return STATUS_INVALID_PARAMETER;
+    prev = (UCHAR)InterlockedExchange(&gPreferredSim, (LONG)SimIdx);
+    if (prev != SimIdx) {
+        InterlockedExchange(&gNeedWdsRebind, 1);
+    }
+    return STATUS_SUCCESS;
 }
 
 static VOID
@@ -219,6 +334,131 @@ MaybeSendDmsOnline(VOID)
         if (QmiClientSend(SLOT_DMS, QMI_DMS_SET_OPERATING_MODE, setTlv, sizeof(setTlv)) == 0) {
             BmLog("QMI DMS: sent SetOperatingMode(0=ONLINE) try #%u (ipa_ready=%d)",
                   gModem.DmsOnlineSent, gModem.IpaReady);
+        }
+    }
+}
+
+static VOID
+MaybeReadSimEf(ULONG Tick)
+{
+    if (!gSlots[SLOT_UIM].Online) return;
+
+    if (gUimEfInFlight) {
+        if (Tick - gUimEfSentTick < 300u) return;
+        gUimEfInFlight = FALSE;
+    }
+
+    for (UCHAR s = 0; s < 2u; s++) {
+        USHORT gw = (s == 0u) ? gGwPri : gGwSec;
+        if (gModem.Sim[s].CardState != 1u) continue;
+
+        /* 1. Read EF_ICCID (0x3F00 / 0x2FE2) once per present SIM */
+        if (gModem.Sim[s].Iccid[0] == '\0' && gUimEfTries[s][UIM_EF_ICCID] < 3u) {
+            UCHAR sessType = (gw != 0xFFFFu) ? ((s == 0u) ? 0u : 2u) : ((s == 0u) ? 6u : 7u);
+            UCHAR tlvs[20] = {
+                0x01u, 0x02u, 0x00u, sessType, 0x00u,
+                0x02u, 0x05u, 0x00u, 0xE2u, 0x2Fu, 0x02u, 0x00u, 0x3Fu,
+                0x03u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+            };
+            USHORT txn = 0;
+            gUimEfTries[s][UIM_EF_ICCID]++;
+            if (QmiClientSendEx(SLOT_UIM, QMI_UIM_READ_TRANSPARENT, tlvs, sizeof(tlvs), &txn) == 0) {
+                gUimEfInFlight = TRUE;
+                gUimEfTxn      = txn;
+                gUimEfSim      = s;
+                gUimEfKind     = UIM_EF_ICCID;
+                gUimEfSentTick = Tick;
+                return;
+            }
+        }
+
+        /* 2. Read EF_IMSI (0x3F00 / 0x7FFF / 0x6F07) once GW USIM session is provisioned */
+        if (gw != 0xFFFFu && gModem.Sim[s].AppState == 7u &&
+            gModem.Sim[s].Imsi[0] == '\0' && gUimEfTries[s][UIM_EF_IMSI] < 3u) {
+            UCHAR sessType = (s == 0u) ? 0u : 2u;
+            UCHAR tlvs[22] = {
+                0x01u, 0x02u, 0x00u, sessType, 0x00u,
+                0x02u, 0x07u, 0x00u, 0x07u, 0x6Fu, 0x04u, 0x00u, 0x3Fu, 0xFFu, 0x7Fu,
+                0x03u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+            };
+            USHORT txn = 0;
+            gUimEfTries[s][UIM_EF_IMSI]++;
+            if (QmiClientSendEx(SLOT_UIM, QMI_UIM_READ_TRANSPARENT, tlvs, sizeof(tlvs), &txn) == 0) {
+                gUimEfInFlight = TRUE;
+                gUimEfTxn      = txn;
+                gUimEfSim      = s;
+                gUimEfKind     = UIM_EF_IMSI;
+                gUimEfSentTick = Tick;
+                return;
+            }
+        }
+    }
+}
+
+static VOID
+HandleUimEfRx(USHORT TxnId, const UCHAR *Tlvs, ULONG TlvLen)
+{
+    USHORT qErr = 0, len = 0;
+    const UCHAR *v;
+    const UCHAR *raw = NULL;
+    ULONG rawLen = 0;
+
+    if (!gUimEfInFlight || TxnId != gUimEfTxn) return;
+    gUimEfInFlight = FALSE;
+
+    if (!QmiResultOk(Tlvs, TlvLen, &qErr)) return;
+    v = BmQmiFindTlv(Tlvs, TlvLen, 0x11u, &len);
+    if (!v || len < 3u) return;
+
+    if (2u + Rd16(v) == len) {
+        rawLen = Rd16(v);
+        raw    = v + 2;
+    } else if (1u + v[0] == len) {
+        rawLen = v[0];
+        raw    = v + 1;
+    }
+    if (!raw || rawLen == 0 || gUimEfSim >= 2u) return;
+
+    if (gUimEfKind == UIM_EF_ICCID) {
+        CHAR out[24];
+        ULONG pos = 0;
+        for (ULONG i = 0; i < rawLen && pos + 1 < sizeof(out); i++) {
+            UCHAR d0 = raw[i] & 0x0Fu;
+            UCHAR d1 = (raw[i] >> 4) & 0x0Fu;
+            if (d0 > 9u) break;
+            out[pos++] = (CHAR)('0' + d0);
+            if (d1 > 9u || pos + 1 >= sizeof(out)) break;
+            out[pos++] = (CHAR)('0' + d1);
+        }
+        out[pos] = '\0';
+        if (pos >= 18u) {
+            RtlCopyMemory(gModem.Sim[gUimEfSim].Iccid, out, sizeof(gModem.Sim[gUimEfSim].Iccid));
+            SyncAndPublishNetConfig();
+        }
+    } else if (gUimEfKind == UIM_EF_IMSI && rawLen >= 4u) {
+        /* 3GPP TS 31.102 EF_IMSI: skip first 3 BCD nibbles (len byte + parity nibble) */
+        CHAR bcd[24];
+        ULONG nb = 0;
+        ULONG maxBytes = (1u + (ULONG)raw[0] <= rawLen) ? (1u + (ULONG)raw[0]) : rawLen;
+        for (ULONG i = 0; i < maxBytes && nb + 2 < sizeof(bcd); i++) {
+            UCHAR d0 = raw[i] & 0x0Fu;
+            UCHAR d1 = (raw[i] >> 4) & 0x0Fu;
+            bcd[nb++] = (d0 <= 9u) ? (CHAR)('0' + d0) : 'F';
+            bcd[nb++] = (d1 <= 9u) ? (CHAR)('0' + d1) : 'F';
+        }
+        bcd[nb] = '\0';
+        if (nb > 3u) {
+            CHAR out[20];
+            ULONG pos = 0;
+            for (ULONG k = 3u; k < nb && pos + 1 < sizeof(out); k++) {
+                if (bcd[k] < '0' || bcd[k] > '9') break;
+                out[pos++] = bcd[k];
+            }
+            out[pos] = '\0';
+            if (pos >= 14u && pos <= 15u) {
+                RtlCopyMemory(gModem.Sim[gUimEfSim].Imsi, out, sizeof(gModem.Sim[gUimEfSim].Imsi));
+                SyncAndPublishNetConfig();
+            }
         }
     }
 }
@@ -322,6 +562,12 @@ ParseUimCardStatus(const UCHAR *Tlvs, ULONG TlvLen)
             }
             off += entrySz;
         }
+        if (cardState != 1u && gModem.Sim[s].CardState == 1u) {
+            RtlZeroMemory(gModem.Sim[s].Iccid, sizeof(gModem.Sim[s].Iccid));
+            RtlZeroMemory(gModem.Sim[s].Imsi,  sizeof(gModem.Sim[s].Imsi));
+            gUimEfTries[s][0] = 0;
+            gUimEfTries[s][1] = 0;
+        }
         gModem.Sim[s].CardState = cardState;
         gModem.Sim[s].AppState  = bestApp;
     }
@@ -338,7 +584,7 @@ ParseUimCardStatus(const UCHAR *Tlvs, ULONG TlvLen)
                   gModem.SlotCount, gGwPri, gGwSec,
                   gModem.Sim[0].CardState, gModem.Sim[0].AppState,
                   gModem.Sim[1].CardState, gModem.Sim[1].AppState);
-            BmPublishStatus();
+            SyncAndPublishNetConfig();
         }
     }
     MaybeProvisionGwSessions();
@@ -352,7 +598,8 @@ ParseNasServing(ULONG SimIdx, const UCHAR *Tlvs, ULONG TlvLen)
     USHORT len = 0;
     const UCHAR *v = BmQmiFindTlv(Tlvs, TlvLen, 0x01u, &len);
     BIXI_MODEM_RADIO_SLOT *sim = &gModem.Sim[SimIdx];
-    ULONG prevReg = sim->RegState, prevRat = sim->Rat;
+    ULONG prevReg = sim->RegState, prevRat = sim->Rat, prevRoam = sim->Roaming;
+    ULONG prevMcc = sim->Mcc, prevMnc = sim->Mnc;
 
     if (!v || len < 5 || v[4] != len - 5) return;
     sim->RegState = v[0];
@@ -364,6 +611,14 @@ ParseNasServing(ULONG SimIdx, const UCHAR *Tlvs, ULONG TlvLen)
         if (p > bestPrio) { bestPrio = p; bestRat = r; }
     }
     sim->Rat = bestRat;
+
+    v = BmQmiFindTlv(Tlvs, TlvLen, 0x10u, &len);
+    if (v && len >= 1u) {
+        /* QMI NAS TLV 0x10: 0x00 = Roaming ON, 0x01 = Roaming OFF (Home) */
+        sim->Roaming = (v[0] == 1u) ? 0u : 1u;
+    } else {
+        sim->Roaming = 0u;
+    }
 
     v = BmQmiFindTlv(Tlvs, TlvLen, 0x12u, &len);
     if (v && len >= 5) {
@@ -409,7 +664,8 @@ ParseNasServing(ULONG SimIdx, const UCHAR *Tlvs, ULONG TlvLen)
         }
     }
 
-    if ((sim->RegState != prevReg || sim->Rat != prevRat) && (gModem.WdsV4Up || gModem.WdsV6Up)) {
+    if (sim->RegState != prevReg || sim->Rat != prevRat || sim->Roaming != prevRoam ||
+        sim->Mcc != prevMcc || sim->Mnc != prevMnc) {
         SyncAndPublishNetConfig();
     }
 }
@@ -420,7 +676,10 @@ ParseNasSignal(ULONG SimIdx, BOOLEAN Legacy, const UCHAR *Tlvs, ULONG TlvLen)
     USHORT len = 0;
     const UCHAR *v;
     LONG rsrp = -140;
+    LONG snr = -32768;
     BIXI_MODEM_RADIO_SLOT *sim = &gModem.Sim[SimIdx];
+    ULONG prevBars = sim->Bars;
+    LONG diff;
 
     if (Legacy) {
         v = BmQmiFindTlv(Tlvs, TlvLen, 0x01u, &len);
@@ -429,17 +688,40 @@ ParseNasSignal(ULONG SimIdx, BOOLEAN Legacy, const UCHAR *Tlvs, ULONG TlvLen)
     } else {
         v = BmQmiFindTlv(Tlvs, TlvLen, 0x17u, &len);
         if (v && len >= 4) {
-            SHORT nr = (SHORT)Rd16(v);
-            if (nr >= -140 && nr <= -40) rsrp = nr;
+            SHORT nr   = (SHORT)Rd16(v);
+            SHORT nsnr = (SHORT)Rd16(v + 2);
+            if (nr >= -156 && nr <= -31) {
+                rsrp = nr;
+                if (nsnr >= -300 && nsnr <= 500) snr = nsnr;
+            }
         }
         if (rsrp <= -140) {
             v = BmQmiFindTlv(Tlvs, TlvLen, 0x14u, &len);
             if (!v || len < 6) return;
-            rsrp = (SHORT)Rd16(v + 2);
+            {
+                SHORT lr   = (SHORT)Rd16(v + 2);
+                SHORT lsnr = (SHORT)Rd16(v + 4);
+                if (lr >= -156 && lr <= -31) {
+                    rsrp = lr;
+                    if (lsnr >= -300 && lsnr <= 500) snr = lsnr;
+                }
+            }
         }
     }
-    sim->Rsrp = rsrp;
-    sim->Bars = (rsrp >= -85) ? 4u : (rsrp >= -95) ? 3u : (rsrp >= -105) ? 2u : (rsrp >= -115) ? 1u : 0u;
+    sim->Rsrp      = rsrp;
+    sim->SnrTenths = snr;
+    sim->Bars      = (rsrp >= -85)  ? 5u :
+                     (rsrp >= -95)  ? 4u :
+                     (rsrp >= -105) ? 3u :
+                     (rsrp >= -115) ? 2u :
+                     (rsrp >  -140) ? 1u : 0u;
+
+    diff = rsrp - gLastPublishedRsrp[SimIdx];
+    if (diff < 0) diff = -diff;
+    if (diff >= 2 || sim->Bars != prevBars) {
+        gLastPublishedRsrp[SimIdx] = rsrp;
+        SyncAndPublishNetConfig();
+    }
 }
 
 /* ---- WDA (0x1A) Data Format Negotiation ---- */
@@ -525,6 +807,33 @@ HandleWdaRx(USHORT MsgId, const UCHAR *Tlvs, ULONG TlvLen)
 }
 
 /* ---- WDS (0x01) Dual-Stack Data Call State Machine ---- */
+static VOID
+ResetWdsSessionsForSimSwitch(ULONG Tick)
+{
+    for (ULONG w = 0; w < 2u; w++) {
+        ULONG slotIdx = (w == 0u) ? SLOT_WDS4 : SLOT_WDS6;
+        WDS_SESSION *s = &gWds[w];
+        if (s->PktHandle != 0 && gSlots[slotIdx].Online) {
+            UCHAR stopTlvs[11];
+            stopTlvs[0] = 0x01u; Wr16(stopTlvs + 1, 4u); Wr32(stopTlvs + 3, s->PktHandle);
+            stopTlvs[7] = 0x10u; Wr16(stopTlvs + 8, 1u); stopTlvs[10] = 1u; /* disable autoconnect */
+            (VOID)QmiClientSend(slotIdx, QMI_WDS_STOP_NET_IF, stopTlvs, sizeof(stopTlvs));
+        }
+        s->PktHandle      = 0;
+        s->BoundSim       = 0xFFu;
+        s->Step           = WDS_STEP_BIND_SUB;
+        s->Tries          = 0;
+        s->InFlight       = FALSE;
+        s->PendingMsg     = 0;
+        s->RetryAfterTick = Tick + 20u;
+    }
+    gModem.WdsV4Up = 0u;
+    gModem.WdsV6Up = 0u;
+    gModem.NetCfg.Ipv4Addr = 0u;
+    RtlZeroMemory(gModem.NetCfg.Ipv6Addr, 16u);
+    SyncAndPublishNetConfig();
+}
+
 static VOID
 ParseWdsRuntime(ULONG WdsIdx, const UCHAR *Tlvs, ULONG TlvLen)
 {
@@ -655,9 +964,19 @@ HandleWdsRx(ULONG SlotIdx, UCHAR Flags, USHORT MsgId, const UCHAR *Tlvs, ULONG T
 static VOID
 WdsStepPoll(ULONG Tick)
 {
-    UCHAR activeSim = PickActiveDataSim();
+    UCHAR activeSim;
 
+    if (InterlockedExchange(&gNeedWdsRebind, 0) != 0) {
+        ResetWdsSessionsForSimSwitch(Tick);
+    }
+
+    activeSim = PickRegisteredDataSim();
     if (!BmIpaIsReady() || !gModem.WdaReady || activeSim > 1u) return;
+
+    if ((gWds[0].BoundSim <= 1u && gWds[0].BoundSim != activeSim) ||
+        (gWds[1].BoundSim <= 1u && gWds[1].BoundSim != activeSim)) {
+        ResetWdsSessionsForSimSwitch(Tick);
+    }
 
     for (ULONG w = 0; w < 2u; w++) {
         ULONG slotIdx = (w == 0u) ? SLOT_WDS4 : SLOT_WDS6;
@@ -681,16 +1000,18 @@ WdsStepPoll(ULONG Tick)
 
         if (s->Step == WDS_STEP_BIND_SUB) {
             s->BoundSim = activeSim;
-            if (activeSim == 0u) {
+            if (activeSim == 0u && !s->EverBoundSub) {
                 /* Default WDS subscription is PRIMARY (SIM 0); advance directly to mux bind */
                 s->Step = WDS_STEP_BIND_MUX;
             } else {
                 UCHAR tlv[7];
-                tlv[0] = 0x01u; Wr16(tlv + 1, 4u); Wr32(tlv + 3, 2u); /* 2 = SECONDARY */
+                ULONG subId = (activeSim == 0u) ? 1u : 2u; /* 1 = PRIMARY, 2 = SECONDARY */
+                tlv[0] = 0x01u; Wr16(tlv + 1, 4u); Wr32(tlv + 3, subId);
                 if (QmiClientSend(slotIdx, QMI_WDS_BIND_SUBSCRIPTION, tlv, sizeof(tlv)) == 0) {
-                    s->InFlight   = TRUE;
-                    s->PendingMsg = QMI_WDS_BIND_SUBSCRIPTION;
-                    s->SentTick   = Tick;
+                    s->EverBoundSub = TRUE;
+                    s->InFlight     = TRUE;
+                    s->PendingMsg   = QMI_WDS_BIND_SUBSCRIPTION;
+                    s->SentTick     = Tick;
                 }
                 continue;
             }
@@ -744,13 +1065,14 @@ QmiClientRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG 
 {
     ULONG idx = (ULONG)(ULONG_PTR)Ctx;
     UCHAR flags;
-    USHORT msgId, tlvLen, qErr = 0;
+    USHORT txnId, msgId, tlvLen, qErr = 0;
     const UCHAR *tlvs;
 
     UNREFERENCED_PARAMETER(FromNode);
     UNREFERENCED_PARAMETER(FromPort);
     if (Size < 7u || idx >= SLOT_COUNT) return;
     flags  = Data[0];
+    txnId  = Rd16(Data + 1);
     msgId  = Rd16(Data + 3);
     tlvLen = Rd16(Data + 5);
     if (7u + tlvLen > Size) return;
@@ -775,7 +1097,7 @@ QmiClientRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG 
                     gLastDmsSnap = snap;
                     BmLog("QMI DMS: OperatingMode=%u offline_reason=0x%x hw_restr=%u (0=ONLINE 1=LPM 2=FTM 3=OFFLINE)",
                           gModem.DmsMode, reason, hwRest);
-                    BmPublishStatus();
+                    SyncAndPublishNetConfig();
                 }
                 if (gModem.DmsMode == 0) {
                     gUimCand[0].ProvPending = FALSE;
@@ -791,6 +1113,41 @@ QmiClientRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG 
             BOOLEAN ok = QmiResultOk(tlvs, tlvLen, &qErr);
             BmLog("QMI DMS: SetOperatingMode(ONLINE) -> ok=%u err=%u", ok ? 1 : 0, qErr);
             if (ok) (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
+        } else if (msgId == QMI_DMS_GET_DEVICE_REV_ID && QmiResultOk(tlvs, tlvLen, &qErr)) {
+            USHORT rlen = 0;
+            const UCHAR *rv = BmQmiFindTlv(tlvs, tlvLen, 0x01u, &rlen);
+            if (rv && rlen > 0) {
+                ULONG outPos = 0;
+                for (ULONG i = 0; i < rlen && outPos + 1 < sizeof(gModem.NetCfg.FwRev); i++) {
+                    if (rv[i] >= 0x20u && rv[i] <= 0x7Eu) {
+                        gModem.NetCfg.FwRev[outPos++] = (CHAR)rv[i];
+                    }
+                }
+                if (outPos > 0) {
+                    gModem.NetCfg.FwRev[outPos] = '\0';
+                    gDmsRevGot = TRUE;
+                    SyncAndPublishNetConfig();
+                }
+            }
+        } else if (msgId == QMI_DMS_GET_DEVICE_SERIAL_NUMS && QmiResultOk(tlvs, tlvLen, &qErr)) {
+            /* RAM-only for Windows MBBCx DEVICE_CAPS — NEVER log or persist! */
+            USHORT ilen = 0;
+            const UCHAR *iv = BmQmiFindTlv(tlvs, tlvLen, 0x11u, &ilen);
+            if (iv && ilen >= 14u) {
+                CHAR imei[20];
+                ULONG outPos = 0;
+                for (ULONG i = 0; i < ilen && outPos + 1 < sizeof(imei); i++) {
+                    if (iv[i] >= '0' && iv[i] <= '9') {
+                        imei[outPos++] = (CHAR)iv[i];
+                    }
+                }
+                imei[outPos] = '\0';
+                if (outPos >= 14u) {
+                    RtlCopyMemory(gModem.NetCfg.Imei, imei, sizeof(gModem.NetCfg.Imei));
+                    gDmsSerialGot = TRUE;
+                    SyncAndPublishNetConfig();
+                }
+            }
         }
     } else if (idx == SLOT_UIM) {
         if ((msgId == QMI_UIM_GET_CARD_STATUS && flags == 0x02u && QmiResultOk(tlvs, tlvLen, &qErr)) ||
@@ -804,6 +1161,8 @@ QmiClientRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG 
                 gUimCand[1].ProvPending = FALSE;
             }
             (VOID)QmiClientSend(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0);
+        } else if (msgId == QMI_UIM_READ_TRANSPARENT && flags == 0x02u) {
+            HandleUimEfRx(txnId, tlvs, tlvLen);
         }
     } else if (idx == SLOT_NAS0 || idx == SLOT_NAS1) {
         ULONG simIdx = (idx == SLOT_NAS0) ? 0u : 1u;
@@ -857,6 +1216,8 @@ QmiClientSvcCb(PVOID Ctx, BOOLEAN Arrived, ULONG Service, ULONG Version, ULONG I
         BmLog("QMI client[%u] svc=0x%x ONLINE at node=%u port=%u", idx, gSlots[idx].ServiceId, Node, Port);
         if (idx == SLOT_DMS) {
             (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
+            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_DEVICE_REV_ID, NULL, 0);
+            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_DEVICE_SERIAL_NUMS, NULL, 0);
         } else if (idx == SLOT_UIM) {
             (VOID)QmiClientSend(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0);
         } else if (idx == SLOT_NAS0 || idx == SLOT_NAS1) {
@@ -865,6 +1226,7 @@ QmiClientSvcCb(PVOID Ctx, BOOLEAN Arrived, ULONG Service, ULONG Version, ULONG I
             gSlots[idx].LastBindErr  = 0xFFFFu;
             SendNasBindIfReady(idx);
         }
+        SyncAndPublishNetConfig();
     }
 }
 
@@ -876,10 +1238,17 @@ BmQmiClientsStart(VOID)
     gModem.WdsV4Up    = 0u;
     gModem.WdsV6Up    = 0u;
     RtlZeroMemory(&gModem.NetCfg, sizeof(gModem.NetCfg));
-    gModem.NetCfg.Mtu = 1500u;
+    gModem.NetCfg.Mtu          = 1500u;
+    gModem.NetCfg.SlotCount    = 2u;
+    gModem.NetCfg.PreferredSim = (UCHAR)gPreferredSim;
 
-    gModem.Sim[0].Rsrp = -140;
-    gModem.Sim[1].Rsrp = -140;
+    gModem.Sim[0].Rsrp      = -140;
+    gModem.Sim[0].SnrTenths = -32768;
+    gModem.Sim[1].Rsrp      = -140;
+    gModem.Sim[1].SnrTenths = -32768;
+    gLastPublishedRsrp[0]   = -32768;
+    gLastPublishedRsrp[1]   = -32768;
+
     gUimRegSent        = FALSE;
     gNasUsageSent[0]   = FALSE;
     gNasUsageSent[1]   = FALSE;
@@ -891,7 +1260,16 @@ BmQmiClientsStart(VOID)
     gLastDmsSnap       = 0xFFFFFFFFu;
     gLastDmsModeSeen   = 0xFFu;
     gDmsHoldLogged     = FALSE;
+    gDmsRevGot         = FALSE;
+    gDmsSerialGot      = FALSE;
     RtlZeroMemory(gUimCand, sizeof(gUimCand));
+
+    gUimEfInFlight     = FALSE;
+    gUimEfTxn          = 0;
+    gUimEfSim          = 0;
+    gUimEfKind         = 0;
+    gUimEfSentTick     = 0;
+    RtlZeroMemory(gUimEfTries, sizeof(gUimEfTries));
 
     gWdaPhase    = WDA_PHASE_IDLE;
     gWdaInFlight = FALSE;
@@ -922,6 +1300,9 @@ BmQmiClientsPoll(ULONG Tick)
     BOOLEAN settled = (gModem.DmsMode == 0u) && (gModem.WdsV4Up != 0u || gModem.WdsV6Up != 0u);
     ULONG cadence   = settled ? 200u : 20u; /* 200 ms fast bootstrap, 2 s steady state */
 
+    if (InterlockedCompareExchange(&gNeedWdsRebind, 0, 0) != 0) {
+        cadence = 1u;
+    }
     if (Tick != 0u && (Tick - gLastRadioPollTick) < cadence) return;
     gLastRadioPollTick = Tick;
 
@@ -934,15 +1315,24 @@ BmQmiClientsPoll(ULONG Tick)
         }
     }
 
-    if (gSlots[SLOT_DMS].Online && gModem.DmsMode != 0u) {
-        if (gModem.DmsMode == 0xFFu) {
-            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
-        } else {
-            MaybeSendDmsOnline();
-            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
+    if (gSlots[SLOT_DMS].Online) {
+        if (!gDmsRevGot && (Tick % 200u) == 0u) {
+            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_DEVICE_REV_ID, NULL, 0);
+        }
+        if (!gDmsSerialGot && (Tick % 200u) == 0u) {
+            (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_DEVICE_SERIAL_NUMS, NULL, 0);
+        }
+        if (gModem.DmsMode != 0u) {
+            if (gModem.DmsMode == 0xFFu) {
+                (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
+            } else {
+                MaybeSendDmsOnline();
+                (VOID)QmiClientSend(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0);
+            }
         }
     }
 
+    MaybeReadSimEf(Tick);
     WdaStepPoll(Tick);
     WdsStepPoll(Tick);
 

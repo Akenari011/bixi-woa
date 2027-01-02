@@ -1,5 +1,5 @@
-; BixiCell.inf: Xiaomi MIX Flip 2 (bixi / SM8750-AB) Snapdragon X80 5G Cellular Adapter
-; Pure NetAdapterCx 2.1 virtual L2-over-RawIP adapter paired with BixiModem.sys (IPA v5.5).
+; BixiCell.inf: Xiaomi MIX Flip 2 (bixi / SM8750-AB) Snapdragon X80 5G Mobile Broadband Adapter
+; Native Windows 11 ARM64 MBBCx 1.0 + NetAdapterCx 2.0 + MBIMEx 2.0 5G WWAN driver paired with BixiModem.sys (IPA v5.5).
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
 
 [Version]
@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
-DriverVer   = 01/02/2027,0.7.2.0
+DriverVer   = 01/02/2027,0.8.0.0
 CatalogFile = BixiCell.cat
 PnpLockdown = 1
 
@@ -19,31 +19,35 @@ PnpLockdown = 1
 %Desc% = BixiCell.ndi, root\bixicell
 
 [BixiCell.ndi.NTarm64]
-Characteristics     = 0x1 ; NCF_VIRTUAL
-*IfType             = 6   ; IF_TYPE_ETHERNET_CSMACD
-*MediaType          = 0   ; NdisMedium802_3
-*PhysicalMediaType  = 14  ; NdisPhysicalMedium802_3
-*IfConnectorPresent = 0
-*ConnectionType     = 1   ; NET_IF_CONNECTION_DEDICATED
-*DirectionType      = 0   ; NET_IF_DIRECTION_SENDRECEIVE
-*AccessType         = 2   ; NET_IF_ACCESS_BROADCAST
-*HardwareLoopback   = 0
-AddReg              = BixiCell.Reg
-CopyFiles           = BixiCell.Files
+Characteristics    = 0x4 ; NCF_PHYSICAL
+BusType            = 15  ; PNPBus
+*IfType            = 243 ; IF_TYPE_WWANPP
+*MediaType         = 9   ; NdisMediumWirelessWan
+*PhysicalMediaType = 8   ; NdisPhysicalMediumWirelessWan
+EnableDhcp         = 0   ; Configured directly by MBBCx via MBIM_CID_IP_CONFIGURATION
+AddReg             = BixiCell.Reg
+CopyFiles          = BixiCell.Files
 
 [BixiCell.ndi.NTarm64.Services]
 AddService = BixiCell, 2, BixiCell.Service
 
 [BixiCell.Reg]
-HKR, Ndi,            Service,    0, "BixiCell"
-HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
-HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+HKR, Ndi,              Service,                         0,          "BixiCell"
+HKR, Ndi\Interfaces,   UpperRange,                      0,          "flpp4, flpp6"
+HKR, Ndi\Interfaces,   LowerRange,                      0,          "ppip"
+HKR, ,                 AllowDriverToOverrideDeviceName, 0x00010001, 1
+HKR, NetworkInterface, *IfConnectorPresent,             0x00010001, 1
+HKR, NetworkInterface, *ConnectionType,                 0x00010001, 1 ; NET_IF_CONNECTION_DEDICATED
+HKR, NetworkInterface, *DirectionType,                  0x00010001, 0 ; NET_IF_DIRECTION_SENDRECEIVE
+HKR, NetworkInterface, *AccessType,                     0x00010001, 2 ; NET_IF_ACCESS_BROADCAST
+HKR, NetworkInterface, *HardwareLoopback,               0x00010001, 0
+HKR, ,                 NumberOfNetworkInterfaces,       0x00010001, 4
 
 [BixiCell.Service]
 DisplayName    = %Desc%
-ServiceType    = 1
-StartType      = 3
-ErrorControl   = 1
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\BixiCell.sys
 LoadOrderGroup = NDIS
 AddReg         = BixiCell.Params
@@ -52,8 +56,7 @@ AddReg         = BixiCell.Params
 HKR,Parameters,Arm,0x00010001,2
 
 [BixiCell.ndi.NTarm64.Wdf]
-KmdfService  = BixiCell, BixiCell.Kmdf
-NetAdapterCx = 2.1
+KmdfService = BixiCell, BixiCell.Kmdf
 
 [BixiCell.Kmdf]
 KmdfLibraryVersion = 1.33
@@ -72,5 +75,5 @@ BixiCell.sys
 
 [Strings]
 Mfg  = "bixi-woa Open Source Project"
-Desc = "Xiaomi MIX Flip 2 Snapdragon X80 5G Cellular Adapter"
-Disk = "bixi-woa 5G Cellular Driver"
+Desc = "Xiaomi MIX Flip 2 Snapdragon X80 5G Mobile Broadband Adapter"
+Disk = "bixi-woa 5G Mobile Broadband Driver"

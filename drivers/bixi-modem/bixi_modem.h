@@ -123,11 +123,15 @@ typedef struct _BIXI_MODEM_RADIO_SLOT {
     ULONG  CardState;   /* 0=absent, 1=present, 2=error */
     ULONG  AppState;    /* 7=ready */
     ULONG  RegState;    /* 0=none, 1=registered, 2=searching, 3=denied */
+    ULONG  Roaming;     /* 0=home, 1=roaming */
     ULONG  Rat;         /* 4=GSM, 5=UMTS, 8=LTE, 12=NR5G */
     ULONG  Mcc;
     ULONG  Mnc;
     LONG   Rsrp;
+    LONG   SnrTenths;   /* 0.1 dB units, or -32768 when unknown */
     ULONG  Bars;
+    CHAR   Iccid[24];   /* RAM-only for Windows MBBCx — never logged */
+    CHAR   Imsi[20];    /* RAM-only for Windows MBBCx — never logged */
     CHAR   Operator[64];
 } BIXI_MODEM_RADIO_SLOT;
 
@@ -289,5 +293,6 @@ VOID     BmIpaStop(VOID);
 /* ---- QMI Clients: DMS, UIM, NAS, WDA, WDS (modem_qmi_clients.c) ---- */
 VOID     BmQmiClientsStart(VOID);
 VOID     BmQmiClientsPoll(ULONG Tick);
+NTSTATUS BmQmiSetPreferredSim(UCHAR SimIdx);
 
 #endif /* BIXI_MODEM_H */

@@ -2,9 +2,9 @@
 # update_stage4b_cellular_phone.sh — Zero-reinstall Stage 4B 5G Cellular Internet upgrade for Xiaomi MIX Flip 2 (bixi)
 #
 # Deploys:
-#   - BixiWoaLoader.efi v0.7.2 (adds ACPI DSDT Device (CEL0) -> ACPI\BIXI5000 for native PnP enumeration)
-#   - BixiModem.sys v0.7.2 (SM8750 MPSS PAS + IPA v5.5 / GSI v5.5 + QMI_IPA/DPM/WDA/WDS Dual-Stack)
-#   - BixiCell.sys + BixiCell.inf + BixiCell.cat v0.7.2 (Windows 11 NetAdapterCx 2.1 5G Cellular Adapter)
+#   - BixiWoaLoader.efi v0.8.0 (injects ACPI DSDT Device (CEL0) -> ACPI\BIXI5000 for native PnP enumeration)
+#   - BixiModem.sys v0.8.0 (SM8750 MPSS PAS + IPA v5.5 / GSI v5.5 + QMI Dual-Stack + \Callback\BixiModemLink v0x00010002)
+#   - BixiCell.sys + BixiCell.inf + BixiCell.cat v0.8.0 (Native Windows 11 MBBCx 1.0 + MBIMEx 2.0 5G Mobile Broadband + Signal Bars)
 #   - Direct-to-desktop BixiStage4BCellularSetup.cmd (NO automatic reboot; enters Windows 11 desktop directly!)
 #
 # Safety guarantees:
@@ -27,7 +27,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.7.2-stage4b-ipa-cellular}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.8.0-stage4b-native-cellular}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_ESP_LINK="${BIXI_TEST_WIN_ESP_LINK:-/dev/block/by-name/win_esp}"
@@ -387,15 +387,15 @@ blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
 sync
 
 echo "=================================================================="
-echo " [Stage 4B ${RELEASE_TAG} 5G 蜂窝数据网络部署完成]"
-echo "   • UEFI DSDT : BixiWoaLoader.efi (原生枚举 ACPI\\BIXI5000 5G 蜂窝网卡)"
-echo "   • 基带数据面: BixiModem.sys (MPSS + IPA v5.5/GSI v5.5 + QMI WDA/WDS IPv4/IPv6)"
-echo "   • Windows 网卡: BixiCell.sys v0.7.2 (Xiaomi MIX Flip 2 Snapdragon X80 5G Cellular Adapter)"
+echo " [Stage 4B ${RELEASE_TAG} 原生「手机网络」5G 移动宽带部署完成]"
+echo "   • UEFI DSDT : BixiWoaLoader.efi (原生枚举 ACPI\\BIXI5000 5G 蜂窝设备)"
+echo "   • 基带数据面: BixiModem.sys v0.8.0 (MPSS + IPA v5.5 + 实时 RSRP/SNR 信号推送)"
+echo "   • 原生手机网络: BixiCell.sys v0.8.0 (MBBCx 1.0 + MBIMEx 2.0: 手机网络 + 0-5 格实时信号 + 5G/运营商 + 双卡)"
 echo "   • 安全: EFS 100% 内存只读影盘；BixiBootMenu 零改动校验通过；不再自动重启！"
 echo "   • 备份: ${BACKUP_DIR}/SYSTEM"
 echo ""
 echo " 下一步："
 echo "   1. 重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
-echo "   2. 进桌面前命令窗口会自动绑定 ACPI\\BIXI5000 5G 网卡（约 12 秒），随后【直接进入 Windows 11 桌面】！"
-echo "   3. 进桌面后即可直接使用 5G / 4G 蜂窝移动数据上网（任务栏显示网络已连接）。"
+echo "   2. 进桌面前命令窗口会自动移除旧以太网绑定并切换为原生「手机网络」（约 15 秒），随后【直接进入 Windows 11 桌面】！"
+echo "   3. 进桌面后任务栏、快捷设置面板与「设置 -> 网络和 Internet -> 手机网络」即显示实时信号格数、运营商与 5G 移动数据。"
 echo "=================================================================="
