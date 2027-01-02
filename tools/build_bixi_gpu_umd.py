@@ -63,6 +63,61 @@ def ensure_llvm_mingw() -> Path:
     return tc_dir / "bin"
 
 
+def stage_winddk_headers(winddk_dir: Path) -> None:
+    """Populate nxd3d/include/winddk/ from cached NuGet WDK/SDK (.work/wdk_nuget)."""
+    wdk_root = REPO / ".work" / "wdk_nuget"
+    if not wdk_root.is_dir():
+        raise RuntimeError(f"WDK not ready at {wdk_root}; run tools/fetch_wdk_nuget.py first")
+
+    search_dirs = [
+        wdk_root / "wdk" / "c" / "Include" / "10.0.26100.0" / "um",
+        wdk_root / "wdk" / "c" / "Include" / "10.0.26100.0" / "shared",
+        wdk_root / "wdk" / "c" / "Include" / "10.0.26100.0" / "km",
+        wdk_root / "sdk" / "c" / "Include" / "10.0.26100.0" / "um",
+        wdk_root / "sdk" / "c" / "Include" / "10.0.26100.0" / "shared",
+    ]
+    index: dict[str, Path] = {}
+    for d in search_dirs:
+        if d.is_dir():
+            for p in d.iterdir():
+                if p.is_file():
+                    index.setdefault(p.name.lower(), p)
+
+    want_headers = [
+        ("d3d10TokenizedProgramFormat.hpp", ["d3d10TokenizedProgramFormat.hpp", "d3d10tokenizedprogramformat.hpp"]),
+        ("d3d10umddi.h", ["d3d10umddi.h"]),
+        ("d3d11TokenizedProgramFormat.hpp", ["d3d11TokenizedProgramFormat.hpp", "d3d11tokenizedprogramformat.hpp"]),
+        ("d3d12TokenizedProgramFormat.hpp", ["d3d12TokenizedProgramFormat.hpp", "d3d12tokenizedprogramformat.hpp"]),
+        ("d3dkmddi.h", ["d3dkmddi.h"]),
+        ("d3dkmdt.h", ["d3dkmdt.h"]),
+        ("d3dkmthk.h", ["d3dkmthk.h"]),
+        ("d3dukmdt.h", ["d3dukmdt.h"]),
+        ("d3dumddi.h", ["d3dumddi.h"]),
+        ("dxgiddi.h", ["dxgiddi.h"]),
+        ("dxgiformat.h", ["dxgiformat.h"]),
+        ("dxgitype.h", ["dxgitype.h"]),
+        ("dxmini.h", ["dxmini.h"]),
+        ("wmidata.h", ["wmidata.h"]),
+    ]
+    winddk_dir.mkdir(parents=True, exist_ok=True)
+    for canonical, aliases in want_headers:
+        src = index.get(canonical.lower())
+        if not src:
+            raise RuntimeError(f"Missing WDK/SDK header in {wdk_root}: {canonical}")
+        data = src.read_bytes()
+        if canonical.lower() == "d3dkmddi.h":
+            guard = (
+                b"#if !defined(_NTDEF_) && !defined(_NTSECAPI_)\n"
+                b"typedef struct _UNICODE_STRING UNICODE_STRING, *PUNICODE_STRING;\n"
+                b"#endif\n"
+            )
+            if b"typedef struct _UNICODE_STRING UNICODE_STRING" not in data:
+                data = guard + data
+        for alias in aliases:
+            (winddk_dir / alias).write_bytes(data)
+    print(f"[WDK] Staged {len(want_headers)} WDK/SDK headers into {winddk_dir}")
+
+
 def build_nxd3d(mingw_bin: Path, src_tar: Path) -> tuple[Path, Path, Path]:
     nxd3d_dir = BUILD_DIR / "nxd3d"
     if nxd3d_dir.exists():
@@ -84,10 +139,13 @@ def build_nxd3d(mingw_bin: Path, src_tar: Path) -> tuple[Path, Path, Path]:
     nxtag.write_text(txt, encoding="utf-8")
     print("[PATCH] nxd3d/nxtag.h updated for bixi 1224x2912 (pitch 4896)")
 
-    # Publish patched AGPL-3.0 source tarball alongside release binaries
+    # Publish patched AGPL-3.0 source tarball alongside release binaries (WITHOUT Microsoft WDK headers)
     patched_src = OUT_DIR / "bixi-nxd3d-source.tar.xz"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     subprocess.run(["tar", "-cJf", str(patched_src), "-C", str(BUILD_DIR), "nxd3d"], check=True)
+
+    # Populate nxd3d/include/winddk/ from cached NuGet WDK/SDK (.work/wdk_nuget)
+    stage_winddk_headers(nxd3d_dir / "include" / "winddk")
 
     env = os.environ.copy()
     env["PATH"] = f"{mingw_bin}:{env['PATH']}"

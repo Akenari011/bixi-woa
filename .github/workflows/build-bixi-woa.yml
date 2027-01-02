@@ -30,7 +30,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .work/apt_cache
-          key: bixi-woa-apt-u2404-v1
+          key: bixi-woa-apt-u2404-v2
 
       - name: Install cross-compilation & driver signing toolchain
         run: |
@@ -47,6 +47,7 @@ jobs:
             curl \
             file \
             gcc-aarch64-linux-gnu \
+            glslang-tools \
             libc6-dev-arm64-cross \
             libhivex-dev \
             lld \
