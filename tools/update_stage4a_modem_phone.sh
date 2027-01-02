@@ -25,7 +25,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.0-stage4a-modem-bringup}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.1-stage4a-irql-fix}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
@@ -127,99 +127,104 @@ fetch_cached "${GH_BASE}/BixiModem.sys"               "${WOA_CACHE}/BixiModem.sy
 fetch_cached "${GH_BASE}/BixiStage4AModemSetup.cmd"   "${WOA_CACHE}/BixiStage4AModemSetup.cmd" "${SHA_SETUP_CMD}"
 chmod 0755 "${HIVE_BIN}" "${NTFSFIX_BIN}" "${NTFSCAT_BIN}" "${NTFSCP_BIN}"
 
-echo "[2/5] 从本机 Slot B 只读提取 MPSS / IPA 固件、RFS 与 EFS 只读镜像..."
-
-# Detect mounted or raw Slot B modemfirmware / modem directories (strictly read-only!)
-MFW_DIRS=""
-for d in /vendor/modem_firmware/image /vendor/modem_firmware /vendor/firmware_mnt/image /firmware/image; do
-  [ -d "$d" ] && MFW_DIRS="${MFW_DIRS} $d"
-done
-
-# If modem.mdt is not yet visible on mounted paths, mount modemfirmware_b / modem_b read-only temporarily
-FOUND_MODEM_MDT=0
-for d in ${MFW_DIRS}; do
-  if [ -f "${d}/modem.mdt" ]; then FOUND_MODEM_MDT=1; break; fi
-done
-
-if [ "${FOUND_MODEM_MDT}" -eq 0 ]; then
-  if [ -e /dev/block/by-name/modemfirmware_b ]; then
-    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
-    mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
-    for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
-      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
-    done
-  fi
-  if [ -e /dev/block/by-name/modem_b ]; then
-    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
-    mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
-    for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
-      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
-    done
-  fi
+NEED_FW_TAR=1
+if [ "${BIXI_REFRESH_MODEM_FW:-0}" != "1" ] && \
+   "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/modem.mdt >/dev/null 2>&1 && \
+   "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/modem_dtb.mdt >/dev/null 2>&1 && \
+   "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/efs/modemst1.bin >/dev/null 2>&1; then
+  NEED_FW_TAR=0
+  echo "[2/5] 检测到 win_os:/BixiFw/modem/ 已就绪，秒级复用现有只读固件与 EFS 镜像！"
 fi
 
-copy_fw_glob() {
-  pat="$1"
-  copied=0
-  for d in ${MFW_DIRS}; do
-    for f in "${d}"/${pat}; do
-      if [ -f "$f" ]; then
-        base="$(basename "$f")"
-        if [ ! -f "${FW_STAGE}/${base}" ]; then
-          cp -f "$f" "${FW_STAGE}/${base}"
-          copied=$((copied + 1))
-        fi
-      fi
-    done
+if [ "${NEED_FW_TAR}" -eq 1 ]; then
+  echo "[2/5] 从本机 Slot B 只读提取 MPSS / IPA 固件、RFS 与 EFS 只读镜像..."
+
+  MFW_DIRS=""
+  for d in /vendor/modem_firmware/image /vendor/modem_firmware /vendor/firmware_mnt/image /firmware/image; do
+    [ -d "$d" ] && MFW_DIRS="${MFW_DIRS} $d"
   done
-  echo "  [FW] ${pat}: 复制 ${copied} 个文件"
-}
 
-copy_fw_glob "modem.mdt"
-copy_fw_glob "modem.b*"
-copy_fw_glob "modem_dtb.mdt"
-copy_fw_glob "modem_dtb.b*"
-copy_fw_glob "ipa_fws.mdt"
-copy_fw_glob "ipa_fws.b*"
+  FOUND_MODEM_MDT=0
+  for d in ${MFW_DIRS}; do
+    if [ -f "${d}/modem.mdt" ]; then FOUND_MODEM_MDT=1; break; fi
+  done
 
-if [ ! -f "${FW_STAGE}/modem.mdt" ] || [ ! -f "${FW_STAGE}/modem_dtb.mdt" ]; then
-  echo "[ERROR] 未找到 modem.mdt 或 modem_dtb.mdt！扫描目录: ${MFW_DIRS}"
-  echo "  提示：请检查 ls -la /vendor/modem_firmware /vendor/firmware_mnt/image"
-  exit 1
-fi
-
-# Copy read-only MCFG / modem_pr configs if present (for TFTP /readonly/firmware/...)
-for d in ${MFW_DIRS}; do
-  if [ -d "${d}/modem_pr" ] && [ ! -d "${FW_STAGE}/modem_pr" ]; then
-    cp -rf "${d}/modem_pr" "${FW_STAGE}/modem_pr" 2>/dev/null || true
-    echo "  [FW] 已复制 modem_pr/ (MCFG 运营商配置)"
-    break
+  if [ "${FOUND_MODEM_MDT}" -eq 0 ]; then
+    if [ -e /dev/block/by-name/modemfirmware_b ]; then
+      mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
+      mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
+      for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
+        [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+      done
+    fi
+    if [ -e /dev/block/by-name/modem_b ]; then
+      mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
+      mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
+      for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
+        [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+      done
+    fi
   fi
-done
 
-# Copy read-only persist RFS files (/mnt/vendor/persist/rfs/msm/mpss)
-if [ -d /mnt/vendor/persist/rfs/msm/mpss ]; then
-  cp -rf /mnt/vendor/persist/rfs/msm/mpss/* "${FW_STAGE}/rfs/" 2>/dev/null || true
-  echo "  [RFS] 已只读复制 /mnt/vendor/persist/rfs/msm/mpss/"
-fi
+  copy_fw_glob() {
+    pat="$1"
+    copied=0
+    for d in ${MFW_DIRS}; do
+      for f in "${d}"/${pat}; do
+        if [ -f "$f" ]; then
+          base="$(basename "$f")"
+          if [ ! -f "${FW_STAGE}/${base}" ]; then
+            cp -f "$f" "${FW_STAGE}/${base}"
+            copied=$((copied + 1))
+          fi
+        fi
+      done
+    done
+    echo "  [FW] ${pat}: 复制 ${copied} 个文件"
+  }
 
-# Extract STRICTLY READ-ONLY snapshots of EFS partitions into efs/ (Windows serves from RAM shadow only)
-for p in modemst1 modemst2 fsg fsc; do
-  if [ -e "/dev/block/by-name/${p}" ]; then
-    dev="$(readlink -f "/dev/block/by-name/${p}")"
-    dd if="${dev}" of="${FW_STAGE}/efs/${p}.bin" bs=1048576 2>/dev/null
-    sz="$(stat -c %s "${FW_STAGE}/efs/${p}.bin")"
-    echo "  [EFS只读] ${p}.bin <- ${dev} (${sz} B, Windows 绝不回写物理分区)"
-  else
-    echo "  [WARN] 未找到分区 /dev/block/by-name/${p}"
+  copy_fw_glob "modem.mdt"
+  copy_fw_glob "modem.b*"
+  copy_fw_glob "modem_dtb.mdt"
+  copy_fw_glob "modem_dtb.b*"
+  copy_fw_glob "ipa_fws.mdt"
+  copy_fw_glob "ipa_fws.b*"
+
+  if [ ! -f "${FW_STAGE}/modem.mdt" ] || [ ! -f "${FW_STAGE}/modem_dtb.mdt" ]; then
+    echo "[ERROR] 未找到 modem.mdt 或 modem_dtb.mdt！扫描目录: ${MFW_DIRS}"
+    exit 1
   fi
-done
 
-FW_TAR="${STAGE}/bixi_modem_fw.tar"
-tar -cf "${FW_TAR}" -C "${FW_STAGE}" .
-FW_TAR_SZ="$(stat -c %s "${FW_TAR}")"
-SHA_FW_TAR="$(sha256_of "${FW_TAR}")"
-echo "  [OK] 本地基带固件包完成: ${FW_TAR_SZ} B (sha256=${SHA_FW_TAR})"
+  for d in ${MFW_DIRS}; do
+    if [ -d "${d}/modem_pr" ] && [ ! -d "${FW_STAGE}/modem_pr" ]; then
+      cp -rf "${d}/modem_pr" "${FW_STAGE}/modem_pr" 2>/dev/null || true
+      echo "  [FW] 已复制 modem_pr/ (MCFG 运营商配置)"
+      break
+    fi
+  done
+
+  if [ -d /mnt/vendor/persist/rfs/msm/mpss ]; then
+    cp -rf /mnt/vendor/persist/rfs/msm/mpss/* "${FW_STAGE}/rfs/" 2>/dev/null || true
+    echo "  [RFS] 已只读复制 /mnt/vendor/persist/rfs/msm/mpss/"
+  fi
+
+  for p in modemst1 modemst2 fsg fsc; do
+    if [ -e "/dev/block/by-name/${p}" ]; then
+      dev="$(readlink -f "/dev/block/by-name/${p}")"
+      dd if="${dev}" of="${FW_STAGE}/efs/${p}.bin" bs=1048576 2>/dev/null
+      sz="$(stat -c %s "${FW_STAGE}/efs/${p}.bin")"
+      echo "  [EFS只读] ${p}.bin <- ${dev} (${sz} B, Windows 绝不回写物理分区)"
+    else
+      echo "  [WARN] 未找到分区 /dev/block/by-name/${p}"
+    fi
+  done
+
+  FW_TAR="${STAGE}/bixi_modem_fw.tar"
+  tar -cf "${FW_TAR}" -C "${FW_STAGE}" .
+  FW_TAR_SZ="$(stat -c %s "${FW_TAR}")"
+  SHA_FW_TAR="$(sha256_of "${FW_TAR}")"
+  echo "  [OK] 本地基带固件包完成: ${FW_TAR_SZ} B (sha256=${SHA_FW_TAR})"
+fi
 
 echo "[3/5] 备份 SYSTEM 注册表并挂载 Stage 4A 一次性安装钩子 (绝不修改 SOFTWARE/ESP)..."
 BACKUP_DIR="${BACKUP_ROOT}/stage4a_$(date +%Y%m%d_%H%M%S)"
@@ -235,17 +240,21 @@ cp -f "${STAGE}/SYSTEM" "${BACKUP_DIR}/SYSTEM"
   "${STAGE}/SYSTEM.LOG1" \
   "${STAGE}/SYSTEM.LOG2"
 
-echo "[4/5] 写入 BixiModem.sys、固件包与 SYSTEM 到 win_os (NTFS) 并做 SHA-256 读回校验..."
+echo "[4/5] 写入 BixiModem.sys 与 SYSTEM 到 win_os (NTFS) 并做 SHA-256 读回校验..."
 "${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiModem.sys"             /Windows/Temp/BixiModem.sys
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiStage4AModemSetup.cmd" /Windows/Temp/BixiStage4AModemSetup.cmd
-"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${FW_TAR}"                              /Windows/Temp/bixi_modem_fw.tar
+if [ "${NEED_FW_TAR}" -eq 1 ]; then
+  "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${FW_TAR}"                            /Windows/Temp/bixi_modem_fw.tar
+fi
 "${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SYSTEM"                        /Windows/System32/config/SYSTEM
 
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiModem.sys > "${STAGE}/sys_drv.rb"
 verify_sha "${STAGE}/sys_drv.rb" "${SHA_MODEM_SYS}"
-"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/bixi_modem_fw.tar > "${STAGE}/fw.rb"
-verify_sha "${STAGE}/fw.rb" "${SHA_FW_TAR}"
+if [ "${NEED_FW_TAR}" -eq 1 ]; then
+  "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/bixi_modem_fw.tar > "${STAGE}/fw.rb"
+  verify_sha "${STAGE}/fw.rb" "${SHA_FW_TAR}"
+fi
 WANT_SYS_SHA="$(sha256_of "${STAGE}/SYSTEM")"
 "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/hive.rb"
 verify_sha "${STAGE}/hive.rb" "${WANT_SYS_SHA}"

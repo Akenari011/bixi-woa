@@ -50,8 +50,8 @@ typedef struct _GLINK_INTENT {
 
 static volatile UCHAR *gSmemBase = NULL;
 static volatile UCHAR *gIpccBase = NULL;
-static FAST_MUTEX      gSmemLock;
-static FAST_MUTEX      gGlinkLock;
+static BM_LOCK         gSmemLock;
+static BM_LOCK         gGlinkLock;
 static BOOLEAN         gLocksInit = FALSE;
 
 static struct {
@@ -220,7 +220,7 @@ SmemAllocMpssItem(ULONG ItemId, ULONG ReqSize)
     ULONG off = SmemFindMpssItem(ItemId, &existSz);
     if (off != 0) return (existSz >= ReqSize) ? off : 0;
 
-    ExAcquireFastMutex(&gSmemLock);
+    BmLockAcquire(&gSmemLock);
     {
         ULONG partSz = 0, part = SmemFindPartition(SMEM_HOST_APPS, SMEM_HOST_MPSS, &partSz, NULL);
         if (part != 0) {
@@ -239,7 +239,7 @@ SmemAllocMpssItem(ULONG ItemId, ULONG ReqSize)
             }
         }
     }
-    ExReleaseFastMutex(&gSmemLock);
+    BmLockRelease(&gSmemLock);
     return off;
 }
 
@@ -250,8 +250,8 @@ BmSmemGlinkMap(VOID)
     ULONG partSz = 0, partCl = 0, partOff;
 
     if (!gLocksInit) {
-        ExInitializeFastMutex(&gSmemLock);
-        ExInitializeFastMutex(&gGlinkLock);
+        BmLockInit(&gSmemLock);
+        BmLockInit(&gGlinkLock);
         gLocksInit = TRUE;
     }
     if (!gSmemBase) {
@@ -513,7 +513,7 @@ BmGlinkInitPreboot(VOID)
         BmLog("GLINK: preboot alloc failed desc=0x%x ourQ=0x%x", desc, ourQ);
         return;
     }
-    ExAcquireFastMutex(&gGlinkLock);
+    BmLockAcquire(&gGlinkLock);
     RtlZeroMemory(&gGlink, sizeof(gGlink));
     gGlink.DescOff     = desc;
     gGlink.OurQOff     = ourQ;
@@ -521,7 +521,7 @@ BmGlinkInitPreboot(VOID)
     gGlink.OurFeatures = GLINK_FEATURE_INTENT_REUSE;
     for (ULONG off = 0; off < 32u; off += 4u) SmemWr(desc + off, 0u);
     (VOID)SmemRd(desc + 12u);
-    ExReleaseFastMutex(&gGlinkLock);
+    BmLockRelease(&gGlinkLock);
 }
 
 static BOOLEAN
@@ -567,20 +567,20 @@ BmGlinkSendQrtr(const VOID *Data, ULONG Len)
     PUCHAR frame;
     BOOLEAN sent;
 
-    ExAcquireFastMutex(&gGlinkLock);
+    BmLockAcquire(&gGlinkLock);
     if (!gGlink.IpcrtrOpen) {
-        ExReleaseFastMutex(&gGlinkLock);
+        BmLockRelease(&gGlinkLock);
         return -107; /* ENOTCONN */
     }
     if (!GlinkTakeIntentLocked(Len, &iid)) {
         (VOID)GlinkWriteRawLocked(GLINK_CMD_RX_INTENT_REQ, GLINK_OUR_CID, Len, NULL, 0);
-        ExReleaseFastMutex(&gGlinkLock);
+        BmLockRelease(&gGlinkLock);
         return -11; /* EAGAIN */
     }
     frame = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 8u + Len, BIXI_MODEM_TAG);
     if (!frame) {
         GlinkCompleteIntentLocked(iid, TRUE);
-        ExReleaseFastMutex(&gGlinkLock);
+        BmLockRelease(&gGlinkLock);
         return -12;
     }
     RtlCopyMemory(frame, &Len, 4);
@@ -589,7 +589,7 @@ BmGlinkSendQrtr(const VOID *Data, ULONG Len)
     sent = GlinkWriteRawLocked(GLINK_CMD_TX_DATA, GLINK_OUR_CID, iid, frame, 8u + Len);
     ExFreePoolWithTag(frame, BIXI_MODEM_TAG);
     if (!sent) GlinkCompleteIntentLocked(iid, TRUE);
-    ExReleaseFastMutex(&gGlinkLock);
+    BmLockRelease(&gGlinkLock);
     return sent ? 0 : -5;
 }
 
@@ -600,9 +600,9 @@ BmGlinkPollRx(VOID)
     BOOLEAN stopLoop = FALSE;
 
     if (!gSmemBase) return;
-    ExAcquireFastMutex(&gGlinkLock);
+    BmLockAcquire(&gGlinkLock);
     if (!gGlink.Ready && !GlinkLocateQueuesLocked()) {
-        ExReleaseFastMutex(&gGlinkLock);
+        BmLockRelease(&gGlinkLock);
         return;
     }
     tail = SmemRd(gGlink.DescOff + 8u);
@@ -612,7 +612,7 @@ BmGlinkPollRx(VOID)
             SmemWr(gGlink.DescOff + 8u, head);
             (VOID)SmemRd(gGlink.DescOff + 8u);
         }
-        ExReleaseFastMutex(&gGlinkLock);
+        BmLockRelease(&gGlinkLock);
         return;
     }
 
@@ -803,9 +803,9 @@ BmGlinkPollRx(VOID)
                         (VOID)GlinkWriteRawLocked(GLINK_CMD_INTENT, GLINK_OUR_CID, 1u, pair, sizeof(pair));
                     }
                     if (pktLen != 0) {
-                        ExReleaseFastMutex(&gGlinkLock);
+                        BmLockRelease(&gGlinkLock);
                         BmQrtrInput(gGlink.ReasmBuf, pktLen);
-                        ExAcquireFastMutex(&gGlinkLock);
+                        BmLockAcquire(&gGlinkLock);
                     }
                 }
                 tail = SmemRd(gGlink.DescOff + 8u);
@@ -831,7 +831,7 @@ BmGlinkPollRx(VOID)
         head = SmemRd(gGlink.DescOff + 12u);
     }
 
-    ExReleaseFastMutex(&gGlinkLock);
+    BmLockRelease(&gGlinkLock);
 }
 
 VOID

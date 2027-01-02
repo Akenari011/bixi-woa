@@ -45,9 +45,10 @@ BmCacheCleanInvalidate(const VOID *Va, SIZE_T Len)
 #define SCM_WAITQ_RESUME        SCM_CALL(0x24, 0x02)
 #define SCM_WAITQ_GET           SCM_CALL(0x24, 0x03)
 
-#define TZ_HDR_SLOT_SZ          0x10000UL /* 64 KiB for .mdt metadata + hyp_assign structs */
+#define TZ_HDR_SLOT_SZ          0x10000UL /* 64 KiB per slot: [0]=dtb/ipa, [1]=modem, [2]=hyp_assign */
+#define TZ_HDR_SLOTS            3UL
 
-static FAST_MUTEX gTzLock;
+static BM_LOCK    gTzLock;
 static BOOLEAN    gTzLockInit = FALSE;
 static PUCHAR     gTzBufVa = NULL;
 static ULONGLONG  gTzBufPa = 0;
@@ -61,16 +62,22 @@ TzEnsureScratch(VOID)
     high.QuadPart = 0xFFFFFFFFULL;
     boundary.QuadPart = 0;
     gTzBufVa = (PUCHAR)MmAllocateContiguousNodeMemory(
-        TZ_HDR_SLOT_SZ * 2, low, high, boundary,
+        TZ_HDR_SLOT_SZ * TZ_HDR_SLOTS, low, high, boundary,
         PAGE_READWRITE, MM_ANY_NODE_OK);
     if (!gTzBufVa) {
-        BmLog("TZ: failed to allocate 128 KiB contiguous <4GiB scratch");
+        high.QuadPart = 0xFFFFFFFFFULL;
+        gTzBufVa = (PUCHAR)MmAllocateContiguousNodeMemory(
+            TZ_HDR_SLOT_SZ * TZ_HDR_SLOTS, low, high, boundary,
+            PAGE_READWRITE, MM_ANY_NODE_OK);
+    }
+    if (!gTzBufVa) {
+        BmLog("TZ: failed to allocate 192 KiB contiguous scratch");
         return FALSE;
     }
-    RtlZeroMemory(gTzBufVa, TZ_HDR_SLOT_SZ * 2);
+    RtlZeroMemory(gTzBufVa, TZ_HDR_SLOT_SZ * TZ_HDR_SLOTS);
     gTzBufPa = (ULONGLONG)MmGetPhysicalAddress(gTzBufVa).QuadPart;
-    BmCacheCleanInvalidate(gTzBufVa, TZ_HDR_SLOT_SZ * 2);
-    BmLog("TZ: scratch pa=0x%llx sz=0x%x", gTzBufPa, TZ_HDR_SLOT_SZ * 2);
+    BmCacheCleanInvalidate(gTzBufVa, TZ_HDR_SLOT_SZ * TZ_HDR_SLOTS);
+    BmLog("TZ: scratch pa=0x%llx sz=0x%x (3 slots)", gTzBufPa, TZ_HDR_SLOT_SZ * TZ_HDR_SLOTS);
     return TRUE;
 }
 
@@ -173,9 +180,9 @@ LONG
 BmTzPasIsSupported(ULONG PasId, ULONGLONG *Res1Out)
 {
     LONG rc;
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     rc = TzSmcCall(SCM_PAS_IS_SUPPORTED, 1ULL, PasId, 0, 0, 0, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -183,9 +190,9 @@ LONG
 BmTzPasInitImage(ULONG PasId, ULONGLONG HdrPa, ULONGLONG *Res1Out)
 {
     LONG rc;
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     rc = TzSmcCall(SCM_PAS_INIT_IMAGE, 2ULL | (2ULL << 6), PasId, HdrPa, 0, 0, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -193,9 +200,9 @@ LONG
 BmTzPasMemSetup(ULONG PasId, ULONGLONG Phys, ULONGLONG Size, ULONGLONG *Res1Out)
 {
     LONG rc;
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     rc = TzSmcCall(SCM_PAS_MEM_SETUP, 3ULL, PasId, Phys, Size, 0, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -203,9 +210,9 @@ LONG
 BmTzPasAuthReset(ULONG PasId, ULONGLONG *Res1Out)
 {
     LONG rc;
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     rc = TzSmcCall(SCM_PAS_AUTH_AND_RESET, 1ULL, PasId, 0, 0, 0, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -213,9 +220,9 @@ LONG
 BmTzPasShutdown(ULONG PasId, ULONGLONG *Res1Out)
 {
     LONG rc;
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     rc = TzSmcCall(SCM_PAS_SHUTDOWN, 1ULL, PasId, 0, 0, 0, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -248,14 +255,14 @@ TzAssignRaw(ULONGLONG RegionPa, ULONGLONG RegionSz,
     if (Res1Out) *Res1Out = 0;
     if (RegionSz == 0 || SrcCnt == 0 || SrcCnt > 4 || DstCnt == 0 || DstCnt > 4) return -1;
 
-    ExAcquireFastMutex(&gTzLock);
+    BmLockAcquire(&gTzLock);
     if (!TzEnsureScratch()) {
-        ExReleaseFastMutex(&gTzLock);
+        BmLockRelease(&gTzLock);
         return -12;
     }
 
-    va = gTzBufVa + TZ_HDR_SLOT_SZ; /* second 64 KiB slot */
-    pa = gTzBufPa + TZ_HDR_SLOT_SZ;
+    va = gTzBufVa + (TZ_HDR_SLOT_SZ * 2); /* slot 2 reserved exclusively for HYP_ASSIGN */
+    pa = gTzBufPa + (TZ_HDR_SLOT_SZ * 2);
     srcPa = pa + 0x000ULL;
     memPa = pa + 0x040ULL;
     dstPa = pa + 0x080ULL;
@@ -279,12 +286,12 @@ TzAssignRaw(ULONGLONG RegionPa, ULONGLONG RegionSz,
     ext[0] = (ULONGLONG)SrcCnt * sizeof(ULONG);
     ext[1] = dstPa;
     ext[2] = (ULONGLONG)DstCnt * sizeof(TZ_ASSIGN_PERM);
-    ext[3] = 0; /* spare */
+    ext[3] = 0;
     RtlCopyMemory(va + 0x100, ext, sizeof(ext));
 
     BmCacheCleanInvalidate(va, 0x200);
     rc = TzSmcCall(SCM_MP_ASSIGN, SCM_MP_ASSIGN_ARGINFO, memPa, sizeof(mem), srcPa, extPa, Res1Out);
-    ExReleaseFastMutex(&gTzLock);
+    BmLockRelease(&gTzLock);
     return rc;
 }
 
@@ -292,18 +299,10 @@ LONG
 BmTzAssignMem(ULONGLONG Phys, ULONGLONG Size, ULONG PeerVmid, BOOLEAN Shared, ULONGLONG *Res1Out)
 {
     ULONG src[1] = { BIXI_VMID_HLOS };
-    ULONG dstV[2], dstP[2];
-    ULONG cnt;
-
-    if (Shared) {
-        dstV[0] = BIXI_VMID_HLOS;  dstP[0] = BIXI_PERM_RW;
-        dstV[1] = PeerVmid;        dstP[1] = BIXI_PERM_RW;
-        cnt = 2;
-    } else {
-        dstV[0] = PeerVmid;        dstP[0] = BIXI_PERM_RWX;
-        cnt = 1;
-    }
-    return TzAssignRaw(Phys, Size, src, 1, dstV, dstP, cnt, Res1Out);
+    /* Match qcom_q6v5_pas.ko & HackiOS SM8750: both shared and exclusive MSS_MSA use PERM_RW (6u) */
+    ULONG dstV[2] = { Shared ? BIXI_VMID_HLOS : PeerVmid, PeerVmid };
+    ULONG dstP[2] = { BIXI_PERM_RW, BIXI_PERM_RW };
+    return TzAssignRaw(Phys, Size, src, 1, dstV, dstP, Shared ? 2u : 1u, Res1Out);
 }
 
 LONG
@@ -312,7 +311,7 @@ BmTzUnassignMem(ULONGLONG Phys, ULONGLONG Size, ULONG PeerVmid, BOOLEAN Shared, 
     ULONG src[2];
     ULONG srcCnt;
     ULONG dstV[1] = { BIXI_VMID_HLOS };
-    ULONG dstP[1] = { BIXI_PERM_RWX };
+    ULONG dstP[1] = { BIXI_PERM_RW };
 
     if (Shared) {
         src[0] = BIXI_VMID_HLOS;
@@ -823,18 +822,26 @@ BmLoadMdtImage(const CHAR *Prefix, ULONG PasId, ULONGLONG MemPhys, ULONGLONG Reg
         return FALSE;
     }
 
-    ExAcquireFastMutex(&gTzLock);
-    if (!TzEnsureScratch()) {
-        ExReleaseFastMutex(&gTzLock);
-        ExFreePoolWithTag(mdtBuf, BIXI_MODEM_TAG);
-        return FALSE;
-    }
-    RtlZeroMemory(gTzBufVa, TZ_HDR_SLOT_SZ);
-    RtlCopyMemory(gTzBufVa, mdtBuf, mdtSz);
-    BmCacheCleanInvalidate(gTzBufVa, TZ_HDR_SLOT_SZ);
-    ExReleaseFastMutex(&gTzLock);
+    {
+        ULONG slot = (PasId == BIXI_MPSS_FW_PAS_ID) ? 1u : 0u;
+        PUCHAR hdrVa;
+        ULONGLONG hdrPa;
 
-    rc = BmTzPasInitImage(PasId, gTzBufPa, &res1);
+        BmLockAcquire(&gTzLock);
+        if (!TzEnsureScratch()) {
+            BmLockRelease(&gTzLock);
+            ExFreePoolWithTag(mdtBuf, BIXI_MODEM_TAG);
+            return FALSE;
+        }
+        hdrVa = gTzBufVa + slot * TZ_HDR_SLOT_SZ;
+        hdrPa = gTzBufPa + slot * TZ_HDR_SLOT_SZ;
+        RtlZeroMemory(hdrVa, TZ_HDR_SLOT_SZ);
+        RtlCopyMemory(hdrVa, mdtBuf, mdtSz);
+        BmCacheCleanInvalidate(hdrVa, TZ_HDR_SLOT_SZ);
+        BmLockRelease(&gTzLock);
+
+        rc = BmTzPasInitImage(PasId, hdrPa, &res1);
+    }
     BmLog("PAS_INIT_IMAGE(%hs, pas=%u) -> rc=%d res1=0x%llx (mdt=%uB phnum=%u)",
           Prefix, PasId, rc, res1, mdtSz, phnum);
     if (rc != 0 || res1 != 0) {
@@ -888,7 +895,7 @@ VOID
 BmTzRpmhInit(VOID)
 {
     if (!gTzLockInit) {
-        ExInitializeFastMutex(&gTzLock);
+        BmLockInit(&gTzLock);
         gTzLockInit = TRUE;
     }
 }

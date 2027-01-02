@@ -13,7 +13,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4A v0.6.0: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
+echo  bixi-woa Stage 4A v0.6.1: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
 echo  Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -21,15 +21,17 @@ time /t >> %LOG%
 ver >> %LOG%
 
 echo. >> %LOG%
-echo [1/4] Unpacking phone-extracted read-only modem firmware into %FWDIR%... >> %LOG%
+echo [1/4] Checking phone-extracted read-only modem firmware in %FWDIR%... >> %LOG%
 if exist C:\Windows\Temp\bixi_modem_fw.tar (
     C:\Windows\System32\tar.exe -xf C:\Windows\Temp\bixi_modem_fw.tar -C "%FWDIR%" >> %LOG% 2>&1
+    del /f /q C:\Windows\Temp\bixi_modem_fw.tar >nul 2>&1
 ) else (
-    echo [ERROR] C:\Windows\Temp\bixi_modem_fw.tar not found >> %LOG%
+    echo [FAST] Reusing already-extracted %FWDIR% firmware >> %LOG%
 )
-echo --- Modem Firmware Inventory --- >> %LOG%
-dir /b "%FWDIR%" >> %LOG% 2>&1
-if exist "%FWDIR%\efs" dir /b "%FWDIR%\efs" >> %LOG% 2>&1
+echo --- Modem Firmware Check --- >> %LOG%
+if exist "%FWDIR%\modem.mdt" echo [OK] modem.mdt present >> %LOG%
+if exist "%FWDIR%\modem_dtb.mdt" echo [OK] modem_dtb.mdt present >> %LOG%
+if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
 echo [2/4] Installing BixiModem.sys kernel service (start= auto)... >> %LOG%
@@ -52,9 +54,9 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters /v StartTrie
 del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
 
 echo. >> %LOG%
-echo [3/4] Starting BixiModem live and waiting 22s for MPSS PAS + GLINK + QRTR + QMI 5G/LTE... >> %LOG%
+echo [3/4] Starting BixiModem live and waiting 28s for MPSS PAS + GLINK + QRTR + QMI 5G/LTE... >> %LOG%
 sc start BixiModem >> %LOG% 2>&1
-ping -n 23 127.0.0.1 >nul 2>&1
+ping -n 29 127.0.0.1 >nul 2>&1
 
 echo. >> %LOG%
 echo [4/4] Capturing live BixiModem telemetry & log... >> %LOG%

@@ -20,8 +20,9 @@ BIXI_MODEM_STATE gModem;
 static HANDLE      gParamsKey = NULL;
 static PDEVICE_OBJECT gDevObj = NULL;
 static PKTHREAD    gWorkerThread = NULL;
-static FAST_MUTEX  gLogLock;
+static BM_LOCK     gLogLock;
 static BOOLEAN     gLogLockInit = FALSE;
+static ULONG       gLogLines = 0;
 static BOOLEAN     gDsm1Assigned = FALSE;
 static BOOLEAN     gDsm2Assigned = FALSE;
 static BOOLEAN     gDtbAuthed = FALSE;
@@ -137,23 +138,34 @@ BmLog(const CHAR *Fmt, ...)
     (VOID)RtlStringCchPrintfA(out, sizeof(out), "[%06u.%03u] %hs\r\n", ms / 1000u, ms % 1000u, line);
     (VOID)RtlStringCchLengthA(out, sizeof(out), &len);
 
-    if (gLogLockInit) ExAcquireFastMutex(&gLogLock);
+    if (gLogLockInit) BmLockAcquire(&gLogLock);
     {
         UNICODE_STRING path;
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK iosb;
+        LARGE_INTEGER eofOff;
         HANDLE h = NULL;
+        ULONG opts = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+
+        gLogLines++;
+        if (gLogLines <= 96u) {
+            opts |= FILE_WRITE_THROUGH;
+            BmRegSetDword(L"LogCount", gLogLines);
+            BmRegSetSz(L"LastLog", line);
+        }
+        eofOff.LowPart  = FILE_WRITE_TO_END_OF_FILE;
+        eofOff.HighPart = -1;
 
         RtlInitUnicodeString(&path, BIXI_LOG_PATH);
         InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
-            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &iosb, out, (ULONG)len, NULL, NULL);
+                                    FILE_OPEN_IF, opts, NULL, 0))) {
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &iosb, out, (ULONG)len, &eofOff, NULL);
             ZwClose(h);
         }
     }
-    if (gLogLockInit) ExReleaseFastMutex(&gLogLock);
+    if (gLogLockInit) BmLockRelease(&gLogLock);
 }
 
 BOOLEAN
@@ -333,13 +345,13 @@ ModemWorker(PVOID Ctx)
 
     UNREFERENCED_PARAMETER(Ctx);
 
-    /* Let early boot settle (GPU/Wi-Fi init finish) before touching TZ/RPMh */
-    for (ULONG i = 0; i < 40 && !gModem.Stopping; i++) BmSleepMs(100);
+    /* Let early boot settle briefly before touching TZ/RPMh */
+    for (ULONG i = 0; i < 8 && !gModem.Stopping; i++) BmSleepMs(100);
     if (gModem.Stopping) goto out;
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A starting (SM8750-AB Snapdragon X80 5G Modem)");
+    BmLog("BixiModem Stage 4A v0.6.1 starting (SM8750-AB Snapdragon X80 5G)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;
@@ -548,10 +560,12 @@ DispatchOk(PDEVICE_OBJECT Dev, PIRP Irp)
 static NTSTATUS
 DispatchShutdown(PDEVICE_OBJECT Dev, PIRP Irp)
 {
+    LARGE_INTEGER to;
     UNREFERENCED_PARAMETER(Dev);
     InterlockedExchange(&gModem.Stopping, 1);
     if (gWorkerThread) {
-        KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, NULL);
+        to.QuadPart = -30000000LL; /* 3s bounded wait — never hang Windows shutdown */
+        (VOID)KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, &to);
         ObDereferenceObject(gWorkerThread);
         gWorkerThread = NULL;
     }
@@ -565,9 +579,11 @@ static VOID
 DriverUnload(PDRIVER_OBJECT Driver)
 {
     UNICODE_STRING sym;
+    LARGE_INTEGER to;
     InterlockedExchange(&gModem.Stopping, 1);
     if (gWorkerThread) {
-        KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, NULL);
+        to.QuadPart = -30000000LL;
+        (VOID)KeWaitForSingleObject(gWorkerThread, Executive, KernelMode, FALSE, &to);
         ObDereferenceObject(gWorkerThread);
         gWorkerThread = NULL;
     }
@@ -594,7 +610,7 @@ DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     ULONG tries, enabled;
 
     RtlZeroMemory(&gModem, sizeof(gModem));
-    ExInitializeFastMutex(&gLogLock);
+    BmLockInit(&gLogLock);
     gLogLockInit = TRUE;
 
     OpenParamsKey(RegistryPath);

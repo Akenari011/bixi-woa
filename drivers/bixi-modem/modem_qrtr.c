@@ -52,7 +52,7 @@ typedef struct _QRTR_PORT_ENTRY {
     } Lookups[4];
 } QRTR_PORT_ENTRY;
 
-static FAST_MUTEX gQrtrLock;
+static BM_LOCK    gQrtrLock;
 static BOOLEAN    gQrtrInit = FALSE;
 static ULONG      gNextPort = QRTR_FIRST_PORT;
 static BOOLEAN    gHelloSent = FALSE;
@@ -79,10 +79,10 @@ VOID
 BmQrtrInit(VOID)
 {
     if (!gQrtrInit) {
-        ExInitializeFastMutex(&gQrtrLock);
+        BmLockInit(&gQrtrLock);
         gQrtrInit = TRUE;
     }
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     RtlZeroMemory(gPorts, sizeof(gPorts));
     RtlZeroMemory(gServers, sizeof(gServers));
     RtlZeroMemory(gLocalServers, sizeof(gLocalServers));
@@ -90,7 +90,7 @@ BmQrtrInit(VOID)
     gNextPort = QRTR_FIRST_PORT;
     gHelloSent = FALSE;
     gHelloAnswered = FALSE;
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
 }
 
 static LONG
@@ -123,14 +123,14 @@ static VOID
 QrtrDeferResume(ULONG FromPort, ULONG ToNode, ULONG ToPort, ULONG ClientNode, ULONG ClientPort)
 {
     LONG freeSlot = -1;
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
         if (gPendingResumes[i].Active) {
             if (gPendingResumes[i].ToNode == ToNode &&
                 gPendingResumes[i].ToPort == ToPort &&
                 gPendingResumes[i].ClientNode == ClientNode &&
                 gPendingResumes[i].ClientPort == ClientPort) {
-                ExReleaseFastMutex(&gQrtrLock);
+                BmLockRelease(&gQrtrLock);
                 return;
             }
         } else if (freeSlot < 0) {
@@ -145,7 +145,7 @@ QrtrDeferResume(ULONG FromPort, ULONG ToNode, ULONG ToPort, ULONG ClientNode, UL
         gPendingResumes[freeSlot].ClientNode = ClientNode;
         gPendingResumes[freeSlot].ClientPort = ClientPort;
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
 }
 
 VOID
@@ -154,7 +154,7 @@ BmQrtrFlushResumes(VOID)
     for (ULONG i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
         ULONG fp = 0, tn = 0, tp = 0, cn = 0, cp = 0;
         BOOLEAN active = FALSE;
-        ExAcquireFastMutex(&gQrtrLock);
+        BmLockAcquire(&gQrtrLock);
         if (gPendingResumes[i].Active) {
             active = TRUE;
             fp = gPendingResumes[i].FromPort;
@@ -163,7 +163,7 @@ BmQrtrFlushResumes(VOID)
             cn = gPendingResumes[i].ClientNode;
             cp = gPendingResumes[i].ClientPort;
         }
-        ExReleaseFastMutex(&gQrtrLock);
+        BmLockRelease(&gQrtrLock);
         if (!active) continue;
 
         QRTR_CTRL ctrl;
@@ -172,9 +172,9 @@ BmQrtrFlushResumes(VOID)
         ctrl.Words[0] = cn;
         ctrl.Words[1] = cp;
         if (QrtrOutPacket(QRTR_TYPE_RESUME_TX, fp, tn, tp, &ctrl, sizeof(ctrl)) == 0) {
-            ExAcquireFastMutex(&gQrtrLock);
+            BmLockAcquire(&gQrtrLock);
             gPendingResumes[i].Active = FALSE;
-            ExReleaseFastMutex(&gQrtrLock);
+            BmLockRelease(&gQrtrLock);
         } else {
             break;
         }
@@ -187,7 +187,7 @@ QrtrAnnounceLocalTo(ULONG PeerNode)
     struct { ULONG Service, Instance, Port; } snap[QRTR_MAX_LOCAL_SERVERS];
     ULONG count = 0;
 
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_LOCAL_SERVERS; i++) {
         if (gLocalServers[i].Active) {
             snap[count].Service  = gLocalServers[i].Service;
@@ -196,7 +196,7 @@ QrtrAnnounceLocalTo(ULONG PeerNode)
             count++;
         }
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
 
     for (ULONG i = 0; i < count; i++) {
         QRTR_CTRL srv;
@@ -234,14 +234,14 @@ QrtrTell(ULONG Service, ULONG Instance, ULONG Node, ULONG Port, BOOLEAN Arrived)
         for (ULONG l = 0; l < 4; l++) {
             BM_QRTR_SVC_CB cb = NULL;
             PVOID ctx = NULL;
-            ExAcquireFastMutex(&gQrtrLock);
+            BmLockAcquire(&gQrtrLock);
             if (gPorts[p].Number != 0 && gPorts[p].Lookups[l].Asked &&
                 gPorts[p].Lookups[l].Service == Service &&
                 (gPorts[p].Lookups[l].Instance == 0 || gPorts[p].Lookups[l].Instance == Instance)) {
                 cb  = gPorts[p].SvcCb;
                 ctx = gPorts[p].Ctx;
             }
-            ExReleaseFastMutex(&gQrtrLock);
+            BmLockRelease(&gQrtrLock);
             if (cb) {
                 cb(ctx, Arrived, Service, Instance & 0xFFu, Instance >> 8, Node, Port);
             }
@@ -274,7 +274,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
         ULONG svc = Ctrl->Words[0], inst = Ctrl->Words[1], node = Ctrl->Words[2], port = Ctrl->Words[3];
         if (svc == 0 && port == 0) break;
 
-        ExAcquireFastMutex(&gQrtrLock);
+        BmLockAcquire(&gQrtrLock);
         for (ULONG i = 0; i < QRTR_MAX_SERVERS; i++) {
             if (gServers[i].Active && gServers[i].Node == node && gServers[i].Port == port) {
                 found = (LONG)i;
@@ -290,7 +290,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
             gServers[found].Node     = node;
             gServers[found].Port     = port;
         }
-        ExReleaseFastMutex(&gQrtrLock);
+        BmLockRelease(&gQrtrLock);
         if (svc == QMI_SVC_DMS || svc == QMI_SVC_NAS || svc == QMI_SVC_UIM ||
             svc == QMI_SVC_WDS || svc == QMI_SVC_DPM || svc == QMI_SVC_IPA ||
             svc == 0x29u || gModem.QrtrServices <= 16u) {
@@ -306,7 +306,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
         for (ULONG i = 0; i < QRTR_MAX_SERVERS; i++) {
             BOOLEAN gone = FALSE;
             ULONG svc = 0, inst = 0, node = 0, port = 0;
-            ExAcquireFastMutex(&gQrtrLock);
+            BmLockAcquire(&gQrtrLock);
             if (gServers[i].Active &&
                 ((Ctrl->Command == QRTR_TYPE_BYE && gServers[i].Node == Hdr->FromNode) ||
                  (Ctrl->Command == QRTR_TYPE_DEL_SERVER && gServers[i].Node == Ctrl->Words[2] && gServers[i].Port == Ctrl->Words[3]))) {
@@ -317,7 +317,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
                 port = gServers[i].Port;
                 gServers[i].Active = FALSE;
             }
-            ExReleaseFastMutex(&gQrtrLock);
+            BmLockRelease(&gQrtrLock);
             if (gone) QrtrTell(svc, inst, node, port, FALSE);
         }
         break;
@@ -326,7 +326,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
         struct { ULONG Service, Instance, Port; } m[QRTR_MAX_LOCAL_SERVERS];
         ULONG n = 0;
         QRTR_CTRL resp;
-        ExAcquireFastMutex(&gQrtrLock);
+        BmLockAcquire(&gQrtrLock);
         for (ULONG i = 0; i < QRTR_MAX_LOCAL_SERVERS; i++) {
             if (gLocalServers[i].Active && gLocalServers[i].Service == Ctrl->Words[0] &&
                 (Ctrl->Words[1] == 0 || gLocalServers[i].Instance == Ctrl->Words[1])) {
@@ -336,7 +336,7 @@ QrtrHandleControl(const QRTR_HDR *Hdr, const QRTR_CTRL *Ctrl)
                 n++;
             }
         }
-        ExReleaseFastMutex(&gQrtrLock);
+        BmLockRelease(&gQrtrLock);
         for (ULONG i = 0; i < n; i++) {
             RtlZeroMemory(&resp, sizeof(resp));
             resp.Command  = QRTR_TYPE_NEW_SERVER;
@@ -400,7 +400,7 @@ BmQrtrInput(const UCHAR *Buf, ULONG Len)
     {
         BM_QRTR_RX_CB cb = NULL;
         PVOID ctx = NULL;
-        ExAcquireFastMutex(&gQrtrLock);
+        BmLockAcquire(&gQrtrLock);
         for (ULONG i = 0; i < QRTR_MAX_PORTS; i++) {
             if (gPorts[i].Number == hdr.ToPort) {
                 cb  = gPorts[i].RxCb;
@@ -408,7 +408,7 @@ BmQrtrInput(const UCHAR *Buf, ULONG Len)
                 break;
             }
         }
-        ExReleaseFastMutex(&gQrtrLock);
+        BmLockRelease(&gQrtrLock);
         if (cb) cb(ctx, hdr.FromNode, hdr.FromPort, payload, payLen);
     }
 }
@@ -417,7 +417,7 @@ ULONG
 BmQrtrOpenPort(BM_QRTR_RX_CB RxCb, BM_QRTR_SVC_CB SvcCb, PVOID Ctx)
 {
     ULONG num = 0;
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_PORTS; i++) {
         if (gPorts[i].Number == 0) {
             num = gNextPort++;
@@ -428,7 +428,7 @@ BmQrtrOpenPort(BM_QRTR_RX_CB RxCb, BM_QRTR_SVC_CB SvcCb, PVOID Ctx)
             break;
         }
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
     return num;
 }
 
@@ -438,7 +438,7 @@ BmQrtrPublish(ULONG Port, ULONG Service, ULONG Version, ULONG Instance)
     ULONG wireInst = (Version & 0xFFu) | (Instance << 8);
     BOOLEAN added = FALSE;
 
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_LOCAL_SERVERS; i++) {
         if (!gLocalServers[i].Active) {
             gLocalServers[i].Active   = TRUE;
@@ -449,7 +449,7 @@ BmQrtrPublish(ULONG Port, ULONG Service, ULONG Version, ULONG Instance)
             break;
         }
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
 
     if (added && gHelloSent && BmGlinkIsOpen()) {
         QRTR_CTRL srv;
@@ -468,7 +468,7 @@ BOOLEAN
 BmQrtrLookup(ULONG Port, ULONG Service, ULONG Instance)
 {
     BOOLEAN ok = FALSE;
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_PORTS; i++) {
         if (gPorts[i].Number == Port) {
             for (ULONG l = 0; l < 4; l++) {
@@ -483,7 +483,7 @@ BmQrtrLookup(ULONG Port, ULONG Service, ULONG Instance)
             break;
         }
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
     return ok;
 }
 
@@ -497,7 +497,7 @@ BOOLEAN
 BmQrtrFindServer(ULONG Service, ULONG *NodeOut, ULONG *PortOut)
 {
     LONG found = -1;
-    ExAcquireFastMutex(&gQrtrLock);
+    BmLockAcquire(&gQrtrLock);
     for (ULONG i = 0; i < QRTR_MAX_SERVERS; i++) {
         if (!gServers[i].Active || gServers[i].Service != Service || gServers[i].Node != QRTR_NODE_MPSS) {
             continue;
@@ -508,7 +508,7 @@ BmQrtrFindServer(ULONG Service, ULONG *NodeOut, ULONG *PortOut)
         if (NodeOut) *NodeOut = gServers[found].Node;
         if (PortOut) *PortOut = gServers[found].Port;
     }
-    ExReleaseFastMutex(&gQrtrLock);
+    BmLockRelease(&gQrtrLock);
     return (found >= 0);
 }
 

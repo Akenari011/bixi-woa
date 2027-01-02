@@ -146,6 +146,26 @@ typedef struct _BIXI_MODEM_STATE {
 
 extern BIXI_MODEM_STATE gModem;
 
+/* ---- PASSIVE_LEVEL Mutex (KEVENT SynchronizationEvent — never raises IRQL to APC_LEVEL) ---- */
+typedef struct _BM_LOCK {
+    KEVENT Event;
+} BM_LOCK;
+
+static __inline VOID BmLockInit(BM_LOCK *L)
+{
+    KeInitializeEvent(&L->Event, SynchronizationEvent, TRUE);
+}
+
+static __inline VOID BmLockAcquire(BM_LOCK *L)
+{
+    (VOID)KeWaitForSingleObject(&L->Event, Executive, KernelMode, FALSE, NULL);
+}
+
+static __inline VOID BmLockRelease(BM_LOCK *L)
+{
+    KeSetEvent(&L->Event, IO_NO_INCREMENT, FALSE);
+}
+
 /* ---- Core Logging / Registry / File / Sleep Helpers (BixiModem.c) ---- */
 VOID  BmSleepMs(ULONG Ms);
 VOID  BmLog(const CHAR *Fmt, ...);
