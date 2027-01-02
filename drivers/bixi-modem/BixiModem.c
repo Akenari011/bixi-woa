@@ -158,10 +158,14 @@ BmLog(const CHAR *Fmt, ...)
 
         RtlInitUnicodeString(&path, BIXI_LOG_PATH);
         InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+        if (NT_SUCCESS(ZwCreateFile(&h,
+                                    (gLogLines == 1u ? FILE_GENERIC_WRITE : FILE_APPEND_DATA) | SYNCHRONIZE,
+                                    &oa, &iosb, NULL,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    FILE_OPEN_IF, opts, NULL, 0))) {
-            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &iosb, out, (ULONG)len, &eofOff, NULL);
+                                    (gLogLines == 1u) ? FILE_OVERWRITE_IF : FILE_OPEN_IF,
+                                    opts, NULL, 0))) {
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &iosb, out, (ULONG)len,
+                              (gLogLines == 1u) ? NULL : &eofOff, NULL);
             ZwClose(h);
         }
     }
@@ -351,7 +355,7 @@ ModemWorker(PVOID Ctx)
 
     EnsureLogDir();
     BmLog("================================================================");
-    BmLog("BixiModem Stage 4A v0.6.2 starting (SM8750-AB Snapdragon X80 5G)");
+    BmLog("BixiModem Stage 4A v0.6.3 starting (SM8750-AB Snapdragon X80 5G)");
     BmLog("Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow");
 
     gModem.Stage = 1;
@@ -508,7 +512,7 @@ ModemWorker(PVOID Ctx)
     gModem.Stage = 9;
     BmPublishStatus();
 
-    /* Step 9: Continuous runtime GLINK/QRTR/Services/QMI poll loop (10 ms cadence) */
+    /* Step 9: Continuous runtime GLINK/QRTR/Services/QMI poll loop (1ms during TFTP, 10ms steady) */
     while (!gModem.Stopping) {
         BmGlinkPollRx();
         BmQrtrSendHelloIfNeeded();
@@ -537,7 +541,7 @@ ModemWorker(PVOID Ctx)
         if (tick == 500u && !gModem.GlinkOpen) BmGlinkLogDiag(tick);
 
         tick++;
-        BmSleepMs(10);
+        BmSleepMs(BmServicesHasPendingTftp() ? 1u : 10u);
     }
 
 cleanup:

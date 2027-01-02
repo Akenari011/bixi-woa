@@ -25,7 +25,7 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
-RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.2-stage4a-tftp-rpmh-nas-fix}"
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.3-stage4a-dmm-tftp-fix}"
 GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
 
 WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"

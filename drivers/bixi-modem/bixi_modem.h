@@ -234,6 +234,7 @@ BOOLEAN  BmQmiTlvPutU64(UCHAR *Buf, ULONG Cap, ULONG *Pos, UCHAR Type, ULONGLONG
 /* ---- APPS-Side QRTR Services: RMTFS, MEMSHARE, SERVREG, TFTP, QTEELS (modem_services.c) ---- */
 BOOLEAN  BmServicesStart(VOID);
 VOID     BmServicesPoll(VOID);
+BOOLEAN  BmServicesHasPendingTftp(VOID);
 VOID     BmServicesCleanup(VOID);
 
 /* ---- QMI Clients: DMS, UIM, NAS (modem_qmi_clients.c) ---- */

@@ -227,6 +227,9 @@ SvcRmtfsRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG S
             BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 1);
             break;
         }
+        BmLog("RMTFS: CLOSE caller=%u (%hs rd=%u wr=%u)",
+              cid, gRmtfsParts[gRmtfsCallers[cid].PartIdx].PartName,
+              gRmtfsCallers[cid].RdOps, gRmtfsCallers[cid].WrOps);
         gRmtfsCallers[cid].Open = FALSE;
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 0, 0);
         break;
@@ -256,7 +259,7 @@ SvcRmtfsRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG S
         const UCHAR *v1 = BmQmiFindTlv(tlvs, tlvLen, 0x01u, &l1);
         const UCHAR *v2 = BmQmiFindTlv(tlvs, tlvLen, 0x02u, &l2);
         const UCHAR *v3 = BmQmiFindTlv(tlvs, tlvLen, 0x03u, &l3);
-        ULONG cid = 0;
+        ULONG cid = 0, sec0 = 0, nsec0 = 0;
         BOOLEAN isWrite, ok = TRUE;
         UCHAR nent;
 
@@ -269,6 +272,7 @@ SvcRmtfsRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG S
         nent    = v3[0];
         if (cid == 0 || cid >= RMTFS_MAX_CALLERS || !gRmtfsCallers[cid].Open ||
             1u + (ULONG)nent * 12u > l3 || !gRmtfsAssigned || !gRmtfsVa) {
+            BmLog("RMTFS: RW_IOVEC invalid cid=%u nent=%u assigned=%d", cid, nent, gRmtfsAssigned ? 1 : 0);
             BmQmiTlvPutResult(resp, sizeof(resp), &rpos, 1, 1);
             break;
         }
@@ -283,6 +287,7 @@ SvcRmtfsRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG S
             RtlCopyMemory(&sec,  v3 + 1 + i * 12 + 0, 4);
             RtlCopyMemory(&poff, v3 + 1 + i * 12 + 4, 4);
             RtlCopyMemory(&nsec, v3 + 1 + i * 12 + 8, 4);
+            if (i == 0) { sec0 = sec; nsec0 = nsec; }
             byteLen = (ULONGLONG)nsec * RMTFS_SECTOR_SIZE;
             diskOff = (ULONGLONG)sec  * RMTFS_SECTOR_SIZE;
             if (byteLen == 0) continue;
@@ -307,6 +312,10 @@ SvcRmtfsRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG S
                 gRmtfsCallers[cid].RdOps++;
                 gModem.RmtfsReads++;
             }
+        }
+        if ((gModem.RmtfsReads + gModem.RmtfsWrites) <= 16u || !ok) {
+            BmLog("RMTFS: RW_IOVEC cid=%u part=%hs %hs nent=%u sec0=%u nsec0=%u -> %hs",
+                  cid, p->PartName, isWrite ? "WR(ram)" : "RD(ram)", nent, sec0, nsec0, ok ? "OK" : "ERR");
         }
         BmQmiTlvPutResult(resp, sizeof(resp), &rpos, ok ? 0 : 1, ok ? 0 : 1);
         break;
@@ -644,11 +653,11 @@ send:
 #define TFTP_ACK        4u
 #define TFTP_ERROR      5u
 #define TFTP_OACK       6u
-#define TFTP_BLOCK_MAX  7168u
+#define TFTP_BLOCK_MAX  512u
 #define TFTP_MAX_FILES  64u
 #define TFTP_MAX_SESS   8u
 #define TFTP_NAME_MAX   160u
-#define TFTP_FILE_CAP   (4u * 1024u * 1024u)
+#define TFTP_FILE_CAP   (16u * 1024u * 1024u)
 
 typedef struct _TFTP_FILE {
     BOOLEAN Used;
@@ -676,6 +685,7 @@ typedef struct _TFTP_OPTS {
 } TFTP_OPTS;
 
 static ULONG     gTftpPort = 0;
+static ULONG     gTftpFastPolls = 0;
 static TFTP_FILE gTftpFiles[TFTP_MAX_FILES];
 static TFTP_SESS gTftpSess[TFTP_MAX_SESS];
 static UCHAR     gTftpPkt[4 + TFTP_BLOCK_MAX];
@@ -901,6 +911,7 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
     UNREFERENCED_PARAMETER(Ctx);
     if (Size < 4u) return;
     op = ((USHORT)Data[0] << 8) | Data[1];
+    gTftpFastPolls = 64u;
 
     if (op == TFTP_RRQ || op == TFTP_WRQ) {
         const UCHAR *p = Data + 2, *end = Data + Size;
@@ -973,16 +984,26 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
             s->Limit     = f->Size;
             if (opts.HasRsize && opts.Rsize < (s->Limit - s->Start)) s->Limit = s->Start + opts.Rsize;
             s->Next      = 1u;
-            s->WindowEnd = s->Wsize;
+            /*
+             * RFC 2347: When options are negotiated, WindowEnd MUST remain 0 until the client
+             * replies with ACK(0) (or ERROR 9 on rsize=0 stat() probes). Never send DATA(1)
+             * prematurely right after OACK!
+             */
+            s->WindowEnd = 0u;
             s->SentLast  = FALSE;
             if (opts.Any) {
-                /* Critical: OACK tsize MUST report full file->Size even on rsize=0 stat() probes! */
                 TftpSendOack(s, &opts, f->Size);
             } else {
                 s->WindowEnd = 1u;
                 TftpPump(s);
             }
         } else {
+            if (strncmp(name, "/readwrite/", 11) != 0 &&
+                strncmp(name, "/mnt/vendor/persist/", 20) != 0 &&
+                strncmp(name, "/persist/", 9) != 0) {
+                TftpSendError(FromNode, FromPort, 2u, "Access violation");
+                return;
+            }
             f = TftpFindOrOpen(name, TRUE);
             if (!f) {
                 TftpSendError(FromNode, FromPort, 3u, "No space");
@@ -1009,6 +1030,10 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
         TFTP_SESS *s = TftpSessionOf(FromNode, FromPort, FALSE);
         if (!s || s->Writing) return;
         if (s->SentLast && blk + 1u == s->Next) {
+            if (gModem.TftpReqs <= 48u && s->File) {
+                BmLog("TFTP: RRQ DONE %hs (%u B, %u blks)",
+                      s->File->Name, s->Limit - s->Start, blk);
+            }
             s->Active = FALSE;
         } else {
             s->Next      = blk + 1u;
@@ -1053,6 +1078,9 @@ SvcTftpRx(PVOID Ctx, ULONG FromNode, ULONG FromPort, const UCHAR *Data, ULONG Si
             TftpSendAck(s, s->Block);
         }
         if (dlen < s->Blksize && blk == s->Block) {
+            if (gModem.TftpReqs <= 48u) {
+                BmLog("TFTP: WRQ DONE %hs (%u B)", s->File->Name, s->File->Size);
+            }
             s->Active = FALSE;
         }
     } else if (op == TFTP_ERROR) {
@@ -1123,24 +1151,28 @@ BmServicesStart(VOID)
     return TRUE;
 }
 
+BOOLEAN
+BmServicesHasPendingTftp(VOID)
+{
+    if (gTftpFastPolls == 0) return FALSE;
+    for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
+        if (gTftpSess[i].Active) {
+            gTftpFastPolls--;
+            return TRUE;
+        }
+    }
+    gTftpFastPolls = 0;
+    return FALSE;
+}
+
 VOID
 BmServicesPoll(VOID)
 {
-    for (ULONG turn = 0; turn < 12u; turn++) {
-        BOOLEAN pending = FALSE;
-        for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
-            TFTP_SESS *s = &gTftpSess[i];
-            if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
-                TftpPump(s);
-                if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
-                    pending = TRUE;
-                }
-            }
+    for (ULONG i = 0; i < TFTP_MAX_SESS; i++) {
+        TFTP_SESS *s = &gTftpSess[i];
+        if (s->Active && !s->Writing && !s->SentLast && s->Next <= s->WindowEnd) {
+            TftpPump(s);
         }
-        if (!pending) break;
-        KeStallExecutionProcessor(250);
-        BmGlinkPollRx();
-        BmQrtrFlushResumes();
     }
 }
 

@@ -13,7 +13,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4A v0.6.2: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
+echo  bixi-woa Stage 4A v0.6.3: Snapdragon X80 5G Modem (BixiModem.sys) >> %LOG%
 echo  Safety: UFS EFS partitions strictly READ-ONLY via RAM shadow >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -34,7 +34,7 @@ if exist "%FWDIR%\modem_dtb.mdt" echo [OK] modem_dtb.mdt present >> %LOG%
 if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
-echo [2/4] Ensuring BixiModem.sys v0.6.2 kernel service (start= auto)... >> %LOG%
+echo [2/4] Ensuring BixiModem.sys v0.6.3 kernel service (start= auto)... >> %LOG%
 sc query BixiModem | findstr /I "RUNNING" >nul 2>&1
 if errorlevel 1 (
     if exist C:\Windows\Temp\BixiModem.sys (
@@ -56,7 +56,7 @@ if errorlevel 1 (
     echo [3/4] Starting BixiModem live and waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
     sc start BixiModem >> %LOG% 2>&1
 ) else (
-    echo [OK] BixiModem v0.6.2 already RUNNING from pre-updated System32\drivers\BixiModem.sys >> %LOG%
+    echo [OK] BixiModem v0.6.3 already RUNNING from pre-updated System32\drivers\BixiModem.sys >> %LOG%
     echo. >> %LOG%
     echo [3/4] Waiting 32s for MPSS PAS + TFTP MCFG + QMI 5GA/LTE... >> %LOG%
 )

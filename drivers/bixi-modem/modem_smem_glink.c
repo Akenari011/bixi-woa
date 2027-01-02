@@ -72,6 +72,9 @@ static struct {
     BOOLEAN IntentsSent;
     GLINK_INTENT TheirIntents[GLINK_MAX_INTENTS];
     ULONG   TheirIntentCount;
+    ULONG   IntentLogCount;
+    BOOLEAN IntentReqPending;
+    ULONG   IntentReqSize;
     BOOLEAN ReasmActive;
     BOOLEAN ReasmDrop;
     ULONG   ReasmLen;
@@ -436,6 +439,14 @@ GlinkAddIntentLocked(ULONG Id, ULONG Size)
 {
     LONG freeIdx = -1;
     if (!Id || !Size) return;
+    if (gGlink.IntentLogCount < 4u) {
+        gGlink.IntentLogCount++;
+        BmLog("GLINK: peer intent #%u id=%u sz=0x%x", gGlink.IntentLogCount, Id, Size);
+    }
+    if (gGlink.IntentReqPending && Size >= gGlink.IntentReqSize) {
+        gGlink.IntentReqPending = FALSE;
+        gGlink.IntentReqSize    = 0;
+    }
     for (ULONG i = 0; i < GLINK_MAX_INTENTS; i++) {
         if (gGlink.TheirIntents[i].Valid && gGlink.TheirIntents[i].Id == Id) {
             gGlink.TheirIntents[i].Size = Size;
@@ -573,7 +584,12 @@ BmGlinkSendQrtr(const VOID *Data, ULONG Len)
         return -107; /* ENOTCONN */
     }
     if (!GlinkTakeIntentLocked(Len, &iid)) {
-        (VOID)GlinkWriteRawLocked(GLINK_CMD_RX_INTENT_REQ, GLINK_OUR_CID, Len, NULL, 0);
+        if (!gGlink.IntentReqPending || Len > gGlink.IntentReqSize) {
+            if (GlinkWriteRawLocked(GLINK_CMD_RX_INTENT_REQ, GLINK_OUR_CID, Len, NULL, 0)) {
+                gGlink.IntentReqPending = TRUE;
+                gGlink.IntentReqSize    = Len;
+            }
+        }
         BmLockRelease(&gGlinkLock);
         return -11; /* EAGAIN */
     }
@@ -743,6 +759,15 @@ BmGlinkPollRx(VOID)
             break;
 
         case GLINK_CMD_RX_INTENT_REQ_ACK:
+            if (p1 == gGlink.TheirCid && gGlink.TheirCid != 0) {
+                if (p2 == 0) {
+                    BmLog("GLINK: peer NACKed intent req (sz=0x%x)", gGlink.IntentReqSize);
+                    gGlink.IntentReqPending = FALSE;
+                    gGlink.IntentReqSize    = 0;
+                }
+            }
+            break;
+
         case GLINK_CMD_CLOSE_ACK:
         case GLINK_CMD_SIGNALS:
             break;

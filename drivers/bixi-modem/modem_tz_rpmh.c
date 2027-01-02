@@ -529,20 +529,14 @@ RpmhTcsSendOne(ULONG Addr, ULONG Val)
         offEnable = 0x1Cu; offCmd = 0x30u; stride = 20u;
     }
 
-    /* Pick an idle active TCS slot (preferring 1..2 if slot 0 holds UEFI's inherited DDR vote). */
+    /* Strictly use active TCS slots 1..2 so slot 0 (UEFI's inherited DDR vote) is never clobbered. */
     for (ULONG attempt = 0; attempt < 200 && slot == RSC_ACTIVE_SLOTS; attempt++) {
-        for (ULONG i = 0; i < RSC_ACTIVE_SLOTS; i++) {
-            ULONG idx = (i + 1u) % RSC_ACTIVE_SLOTS; /* try 1, 2, then 0 */
+        for (ULONG idx = 1u; idx < RSC_ACTIVE_SLOTS; idx++) {
             ULONG base = RSC_TCS(idx);
             ULONG ctrl = RscRd(base + offCtrl);
             ULONG en   = RscRd(base + offEnable);
             ULONG st   = RscRd(base + offStatus);
             BOOLEAN busy = ((ctrl & TCS_TRIGGER) != 0) || (en != 0);
-            if (idx == 0 && !gTcs0Used && st == 1u &&
-                ctrl == (TCS_TRIGGER | TCS_ACTIVE_MODE) &&
-                RscRd(base + offWait) == 0 && (RscRd(RSC_IRQ_STATUS) & 1u) == 0) {
-                busy = FALSE;
-            }
             if (!busy && st == 1u) {
                 slot = idx;
                 break;
@@ -572,7 +566,7 @@ RpmhTcsSendOne(ULONG Addr, ULONG Val)
         RscWr(base + offEnable, 1u);
         RscWr(RSC_IRQ_ENABLE, irqBefore | bit);
 
-        if (slot == 0) gTcs0Used = TRUE;
+        (VOID)gTcs0Used;
         RscWr(base + offCtrl, ctrl | TCS_ACTIVE_MODE);
         RscWr(base + offCtrl, ctrl | TCS_ACTIVE_MODE | TCS_TRIGGER);
 
@@ -641,12 +635,15 @@ RpmhVoteBcm(const CHAR *Name, ULONG Kbps, BOOLEAN Keepalive)
 ULONG
 BmRpmhTakeMpssProxyVotes(VOID)
 {
+    /*
+     * Windows PEP / UEFI shares Apps RSC DRV2 (0x16520000) without software vote aggregation,
+     * and already holds cx.lvl, SH0 (LLCC), and MC0 (DDR) active while Windows is running.
+     * Only vote MPSS-exclusive proxy resources (mss.lvl + CE0) so HANDOVER drop never lowers
+     * Apps DRV2's system cx.lvl / SH0 / MC0 votes!
+     */
     ULONG mask = 0;
-    if (RpmhVoteArc("cx.lvl",  RPMPD_LEVEL_TURBO))           mask |= (1u << 0);
     if (RpmhVoteArc("mss.lvl", RPMPD_LEVEL_NOM_L1))          mask |= (1u << 1);
     if (RpmhVoteBcm("CE0",     MPSS_PROXY_BOOT_KBPS, FALSE)) mask |= (1u << 2);
-    if (RpmhVoteBcm("SH0",     MPSS_PROXY_BOOT_KBPS, TRUE))  mask |= (1u << 3);
-    if (RpmhVoteBcm("MC0",     MPSS_PROXY_BOOT_KBPS, TRUE))  mask |= (1u << 4);
     gProxyHeldMask = mask;
     return mask;
 }
@@ -654,11 +651,8 @@ BmRpmhTakeMpssProxyVotes(VOID)
 VOID
 BmRpmhDropMpssProxyVotes(VOID)
 {
-    if (gProxyHeldMask & (1u << 0)) (VOID)RpmhVoteArc("cx.lvl",  0);
     if (gProxyHeldMask & (1u << 1)) (VOID)RpmhVoteArc("mss.lvl", 0);
     if (gProxyHeldMask & (1u << 2)) (VOID)RpmhVoteBcm("CE0",     0, FALSE);
-    if (gProxyHeldMask & (1u << 3)) (VOID)RpmhVoteBcm("SH0",     0, TRUE);
-    if (gProxyHeldMask & (1u << 4)) (VOID)RpmhVoteBcm("MC0",     0, TRUE);
     gProxyHeldMask = 0;
 }
 
