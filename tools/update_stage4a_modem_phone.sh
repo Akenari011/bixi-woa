@@ -134,7 +134,7 @@ if [ "${BIXI_REFRESH_MODEM_FW:-0}" != "1" ] && \
    "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/modem_dtb.mdt >/dev/null 2>&1 && \
    "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/efs/modemst1.bin >/dev/null 2>&1; then
   NEED_FW_TAR=0
-  if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/.stage4a_full_image_v2 >/dev/null 2>&1; then
+  if "${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /BixiFw/modem/stage4a_full_image_v2.ok >/dev/null 2>&1; then
     echo "[2/5] 检测到 win_os:/BixiFw/modem/ 完整固件与 DMM/TFTP 模块已就绪，秒级复用！"
   else
     NEED_EXTRA_TAR=1
@@ -148,19 +148,26 @@ mount_mfw_dirs() {
     mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
     mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
     for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
-      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+      if [ -d "$sub" ]; then
+        MFW_DIRS="${MFW_DIRS} ${sub}"
+      fi
     done
   fi
   if [ -e /dev/block/by-name/modemfirmware_b ]; then
     mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
     mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
     for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
-      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+      if [ -d "$sub" ]; then
+        MFW_DIRS="${MFW_DIRS} ${sub}"
+      fi
     done
   fi
   for d in /vendor/modem_firmware/image /vendor/modem_firmware /vendor/firmware_mnt/image /firmware/image; do
-    [ -d "$d" ] && MFW_DIRS="${MFW_DIRS} $d"
+    if [ -d "$d" ]; then
+      MFW_DIRS="${MFW_DIRS} $d"
+    fi
   done
+  return 0
 }
 
 copy_tftp_extras() {
@@ -173,7 +180,9 @@ copy_tftp_extras() {
     fi
     for ext in so jsn mbn qdb bin elf tlv; do
       for f in "${d}"/*.${ext}; do
-        [ -f "$f" ] || continue
+        if [ ! -f "$f" ]; then
+          continue
+        fi
         base="$(basename "$f")"
         case "${base}" in
           adsp*|cdsp*|spss*|soccp*|vpu*|wlan*|bt*|ipa_fws*|modem.b*|modem_dtb.b*) continue ;;
@@ -186,7 +195,8 @@ copy_tftp_extras() {
     done
   done
   echo "  [FW] 已同步 MPSS DMM/TFTP 附加模块: ${extra_cnt} 个文件"
-  echo "v2" > "${dst_dir}/.stage4a_full_image_v2"
+  echo "v2" > "${dst_dir}/stage4a_full_image_v2.ok"
+  return 0
 }
 
 if [ "${NEED_FW_TAR}" -eq 1 ]; then
