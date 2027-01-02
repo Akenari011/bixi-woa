@@ -127,6 +127,7 @@ jobs:
           python3 tools/build_wdk_driver.py --driver bixi-peach --name BixiPeach --mode kmdf   --lib cng.lib --hwid 'PCI\VEN_17CB&DEV_110E'
           python3 tools/build_wdk_driver.py --driver bixi-wifi  --name BixiWifi  --mode wificx --no-reloc-anchor --hwid 'ACPI\BIXI7861' --hwid 'root\bixiwifi'
           python3 tools/build_wdk_driver.py --driver bixi-gpu   --name BixiGpu   --mode wdm    --no-inf
+          python3 tools/build_wdk_driver.py --driver bixi-modem --name BixiModem --mode wdm    --no-inf --lib ntstrsafe.lib --lib bufferoverflowfastfailk.lib
           python3 tools/build_wdk_driver.py --driver bixi-disp  --name BixiDisp  --mode wddm   --hwid 'ACPI\BIXI0830' \
             --extra-file .work/gpu_umd_out/nxd3d.dll \
             --extra-file .work/gpu_umd_out/nxd3d32.dll \
@@ -347,6 +348,10 @@ jobs:
           cp -f .work/gpu_umd_out/licences/*.txt                           .work/stage3c_pkg/vk_icd/licences/
           cp -f NOTICES.md                                                 .work/stage3c_pkg/vk_icd/licences/NOTICES.bixi-woa.md
           tar -czf dist/bixi-stage3c-drivers.tar.gz -C .work/stage3c_pkg .
+
+          cp -f .work/driver_build/BixiModem/BixiModem.sys dist/
+          cp -f tools/win11/BixiStage4AModemSetup.cmd dist/
+          cp -f tools/update_stage4a_modem_phone.sh dist/
 
           ROOT_THUMB="$(tr -d ' \r\n' < dist/bixi_root_ca.sha1)"
           CERT_THUMB="$(tr -d ' \r\n' < dist/bixi_testsign.sha1)"

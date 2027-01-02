@@ -1,0 +1,267 @@
+#!/system/bin/sh
+# update_stage4a_modem_phone.sh — Zero-reinstall Stage 4A upgrade for Xiaomi MIX Flip 2 (bixi)
+#
+# Installs BixiModem.sys (SM8750 Snapdragon X80 5G Modem PAS + GLINK + QRTR + RAM RMTFS +
+# MEMSHARE + SERVREG + TFTP/RFS + QTEELS Hold + QMI DMS/UIM/NAS Dual-SIM 5G-A/LTE)
+# on top of an already-installed Stage 3C Windows 11 ARM64 partition.
+#
+# Safety guarantees:
+#   - Physical UFS EFS partitions (modemst1/modemst2/fsg/fsc) are ONLY read (dd if=...);
+#     Windows NEVER writes to physical EFS partitions (100% RAM CoW shadow).
+#   - NEVER touches win_esp, BixiBootMenu.efi, BixiWoaLoader.efi, or SOFTWARE hive.
+#   - Always backs up SYSTEM hive before patching and verifies SHA-256 readback.
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
+export PATH="/system/bin:/system/xbin:${PATH:-}"
+LC_ALL=C
+LANG=C
+export LC_ALL LANG
+
+if [ "$(id -u)" != "0" ]; then
+  echo "[ERROR] 请在手机端使用 root 权限运行本脚本"
+  exit 1
+fi
+
+RELEASE_TAG="${BIXI_RELEASE_TAG:-v0.6.0-stage4a-modem-bringup}"
+GH_BASE="${BIXI_GH_BASE:-https://github.com/Akenari011/bixi-woa/releases/download/${RELEASE_TAG}}"
+
+WIN_OS_LINK="${BIXI_TEST_WIN_OS_LINK:-/dev/block/by-name/win_os}"
+WOA_CACHE="${BIXI_WOA_CACHE:-/data/local/tmp/bixi_woa_cache/${RELEASE_TAG}}"
+BACKUP_ROOT="/data/local/tmp/bixi_hive_backups"
+STAGE="/data/local/tmp/bixi_stage4a_modem"
+FW_STAGE="${STAGE}/modem_fw"
+MNT_MFW="${STAGE}/mnt_mfw"
+MNT_MODEM="${STAGE}/mnt_modem"
+
+HIVE_BIN="${WOA_CACHE}/bixi-hivepatch-arm64-static"
+NTFSFIX_BIN="${WOA_CACHE}/ntfsfix-arm64-static"
+NTFSCAT_BIN="${WOA_CACHE}/ntfscat-arm64-static"
+NTFSCP_BIN="${WOA_CACHE}/ntfscp-arm64-static"
+SHA_MANIFEST_FILE="${WOA_CACHE}/SHA256SUMS.txt"
+
+cleanup() {
+  for mp in "${MNT_MFW}" "${MNT_MODEM}"; do
+    if awk -v m="${mp}" '$2==m {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+      umount "${mp}" 2>/dev/null || true
+    fi
+  done
+  rm -rf "${STAGE}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+sha256_of() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+verify_sha() {
+  file="$1"
+  expect="$2"
+  got="$(sha256_of "$file")"
+  if [ "$got" != "$expect" ]; then
+    echo "[ERROR] SHA-256 校验失败: $file (预期 $expect, 实际 $got)"
+    exit 1
+  fi
+}
+
+manifest_sha() {
+  asset="$1"
+  val="$(awk -v a="${asset}" '$2==a || $2==("*"a) {print $1; exit}' "${SHA_MANIFEST_FILE}")"
+  if [ "${#val}" -ne 64 ]; then
+    echo "[ERROR] SHA256SUMS.txt 中未找到资产校验值: ${asset}" >&2
+    exit 1
+  fi
+  printf '%s' "${val}"
+}
+
+fetch_cached() {
+  url="$1"
+  dest="$2"
+  expect="$3"
+  base="$(basename "$dest")"
+  if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$expect" ]; then
+    return 0
+  fi
+  for prev in /data/local/tmp/bixi_woa_cache/*/"${base}"; do
+    if [ -f "$prev" ] && [ "$(sha256_of "$prev")" = "$expect" ]; then
+      cp -f "$prev" "$dest"
+      return 0
+    fi
+  done
+  curl -fsSL "$url" -o "${dest}.tmp"
+  verify_sha "${dest}.tmp" "$expect"
+  mv -f "${dest}.tmp" "$dest"
+}
+
+echo "=================================================================="
+echo " bixi-woa ${RELEASE_TAG}: Stage 4A 蜂窝基带免重装部署"
+echo " Snapdragon X80 5G Modem (MPSS PAS + GLINK/QRTR + 只读内存 RMTFS)"
+echo "=================================================================="
+
+if [ ! -e "${WIN_OS_LINK}" ]; then
+  echo "[ERROR] 未找到 ${WIN_OS_LINK}"
+  exit 1
+fi
+WIN_OS_DEV="$(readlink -f "${WIN_OS_LINK}")"
+
+rm -rf "${STAGE}"
+mkdir -p "${WOA_CACHE}" "${STAGE}" "${FW_STAGE}/efs" "${FW_STAGE}/rfs" "${MNT_MFW}" "${MNT_MODEM}" "${BACKUP_ROOT}"
+
+echo "[1/5] 下载并校验 BixiModem.sys 与离线工具 (${RELEASE_TAG})..."
+curl -fsSL "${GH_BASE}/SHA256SUMS.txt" -o "${SHA_MANIFEST_FILE}"
+
+SHA_HIVE="$(manifest_sha bixi-hivepatch-arm64-static)"
+SHA_NTFSFIX="$(manifest_sha ntfsfix-arm64-static)"
+SHA_NTFSCAT="$(manifest_sha ntfscat-arm64-static)"
+SHA_NTFSCP="$(manifest_sha ntfscp-arm64-static)"
+SHA_MODEM_SYS="$(manifest_sha BixiModem.sys)"
+SHA_SETUP_CMD="$(manifest_sha BixiStage4AModemSetup.cmd)"
+
+fetch_cached "${GH_BASE}/bixi-hivepatch-arm64-static" "${HIVE_BIN}"                        "${SHA_HIVE}"
+fetch_cached "${GH_BASE}/ntfsfix-arm64-static"        "${NTFSFIX_BIN}"                     "${SHA_NTFSFIX}"
+fetch_cached "${GH_BASE}/ntfscat-arm64-static"        "${NTFSCAT_BIN}"                     "${SHA_NTFSCAT}"
+fetch_cached "${GH_BASE}/ntfscp-arm64-static"         "${NTFSCP_BIN}"                      "${SHA_NTFSCP}"
+fetch_cached "${GH_BASE}/BixiModem.sys"               "${WOA_CACHE}/BixiModem.sys"         "${SHA_MODEM_SYS}"
+fetch_cached "${GH_BASE}/BixiStage4AModemSetup.cmd"   "${WOA_CACHE}/BixiStage4AModemSetup.cmd" "${SHA_SETUP_CMD}"
+chmod 0755 "${HIVE_BIN}" "${NTFSFIX_BIN}" "${NTFSCAT_BIN}" "${NTFSCP_BIN}"
+
+echo "[2/5] 从本机 Slot B 只读提取 MPSS / IPA 固件、RFS 与 EFS 只读镜像..."
+
+# Detect mounted or raw Slot B modemfirmware / modem directories (strictly read-only!)
+MFW_DIRS=""
+for d in /vendor/modem_firmware/image /vendor/modem_firmware /vendor/firmware_mnt/image /firmware/image; do
+  [ -d "$d" ] && MFW_DIRS="${MFW_DIRS} $d"
+done
+
+# If modem.mdt is not yet visible on mounted paths, mount modemfirmware_b / modem_b read-only temporarily
+FOUND_MODEM_MDT=0
+for d in ${MFW_DIRS}; do
+  if [ -f "${d}/modem.mdt" ]; then FOUND_MODEM_MDT=1; break; fi
+done
+
+if [ "${FOUND_MODEM_MDT}" -eq 0 ]; then
+  if [ -e /dev/block/by-name/modemfirmware_b ]; then
+    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || \
+    mount -o ro "$(readlink -f /dev/block/by-name/modemfirmware_b)" "${MNT_MFW}" 2>/dev/null || true
+    for sub in "${MNT_MFW}/image" "${MNT_MFW}"; do
+      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+    done
+  fi
+  if [ -e /dev/block/by-name/modem_b ]; then
+    mount -o ro -t vfat "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || \
+    mount -o ro "$(readlink -f /dev/block/by-name/modem_b)" "${MNT_MODEM}" 2>/dev/null || true
+    for sub in "${MNT_MODEM}/image" "${MNT_MODEM}"; do
+      [ -d "$sub" ] && MFW_DIRS="${MFW_DIRS} ${sub}"
+    done
+  fi
+fi
+
+copy_fw_glob() {
+  pat="$1"
+  copied=0
+  for d in ${MFW_DIRS}; do
+    for f in "${d}"/${pat}; do
+      if [ -f "$f" ]; then
+        base="$(basename "$f")"
+        if [ ! -f "${FW_STAGE}/${base}" ]; then
+          cp -f "$f" "${FW_STAGE}/${base}"
+          copied=$((copied + 1))
+        fi
+      fi
+    done
+  done
+  echo "  [FW] ${pat}: 复制 ${copied} 个文件"
+}
+
+copy_fw_glob "modem.mdt"
+copy_fw_glob "modem.b*"
+copy_fw_glob "modem_dtb.mdt"
+copy_fw_glob "modem_dtb.b*"
+copy_fw_glob "ipa_fws.mdt"
+copy_fw_glob "ipa_fws.b*"
+
+if [ ! -f "${FW_STAGE}/modem.mdt" ] || [ ! -f "${FW_STAGE}/modem_dtb.mdt" ]; then
+  echo "[ERROR] 未找到 modem.mdt 或 modem_dtb.mdt！扫描目录: ${MFW_DIRS}"
+  echo "  提示：请检查 ls -la /vendor/modem_firmware /vendor/firmware_mnt/image"
+  exit 1
+fi
+
+# Copy read-only MCFG / modem_pr configs if present (for TFTP /readonly/firmware/...)
+for d in ${MFW_DIRS}; do
+  if [ -d "${d}/modem_pr" ] && [ ! -d "${FW_STAGE}/modem_pr" ]; then
+    cp -rf "${d}/modem_pr" "${FW_STAGE}/modem_pr" 2>/dev/null || true
+    echo "  [FW] 已复制 modem_pr/ (MCFG 运营商配置)"
+    break
+  fi
+done
+
+# Copy read-only persist RFS files (/mnt/vendor/persist/rfs/msm/mpss)
+if [ -d /mnt/vendor/persist/rfs/msm/mpss ]; then
+  cp -rf /mnt/vendor/persist/rfs/msm/mpss/* "${FW_STAGE}/rfs/" 2>/dev/null || true
+  echo "  [RFS] 已只读复制 /mnt/vendor/persist/rfs/msm/mpss/"
+fi
+
+# Extract STRICTLY READ-ONLY snapshots of EFS partitions into efs/ (Windows serves from RAM shadow only)
+for p in modemst1 modemst2 fsg fsc; do
+  if [ -e "/dev/block/by-name/${p}" ]; then
+    dev="$(readlink -f "/dev/block/by-name/${p}")"
+    dd if="${dev}" of="${FW_STAGE}/efs/${p}.bin" bs=1048576 2>/dev/null
+    sz="$(stat -c %s "${FW_STAGE}/efs/${p}.bin")"
+    echo "  [EFS只读] ${p}.bin <- ${dev} (${sz} B, Windows 绝不回写物理分区)"
+  else
+    echo "  [WARN] 未找到分区 /dev/block/by-name/${p}"
+  fi
+done
+
+FW_TAR="${STAGE}/bixi_modem_fw.tar"
+tar -cf "${FW_TAR}" -C "${FW_STAGE}" .
+FW_TAR_SZ="$(stat -c %s "${FW_TAR}")"
+SHA_FW_TAR="$(sha256_of "${FW_TAR}")"
+echo "  [OK] 本地基带固件包完成: ${FW_TAR_SZ} B (sha256=${SHA_FW_TAR})"
+
+echo "[3/5] 备份 SYSTEM 注册表并挂载 Stage 4A 一次性安装钩子 (绝不修改 SOFTWARE/ESP)..."
+BACKUP_DIR="${BACKUP_ROOT}/stage4a_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "${BACKUP_DIR}"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/SYSTEM"
+cp -f "${STAGE}/SYSTEM" "${BACKUP_DIR}/SYSTEM"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG1 > "${STAGE}/SYSTEM.LOG1" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG1"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM.LOG2 > "${STAGE}/SYSTEM.LOG2" 2>/dev/null || rm -f "${STAGE}/SYSTEM.LOG2"
+
+"${HIVE_BIN}" arm-setup-cmd \
+  "${STAGE}/SYSTEM" \
+  "cmd.exe /c C:\\Windows\\Temp\\BixiStage4AModemSetup.cmd" \
+  "${STAGE}/SYSTEM.LOG1" \
+  "${STAGE}/SYSTEM.LOG2"
+
+echo "[4/5] 写入 BixiModem.sys、固件包与 SYSTEM 到 win_os (NTFS) 并做 SHA-256 读回校验..."
+"${NTFSFIX_BIN}" -d "${WIN_OS_DEV}" >/dev/null
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiModem.sys"             /Windows/Temp/BixiModem.sys
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${WOA_CACHE}/BixiStage4AModemSetup.cmd" /Windows/Temp/BixiStage4AModemSetup.cmd
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${FW_TAR}"                              /Windows/Temp/bixi_modem_fw.tar
+"${NTFSCP_BIN}" -f "${WIN_OS_DEV}" "${STAGE}/SYSTEM"                        /Windows/System32/config/SYSTEM
+
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/BixiModem.sys > "${STAGE}/sys_drv.rb"
+verify_sha "${STAGE}/sys_drv.rb" "${SHA_MODEM_SYS}"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/Temp/bixi_modem_fw.tar > "${STAGE}/fw.rb"
+verify_sha "${STAGE}/fw.rb" "${SHA_FW_TAR}"
+WANT_SYS_SHA="$(sha256_of "${STAGE}/SYSTEM")"
+"${NTFSCAT_BIN}" -f "${WIN_OS_DEV}" /Windows/System32/config/SYSTEM > "${STAGE}/hive.rb"
+verify_sha "${STAGE}/hive.rb" "${WANT_SYS_SHA}"
+
+echo "[5/5] 刷新块设备缓存..."
+blockdev --flushbufs "${WIN_OS_DEV}" 2>/dev/null || true
+sync
+
+echo "=================================================================="
+echo " [Stage 4A ${RELEASE_TAG} 基带部署完成]"
+echo "   • 驱动: BixiModem.sys (MPSS PAS + RPMh + GLINK/QRTR + RAM RMTFS + QTEELS Hold + QMI)"
+echo "   • 安全: EFS 分区仅只读拷贝，Windows 100% 内存影盘运行；ESP/BixiBootMenu 零改动"
+echo "   • 备份: ${BACKUP_DIR}/SYSTEM"
+echo ""
+echo " 下一步："
+echo "   1. 重启手机 -> 黑屏瞬间按住「音量上 + 音量下」-> UEFI ESP -> [2] Windows 11 ARM64"
+echo "   2. 进桌面前黑框会自动部署并原地拉起基带（约 25 秒，无需二次重启直接进桌面！）"
+echo "   3. 实测报告自动保存至 C:\\BixiLogs\\bixi_modem.log 和 win_esp:\\EFI\\bixi-woa\\bixi_stage4a_modem_report.txt"
+echo "=================================================================="
