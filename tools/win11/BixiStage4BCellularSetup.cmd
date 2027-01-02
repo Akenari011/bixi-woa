@@ -19,7 +19,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4B v0.8.1: Windows 11 Native 5G Mobile Broadband    >> %LOG%
+echo  bixi-woa Stage 4B v0.8.2: Windows 11 Native 5G Mobile Broadband    >> %LOG%
 echo  MBBCx 1.0 + NetAdapterCx 2.0 + MBIMEx 2.0 + Live 5G Signal Bars    >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -42,13 +42,13 @@ if exist "%FWDIR%\ipa_fws.mdt" echo [OK] ipa_fws.mdt present >> %LOG%
 if exist "%FWDIR%\efs\modemst1.bin" echo [OK] efs\modemst1.bin present >> %LOG%
 
 echo. >> %LOG%
-echo [2/4] Ensuring BixiModem.sys v0.8.0 (MPSS + IPA v5.5 + MBBCx Link v0x00010002) is active... >> %LOG%
+echo [2/4] Ensuring BixiModem.sys (MPSS + IPA v5.5 + MBBCx Link v0x00010002) is active... >> %LOG%
 set NEED_MODEM_START=0
 if exist C:\Windows\Temp\BixiModem.sys (
     if exist C:\Windows\System32\drivers\BixiModem.sys (
         fc /b C:\Windows\Temp\BixiModem.sys C:\Windows\System32\drivers\BixiModem.sys >nul 2>&1
         if errorlevel 1 (
-            echo [INFO] Updating System32\drivers\BixiModem.sys to v0.8.0... >> %LOG%
+            echo [INFO] Updating System32\drivers\BixiModem.sys... >> %LOG%
             sc stop BixiModem >> %LOG% 2>&1
             ping -n 3 127.0.0.1 >nul 2>&1
             set NEED_MODEM_START=1
@@ -81,11 +81,11 @@ if "%NEED_MODEM_START%"=="1" (
     del /f /q "%LOGDIR%\bixi_modem.log" >nul 2>&1
     sc start BixiModem >> %LOG% 2>&1
 ) else (
-    echo [OK] BixiModem v0.8.0 already RUNNING from System32\drivers\BixiModem.sys >> %LOG%
+    echo [OK] BixiModem already RUNNING from System32\drivers\BixiModem.sys >> %LOG%
 )
 
 echo. >> %LOG%
-echo [3/4] Migrating ACPI\BIXI5000 from virtual Ethernet to Native Windows 11 MBBCx 5G Cellular... >> %LOG%
+echo [3/4] Installing BixiCell v0.8.2 Native Windows 11 MBBCx 5G Cellular driver... >> %LOG%
 if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1
 mkdir "%STAGE%" >> %LOG% 2>&1
 if exist C:\Windows\Temp\bixi-stage4b-cellular.tar.gz (
@@ -103,12 +103,14 @@ if exist "%STAGE%\bixi_testsign.cer" (
     certutil -f -enterprise -addstore TrustedPublisher "%STAGE%\bixi_testsign.cer" < nul >> %LOG% 2>&1
 )
 
-REM Refresh ACPI\BIXI5000\0 instance binding cleanly before installing v0.8.1 MBBCx 5G WWAN driver
+REM Refresh ACPI\BIXI5000\0 instance binding cleanly and ensure WwanSvc is RUNNING before PnP arrival
 call :RunWatchdog "pnputil /remove-device ""ACPI\BIXI5000\0""" bixi_pnp_rm_acpi 12
 call :RunWatchdog "pnputil /remove-device ""ROOT\BIXICELL\0000""" bixi_pnp_rm_root 6
 
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
 sc config WwanSvc start= auto >> %LOG% 2>&1
+net start WwanSvc >> %LOG% 2>&1
+ping -n 3 127.0.0.1 >nul 2>&1
 
 if exist "%STAGE%\BixiCell\BixiCell.inf" (
     call :RunWatchdog "pnputil /add-driver ""%STAGE%\BixiCell\BixiCell.inf"" /install" bixi_pnp_cell 25
@@ -118,11 +120,18 @@ if exist "%STAGE%\BixiCell\BixiCell.inf" (
 )
 
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
-net start WwanSvc >> %LOG% 2>&1
 
 echo. >> %LOG%
 echo [4/4] Enabling native 5G Cellular auto-connect, capturing snapshot, and entering Windows 11 Desktop... >> %LOG%
-ping -n 15 127.0.0.1 >nul 2>&1
+ping -n 11 127.0.0.1 >nul 2>&1
+netsh mbn show profiles >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] WwanSvc did not enumerate MB interface yet, bouncing WwanSvc once... >> %LOG%
+    net stop WwanSvc /y >> %LOG% 2>&1
+    ping -n 3 127.0.0.1 >nul 2>&1
+    net start WwanSvc >> %LOG% 2>&1
+    ping -n 9 127.0.0.1 >nul 2>&1
+)
 netsh mbn set dataenablement interface=* profileset=internet mode=yes >> %LOG% 2>&1
 netsh mbn set acstate interface=* state=auto >> %LOG% 2>&1
 ping -n 6 127.0.0.1 >nul 2>&1
@@ -132,6 +141,8 @@ sc query BixiModem >> %LOG% 2>&1
 sc query BixiCell >> %LOG% 2>&1
 sc query WwanSvc >> %LOG% 2>&1
 sc qc WwanSvc >> %LOG% 2>&1
+sc query NdisUio >> %LOG% 2>&1
+powershell -NoProfile -Command "Get-NetAdapter | Format-Table -AutoSize Name,InterfaceDescription,Status,MediaConnectionState,LinkSpeed" >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters >> %LOG% 2>&1
 netsh mbn show radio interface=* >> %LOG% 2>&1
@@ -152,7 +163,7 @@ if exist S:\EFI\bixi-woa\ (
 )
 mountvol S: /d >nul 2>&1
 
-echo [OK] Stage 4B v0.8.1 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
+echo [OK] Stage 4B v0.8.2 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
 exit /b 0
 
 :RunWatchdog
