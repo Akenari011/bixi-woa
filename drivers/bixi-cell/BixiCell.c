@@ -180,6 +180,7 @@ typedef struct _BCELL_DEVICE {
     PKTHREAD                  WorkerThread;
     KEVENT                    WorkerEvent;
     volatile LONG             Stopping;
+    volatile LONG             InD0;
 
     /* MBIM command / priority response / indication rings & fragment reassembly */
     BCELL_MBIM_CMD           *CmdRing;
@@ -1263,7 +1264,7 @@ CellPumpResponseAvailable(BCELL_DEVICE *Dev)
     WdfSpinLockAcquire(Dev->MbimLock);
     if (!Dev->Stopping && !Dev->RespInFlight &&
         ((Dev->RespRing && Dev->RespTail != Dev->RespHead) ||
-         (Dev->IndRing && Dev->IndTail != Dev->IndHead))) {
+         (Dev->InD0 && Dev->IndRing && Dev->IndTail != Dev->IndHead))) {
         Dev->RespInFlight = TRUE;
         needSignal = TRUE;
     }
@@ -1892,7 +1893,7 @@ CellPushLiveIndications(BCELL_DEVICE *Dev)
     UCHAR slot;
     const BIXI_MODEM_SIM_INFO *sim;
 
-    if (!Dev->MbimOpen || !Dev->NotifyReady) return;
+    if (!Dev->MbimOpen || !Dev->NotifyReady || !Dev->InD0) return;
 
     CellSnapshotConfig(Dev, &cfg);
     if (Dev->SelectedSlot > 1u && cfg.ActiveSim <= 1u && cfg.Sim[cfg.ActiveSim].CardState == 1u) {
@@ -2028,7 +2029,7 @@ CellPublishDiagTelemetry(BCELL_DEVICE *Dev)
     }
 
     (VOID)RtlStringCchPrintfW(summary, RTL_NUMBER_OF(summary),
-                              L"mbbcx=v0.8.2 open=%u ex2=%u sw=%u sess=%u link=%u(%u,%u) rat=%u bars=%u rsrp=%d cmd=%ld ind=%ld tx=%ld rx=%ld",
+                              L"mbbcx=v0.8.3 open=%u ex2=%u sw=%u sess=%u link=%u(%u,%u) rat=%u bars=%u rsrp=%d cmd=%ld ind=%ld tx=%ld rx=%ld",
                               Dev->MbimOpen ? 1u : 0u, Dev->Ex2 ? 1u : 0u, Dev->SwRadioOn ? 1u : 0u,
                               Dev->SessionActive[0] ? 1u : 0u,
                               cfg.LinkUp ? 1u : 0u, cfg.V4Up ? 1u : 0u, cfg.V6Up ? 1u : 0u,
@@ -2188,7 +2189,7 @@ CellReceiveMbimFragment(WDFDEVICE Device, MBBREQUEST ReceiveRequest)
             dev->RespTail = (dev->RespTail + 1u) % BCELL_RESP_SLOTS;
             st = STATUS_SUCCESS;
         }
-    } else if (dev->IndRing && dev->IndTail != dev->IndHead) {
+    } else if (dev->InD0 && dev->IndRing && dev->IndTail != dev->IndHead) {
         BCELL_MBIM_RESP *slot = &dev->IndRing[dev->IndTail];
         if (!dst || cap < slot->Len) {
             st = STATUS_BUFFER_OVERFLOW;
@@ -2209,7 +2210,7 @@ CellReceiveMbimFragment(WDFDEVICE Device, MBBREQUEST ReceiveRequest)
     dev->RespInFlight = FALSE;
     hasMore = !dev->Stopping &&
               ((dev->RespRing && dev->RespTail != dev->RespHead) ||
-               (dev->IndRing && dev->IndTail != dev->IndHead));
+               (dev->InD0 && dev->IndRing && dev->IndTail != dev->IndHead));
     WdfSpinLockRelease(dev->MbimLock);
 
     /* Wake PASSIVE_LEVEL worker to invoke MbbDeviceResponseAvailable without re-entering Receive callback */
@@ -2726,15 +2727,65 @@ CellCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, BCELL_FRAME_MAX, 1u);
     NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
 
-    return NetAdapterStart(adapter);
+    /*
+     * CRITICAL MBBCx 1.0 contract (verified in Windows 11 ARM64 MbbCx.sys):
+     * MbbCx.sys owns NetAdapterStart(adapter) — it invokes NetAdapterStart on the
+     * primary adapter ONLY AFTER MBIM_OPEN, DEVICE_CAPS, DEVICE_SERVICES, VERSION,
+     * SUBSCRIBE_LIST, and initial RADIO_STATE complete (and invokes NetAdapterStart
+     * on secondary adapters right after EvtMbbDeviceCreateAdapter returns).
+     * Calling NetAdapterStart here causes a premature start before MBIM init and a
+     * double-start failure inside MbbCx that breaks WwanSvc enumeration and PnP removal.
+     */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+CellStartWorker(BCELL_DEVICE *Dev)
+{
+    HANDLE hThread = NULL;
+    NTSTATUS st;
+
+    if (!Dev) return STATUS_INVALID_PARAMETER;
+    if (Dev->WorkerThread) return STATUS_SUCCESS;
+
+    InterlockedExchange(&Dev->Stopping, 0);
+    st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, CellMbimWorker, Dev);
+    if (!NT_SUCCESS(st)) return st;
+
+    (VOID)ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                    (PVOID *)&Dev->WorkerThread, NULL);
+    ZwClose(hThread);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+CellStopWorker(BCELL_DEVICE *Dev)
+{
+    if (!Dev) return;
+
+    InterlockedExchange(&Dev->InD0, 0);
+    InterlockedExchange(&Dev->Stopping, 1);
+    KeSetEvent(&Dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
+
+    if (Dev->WorkerThread) {
+        (VOID)KeWaitForSingleObject(Dev->WorkerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Dev->WorkerThread);
+        Dev->WorkerThread = NULL;
+    }
 }
 
 NTSTATUS
 CellPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 {
+    BCELL_DEVICE *dev = CellGetDevice(Device);
     MBB_DEVICE_MBIM_PARAMETERS mbimParams;
+    NTSTATUS st;
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    InterlockedExchange(&dev->InD0, 1);
+    st = CellStartWorker(dev);
+    if (!NT_SUCCESS(st)) return st;
 
     MBB_DEVICE_MBIM_PARAMETERS_INIT(&mbimParams,
                                     MbbMbimVersion1Dot0Errata,
@@ -2747,8 +2798,10 @@ CellPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, WDFCMRESLIST Re
 NTSTATUS
 CellReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
 {
-    UNREFERENCED_PARAMETER(Device);
+    BCELL_DEVICE *dev = CellGetDevice(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    CellStopWorker(dev);
     return STATUS_SUCCESS;
 }
 
@@ -2757,6 +2810,8 @@ CellD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     BCELL_DEVICE *dev = CellGetDevice(Device);
     UNREFERENCED_PARAMETER(PreviousState);
+
+    InterlockedExchange(&dev->InD0, 1);
     InterlockedExchange(&dev->CfgDirty, 1);
     KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
@@ -2765,8 +2820,16 @@ CellD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 NTSTATUS
 CellD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
-    UNREFERENCED_PARAMETER(Device);
+    BCELL_DEVICE *dev = CellGetDevice(Device);
     UNREFERENCED_PARAMETER(TargetState);
+
+    InterlockedExchange(&dev->InD0, 0);
+    if (dev->MbimLock) {
+        WdfSpinLockAcquire(dev->MbimLock);
+        dev->IndTail = dev->IndHead;
+        WdfSpinLockRelease(dev->MbimLock);
+    }
+    KeSetEvent(&dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -2775,15 +2838,7 @@ CellTeardownResources(BCELL_DEVICE *Dev)
 {
     if (!Dev) return;
 
-    InterlockedExchange(&Dev->Stopping, 1);
-    KeSetEvent(&Dev->WorkerEvent, IO_NO_INCREMENT, FALSE);
-
-    if (Dev->WorkerThread) {
-        (VOID)KeWaitForSingleObject(Dev->WorkerThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(Dev->WorkerThread);
-        Dev->WorkerThread = NULL;
-    }
-
+    CellStopWorker(Dev);
     CellLinkTeardown(Dev);
 
     if (Dev->RxLock) {
@@ -2859,7 +2914,6 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDFDEVICE device;
     BCELL_DEVICE *dev;
     MBB_DEVICE_CONFIG mbbCfg;
-    HANDLE hThread = NULL;
     NTSTATUS st;
 
     UNREFERENCED_PARAMETER(Driver);
@@ -2890,6 +2944,7 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     dev = CellGetDevice(device);
     RtlZeroMemory(dev, sizeof(*dev));
     dev->Device          = device;
+    dev->InD0            = 1;
     dev->SwRadioOn       = TRUE;
     dev->MaxFragmentSize = BCELL_MBIM_CMD_MAX;
     dev->SelectedSlot    = 0xFFu;
@@ -2945,16 +3000,13 @@ CellDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     CellLinkInit(dev);
 
-    st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, CellMbimWorker, dev);
+    st = CellStartWorker(dev);
     if (!NT_SUCCESS(st)) {
         CellTeardownResources(dev);
         return st;
     }
-    (VOID)ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
-                                    (PVOID *)&dev->WorkerThread, NULL);
-    ZwClose(hThread);
 
-    RegStr(L"Summary", L"BixiCell v0.8.2 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
+    RegStr(L"Summary", L"BixiCell v0.8.3 MBBCx 1.0 + MBIMEx 2.0 5G WWAN driver initialized");
     return STATUS_SUCCESS;
 }
 

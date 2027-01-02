@@ -2183,6 +2183,21 @@ static int cmd_arm_setup_cmd(const char *sys_path,
         hive_node_h svcs = hivex_node_get_child(h, cs, "Services");
         if (svcs) {
             delete_child_if_present(h, svcs, "BixiStage3B");
+            /*
+             * When upgrading BixiCell via BixiStage4BCellularSetup.cmd, temporarily disarm
+             * any previously installed BixiCell.sys (Arm=0) so an older build cannot stall
+             * pnputil /remove-device during SetupType=2; the setup script immediately sets
+             * Arm=2 right before installing the new BixiCell.inf.
+             */
+            if (strstr(cmd_line, "BixiStage4BCellularSetup.cmd") != NULL) {
+                hive_node_h cell_svc = hivex_node_get_child(h, svcs, "BixiCell");
+                if (cell_svc) {
+                    hive_node_h cell_params = hivex_node_get_child(h, cell_svc, "Parameters");
+                    if (cell_params) {
+                        (void)set_dword(h, cell_params, "Arm", 0);
+                    }
+                }
+            }
         }
     }
 
@@ -2214,6 +2229,27 @@ static int cmd_arm_setup_cmd(const char *sys_path,
                cmd_line, seq, recovered);
     }
     return rc ? 1 : 0;
+}
+
+static int cmd_recover_repair_hive(const char *hive_path,
+                                   const char *const *logs,
+                                   size_t nlogs)
+{
+    uint32_t seq = 0;
+    int recovered = 0;
+    int rrc = recover_hive_if_dirty(hive_path, logs, nlogs, &seq, &recovered);
+    if (rrc != 0) {
+        fprintf(stderr, "[WARN] recover_hive_if_dirty('%s') returned %d, attempting header/cell sanitize...\n",
+                hive_path, rrc);
+    }
+    int vrc = verify_and_sanitize_hive(hive_path, 1, 1);
+    if (vrc != 0) {
+        fprintf(stderr, "[ERROR] verify_and_sanitize_hive('%s') failed (%d)\n", hive_path, vrc);
+        return 1;
+    }
+    printf("  [OK] Hive '%s' verified/repaired cleanly (seq=0x%x, recovered=%d)\n",
+           hive_path, seq, recovered);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -2254,6 +2290,10 @@ int main(int argc, char **argv) {
         return cmd_arm_setup_cmd(argv[2], argv[3],
                                  (const char *const *)(argv + 4), (size_t)(argc - 4));
     }
+    if (argc >= 3 && argc <= 6 && strcmp(argv[1], "recover-repair-hive") == 0) {
+        return cmd_recover_repair_hive(argv[2],
+                                       (const char *const *)(argv + 3), (size_t)(argc - 3));
+    }
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "verify-repair-hive") == 0) {
         int allow_dirty = (argc == 4 && strcmp(argv[3], "--allow-dirty-sync") == 0) ? 1 : 0;
         return verify_and_sanitize_hive(argv[2], allow_dirty, 1);
@@ -2274,9 +2314,10 @@ int main(int argc, char **argv) {
             "  %s finish-oobe <SYSTEM> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s add-oneshot-svc <SYSTEM> <SvcName> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
             "  %s arm-setup-cmd <SYSTEM> <CmdLine> [<SYSTEM.LOG1> <SYSTEM.LOG2>]\n"
+            "  %s recover-repair-hive <HIVE> [<HIVE.LOG1> <HIVE.LOG2>]\n"
             "  %s verify-repair-hive <HIVE> [--allow-dirty-sync]\n"
             "  %s strip-spbcd <Specialize.xml> [--optional]\n",
             argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }

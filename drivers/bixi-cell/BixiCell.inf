@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
-DriverVer   = 01/02/2027,0.8.2.0
+DriverVer   = 01/02/2027,0.8.3.0
 CatalogFile = BixiCell.cat
 PnpLockdown = 1
 
@@ -41,7 +41,7 @@ HKR, NetworkInterface, *ConnectionType,                 0x00010001, 1 ; NET_IF_C
 HKR, NetworkInterface, *DirectionType,                  0x00010001, 0 ; NET_IF_DIRECTION_SENDRECEIVE
 HKR, NetworkInterface, *AccessType,                     0x00010001, 2 ; NET_IF_ACCESS_BROADCAST
 HKR, NetworkInterface, *HardwareLoopback,               0x00010001, 0
-HKR, ,                 NumberOfNetworkInterfaces,       0x00010001, 17
+HKR, ,                 NumberOfNetworkInterfaces,       0x00010001, 4
 
 [BixiCell.Service]
 DisplayName    = %Desc%

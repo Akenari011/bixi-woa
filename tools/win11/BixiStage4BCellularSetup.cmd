@@ -19,7 +19,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not exist "%FWDIR%" mkdir "%FWDIR%" >nul 2>&1
 
 echo ==================================================================== > %LOG%
-echo  bixi-woa Stage 4B v0.8.2: Windows 11 Native 5G Mobile Broadband    >> %LOG%
+echo  bixi-woa Stage 4B v0.8.3: Windows 11 Native 5G Mobile Broadband    >> %LOG%
 echo  MBBCx 1.0 + NetAdapterCx 2.0 + MBIMEx 2.0 + Live 5G Signal Bars    >> %LOG%
 echo ==================================================================== >> %LOG%
 date /t >> %LOG%
@@ -85,7 +85,7 @@ if "%NEED_MODEM_START%"=="1" (
 )
 
 echo. >> %LOG%
-echo [3/4] Installing BixiCell v0.8.2 Native Windows 11 MBBCx 5G Cellular driver... >> %LOG%
+echo [3/4] Installing BixiCell v0.8.3 Native Windows 11 MBBCx 5G Cellular driver... >> %LOG%
 if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1
 mkdir "%STAGE%" >> %LOG% 2>&1
 if exist C:\Windows\Temp\bixi-stage4b-cellular.tar.gz (
@@ -103,13 +103,14 @@ if exist "%STAGE%\bixi_testsign.cer" (
     certutil -f -enterprise -addstore TrustedPublisher "%STAGE%\bixi_testsign.cer" < nul >> %LOG% 2>&1
 )
 
-REM Refresh ACPI\BIXI5000\0 instance binding cleanly and ensure WwanSvc is RUNNING before PnP arrival
+REM Refresh ACPI\BIXI5000\0 cleanly (old BixiCell was disarmed with Arm=0 offline so removal is instant)
 call :RunWatchdog "pnputil /remove-device ""ACPI\BIXI5000\0""" bixi_pnp_rm_acpi 12
 call :RunWatchdog "pnputil /remove-device ""ROOT\BIXICELL\0000""" bixi_pnp_rm_root 6
 
+REM Re-arm BixiCell for v0.8.3 and ensure WwanSvc is RUNNING before PnP arrival
 reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG_DWORD /d 2 /f >nul 2>&1
 sc config WwanSvc start= auto >> %LOG% 2>&1
-net start WwanSvc >> %LOG% 2>&1
+call :RunWatchdog "net start WwanSvc" bixi_wwan_start1 10
 ping -n 3 127.0.0.1 >nul 2>&1
 
 if exist "%STAGE%\BixiCell\BixiCell.inf" (
@@ -123,18 +124,18 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters /v Arm /t REG
 
 echo. >> %LOG%
 echo [4/4] Enabling native 5G Cellular auto-connect, capturing snapshot, and entering Windows 11 Desktop... >> %LOG%
-ping -n 11 127.0.0.1 >nul 2>&1
+ping -n 10 127.0.0.1 >nul 2>&1
 netsh mbn show profiles >nul 2>&1
 if errorlevel 1 (
     echo [INFO] WwanSvc did not enumerate MB interface yet, bouncing WwanSvc once... >> %LOG%
-    net stop WwanSvc /y >> %LOG% 2>&1
-    ping -n 3 127.0.0.1 >nul 2>&1
-    net start WwanSvc >> %LOG% 2>&1
-    ping -n 9 127.0.0.1 >nul 2>&1
+    call :RunWatchdog "net stop WwanSvc /y" bixi_wwan_stop 10
+    ping -n 2 127.0.0.1 >nul 2>&1
+    call :RunWatchdog "net start WwanSvc" bixi_wwan_start2 10
+    ping -n 8 127.0.0.1 >nul 2>&1
 )
 netsh mbn set dataenablement interface=* profileset=internet mode=yes >> %LOG% 2>&1
 netsh mbn set acstate interface=* state=auto >> %LOG% 2>&1
-ping -n 6 127.0.0.1 >nul 2>&1
+ping -n 5 127.0.0.1 >nul 2>&1
 pnputil /enum-devices /instanceid "ACPI\BIXI5000\0" >> %LOG% 2>&1
 pnputil /enum-devices /class Net /connected >> %LOG% 2>&1
 sc query BixiModem >> %LOG% 2>&1
@@ -142,7 +143,6 @@ sc query BixiCell >> %LOG% 2>&1
 sc query WwanSvc >> %LOG% 2>&1
 sc qc WwanSvc >> %LOG% 2>&1
 sc query NdisUio >> %LOG% 2>&1
-powershell -NoProfile -Command "Get-NetAdapter | Format-Table -AutoSize Name,InterfaceDescription,Status,MediaConnectionState,LinkSpeed" >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiModem\Parameters >> %LOG% 2>&1
 reg query HKLM\SYSTEM\CurrentControlSet\Services\BixiCell\Parameters >> %LOG% 2>&1
 netsh mbn show radio interface=* >> %LOG% 2>&1
@@ -163,7 +163,7 @@ if exist S:\EFI\bixi-woa\ (
 )
 mountvol S: /d >nul 2>&1
 
-echo [OK] Stage 4B v0.8.2 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
+echo [OK] Stage 4B v0.8.3 native 5G Cellular setup complete -> continuing directly to Windows 11 Desktop! >> %LOG%
 exit /b 0
 
 :RunWatchdog
